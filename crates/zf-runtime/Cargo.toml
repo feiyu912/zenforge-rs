@@ -1,0 +1,13 @@
+[package]
+name = "zf-runtime"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+zf-core.workspace = true
+zf-store.workspace = true
+zf-model.workspace = true
+zf-tools.workspace = true
+tokio.workspace = true
+chrono.workspace = true
