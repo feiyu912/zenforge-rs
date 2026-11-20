@@ -1,0 +1,112 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::RunId;
+use crate::message::{Message, ToolCall};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    RunStarted {
+        run_id: RunId,
+        prompt: String,
+    },
+    ModelRequest {
+        messages: Vec<Message>,
+    },
+    ModelResponse {
+        content: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        args: serde_json::Value,
+    },
+    ToolResult {
+        call_id: String,
+        output: String,
+        is_error: bool,
+    },
+    RunCompleted {
+        content: String,
+    },
+    RunFailed {
+        error: String,
+    },
+}
+
+impl Event {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Event::RunStarted { .. } => "run_started",
+            Event::ModelRequest { .. } => "model_request",
+            Event::ModelResponse { .. } => "model_response",
+            Event::ToolCall { .. } => "tool_call",
+            Event::ToolResult { .. } => "tool_result",
+            Event::RunCompleted { .. } => "run_completed",
+            Event::RunFailed { .. } => "run_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub seq: u64,
+    pub ts: DateTime<Utc>,
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+impl EventRecord {
+    pub fn new(seq: u64, event: Event) -> Self {
+        Self {
+            seq,
+            ts: Utc::now(),
+            event,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::RunId;
+
+    #[test]
+    fn event_record_roundtrips_as_flat_json() {
+        let record = EventRecord {
+            seq: 7,
+            ts: Utc::now(),
+            event: Event::ToolResult {
+                call_id: "c1".into(),
+                output: "ok".into(),
+                is_error: false,
+            },
+        };
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.contains("\"type\":\"tool_result\""));
+        assert!(line.contains("\"seq\":7"));
+        let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+    }
+
+    #[test]
+    fn run_started_carries_run_id_and_type_name() {
+        let id = RunId::new();
+        let record = EventRecord::new(
+            1,
+            Event::RunStarted {
+                run_id: id.clone(),
+                prompt: "hi".into(),
+            },
+        );
+        assert_eq!(record.event.type_name(), "run_started");
+        let back: EventRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        match back.event {
+            Event::RunStarted { run_id, .. } => assert_eq!(run_id, id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+}
