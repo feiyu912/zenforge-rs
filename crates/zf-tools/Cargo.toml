@@ -8,7 +8,7 @@ license.workspace = true
 zf-core.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "time", "io-util", "macros", "rt-multi-thread", "sync", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

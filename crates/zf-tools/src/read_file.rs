@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use zf_core::{Result, ZfError};
 
 use crate::Tool;
+use crate::paths;
 
 pub struct ReadFileTool {
     root: PathBuf,
@@ -12,16 +13,13 @@ pub struct ReadFileTool {
 
 impl ReadFileTool {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref().canonicalize().map_err(ZfError::Io)?;
-        Ok(Self { root })
+        Ok(Self {
+            root: paths::canonical_root(root)?,
+        })
     }
 
     fn resolve(&self, path: &str) -> Result<PathBuf> {
-        let canonical = self.root.join(path).canonicalize().map_err(ZfError::Io)?;
-        if !canonical.starts_with(&self.root) {
-            return Err(ZfError::Tool(format!("path escapes workspace: {path}")));
-        }
-        Ok(canonical)
+        paths::resolve_in_root(&self.root, path)
     }
 }
 
