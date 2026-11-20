@@ -79,9 +79,13 @@ mod tests {
     #[tokio::test]
     async fn rejects_escaping_paths() {
         let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "top secret").unwrap();
+
         let tool = tool_in(dir.path());
         let err = tool
-            .call(serde_json::json!({ "path": "../../etc/hosts" }))
+            .call(serde_json::json!({ "path": outside_file.to_str().unwrap() }))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("tool error"));
