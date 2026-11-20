@@ -11,6 +11,10 @@ pub enum Event {
         run_id: RunId,
         prompt: String,
     },
+    RunResumed {
+        run_id: RunId,
+        from_seq: u64,
+    },
     ModelRequest {
         messages: Vec<Message>,
     },
@@ -40,6 +44,7 @@ impl Event {
     pub fn type_name(&self) -> &'static str {
         match self {
             Event::RunStarted { .. } => "run_started",
+            Event::RunResumed { .. } => "run_resumed",
             Event::ModelRequest { .. } => "model_request",
             Event::ModelResponse { .. } => "model_response",
             Event::ToolCall { .. } => "tool_call",
@@ -106,6 +111,33 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         match back.event {
             Event::RunStarted { run_id, .. } => assert_eq!(run_id, id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_resumed_roundtrips_with_from_seq() {
+        let id = RunId::new();
+        let record = EventRecord::new(
+            5,
+            Event::RunResumed {
+                run_id: id.clone(),
+                from_seq: 4,
+            },
+        );
+        assert_eq!(record.event.type_name(), "run_resumed");
+
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.contains("\"type\":\"run_resumed\""));
+        assert!(line.contains("\"from_seq\":4"));
+
+        let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+        match back.event {
+            Event::RunResumed { run_id, from_seq } => {
+                assert_eq!(run_id, id);
+                assert_eq!(from_seq, 4);
+            }
             other => panic!("unexpected event: {other:?}"),
         }
     }
