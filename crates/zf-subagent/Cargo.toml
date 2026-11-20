@@ -1,0 +1,5 @@
+[package]
+name = "zf-subagent"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
