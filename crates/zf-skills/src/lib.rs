@@ -4,11 +4,13 @@
 //! delimited by `---` lines followed by instruction text. This crate only
 //! discovers and renders skills; it never executes them.
 
+mod catalog;
 mod frontmatter;
 
 use std::io;
 use std::path::PathBuf;
 
+pub use catalog::{Skill, SkillCatalog};
 pub use frontmatter::{SkillDocument, SkillFrontmatter, parse_frontmatter};
 use thiserror::Error;
 
