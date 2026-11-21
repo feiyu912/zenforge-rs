@@ -8,8 +8,10 @@
 //! [`crate::sse::SseParser`] already exists so streaming can be built on it
 //! without touching the non-streaming contract.
 
+pub mod anthropic;
 pub mod openai;
 
+pub use anthropic::AnthropicClient;
 pub use openai::OpenAiClient;
 
 use zf_core::ZfError;

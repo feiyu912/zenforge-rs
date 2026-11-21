@@ -11,9 +11,28 @@ pub use registry::ToolRegistry;
 pub use shell::ShellTool;
 pub use write_file::WriteFileTool;
 
+use std::path::Path;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use zf_core::Result;
+
+impl ToolRegistry {
+    /// Build a registry holding every built-in workspace tool bound to `root`.
+    ///
+    /// Registers `read_file`, `write_file`, `list_dir` and `shell`, all
+    /// confined to `root` (the shell tool only by working directory).
+    pub fn with_builtins(root: impl AsRef<Path>) -> Result<ToolRegistry> {
+        let root = root.as_ref();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ReadFileTool::new(root)?));
+        registry.register(Arc::new(WriteFileTool::new(root)?));
+        registry.register(Arc::new(ListDirTool::new(root)?));
+        registry.register(Arc::new(ShellTool::new(root)?));
+        Ok(registry)
+    }
+}
 
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -21,4 +40,66 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
     async fn call(&self, args: Value) -> Result<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_builtins_registers_all_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::with_builtins(dir.path()).unwrap();
+        assert_eq!(
+            registry.names(),
+            vec!["list_dir", "read_file", "shell", "write_file"]
+        );
+        for name in ["list_dir", "read_file", "shell", "write_file"] {
+            assert!(registry.get(name).is_some(), "missing `{name}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_builtins_tools_share_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::with_builtins(dir.path()).unwrap();
+
+        registry
+            .get("write_file")
+            .unwrap()
+            .call(serde_json::json!({ "path": "note.txt", "content": "hi\n" }))
+            .await
+            .unwrap();
+
+        let read_back = registry
+            .get("read_file")
+            .unwrap()
+            .call(serde_json::json!({ "path": "note.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(read_back, "hi\n");
+
+        let listing = registry
+            .get("list_dir")
+            .unwrap()
+            .call(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listing, "note.txt");
+
+        let ran = registry
+            .get("shell")
+            .unwrap()
+            .call(serde_json::json!({ "command": "cat note.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(ran, "hi\n");
+    }
+
+    #[test]
+    fn with_builtins_requires_an_existing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(ToolRegistry::with_builtins(missing).is_err());
+    }
 }
