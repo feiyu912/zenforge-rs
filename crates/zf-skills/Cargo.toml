@@ -3,3 +3,11 @@ name = "zf-skills"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+serde_yaml_ng = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true
