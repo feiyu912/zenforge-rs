@@ -3,3 +3,13 @@ name = "zf-policy"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }
+thiserror = "2"
+shell-words = "1.1"
+
+[dev-dependencies]
+tempfile = "3"
