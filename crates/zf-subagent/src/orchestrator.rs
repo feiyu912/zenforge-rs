@@ -114,3 +114,276 @@ impl SubagentOrchestrator {
         results
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+    use zf_core::{Event, Role, ToolCall};
+    use zf_model::{CompletionRequest, CompletionResponse, FakeModel, ModelClient};
+    use zf_store::{EventLog, JsonlEventLog, MemoryCheckpointStore};
+    use zf_tools::{ReadFileTool, ShellTool, ToolRegistry};
+
+    use super::*;
+    use crate::types::SubagentSpec;
+
+    /// Returns `echo: <last user content>` so tests can inspect the child
+    /// prompt through the output.
+    struct EchoModel;
+
+    fn last_user_content(request: &CompletionRequest) -> String {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    #[async_trait]
+    impl ModelClient for EchoModel {
+        async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+            Ok(CompletionResponse::text(format!(
+                "echo: {}",
+                last_user_content(&request)
+            )))
+        }
+    }
+
+    /// Echoes like [`EchoModel`], but yields a few times per call while
+    /// tracking how many calls are in flight at once.
+    #[derive(Default)]
+    struct TrackedEchoModel {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl TrackedEchoModel {
+        fn max_in_flight(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ModelClient for TrackedEchoModel {
+        async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(CompletionResponse::text(format!(
+                "echo: {}",
+                last_user_content(&request)
+            )))
+        }
+    }
+
+    /// Offline orchestrator over a temp session root and a `read_file` +
+    /// `shell` base registry.
+    struct Harness {
+        dir: tempfile::TempDir,
+        orchestrator: SubagentOrchestrator,
+        event_log: Arc<JsonlEventLog>,
+    }
+
+    impl Harness {
+        fn new(model: Arc<dyn ModelClient>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut base = ToolRegistry::new();
+            base.register(Arc::new(ReadFileTool::new(dir.path()).unwrap()));
+            base.register(Arc::new(ShellTool::new(dir.path()).unwrap()));
+
+            let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+            let orchestrator = SubagentOrchestrator::new(
+                model,
+                event_log.clone(),
+                Arc::new(MemoryCheckpointStore::default()),
+                Arc::new(base),
+                Config::new(dir.path()),
+            );
+            Self {
+                dir,
+                orchestrator,
+                event_log,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    fn task(name: &str, system_prompt: &str, task: &str) -> SubagentTask {
+        SubagentTask {
+            spec: SubagentSpec {
+                name: name.into(),
+                system_prompt: system_prompt.into(),
+                allowed_tools: vec![],
+            },
+            task: task.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_one_echoes_the_system_prompt_and_task() {
+        let harness = Harness::new(Arc::new(EchoModel));
+
+        let result = harness
+            .orchestrator
+            .run_one(task(
+                "reviewer",
+                "You review Rust code.",
+                "summarize src/lib.rs",
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(result.name, "reviewer");
+        assert!(result.output.contains("You review Rust code."));
+        assert!(result.output.contains("summarize src/lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn filter_tools_keeps_only_known_allowed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = ToolRegistry::new();
+        base.register(Arc::new(ReadFileTool::new(dir.path()).unwrap()));
+        base.register(Arc::new(ShellTool::new(dir.path()).unwrap()));
+
+        let filtered = filter_tools(
+            &base,
+            &["read_file".to_string(), "missing_tool".to_string()],
+        );
+
+        assert_eq!(filtered.names(), vec!["read_file"]);
+    }
+
+    #[tokio::test]
+    async fn run_one_hides_tools_outside_the_allow_list() {
+        let harness = Harness::new(Arc::new(FakeModel::new(vec![
+            CompletionResponse::with_tool_calls(
+                "",
+                vec![ToolCall {
+                    call_id: "call-1".into(),
+                    name: "read_file".into(),
+                    args: json!({ "path": "hello.txt" }),
+                }],
+            ),
+            CompletionResponse::with_tool_calls(
+                "",
+                vec![ToolCall {
+                    call_id: "call-2".into(),
+                    name: "shell".into(),
+                    args: json!({ "command": "echo hi" }),
+                }],
+            ),
+            CompletionResponse::text("done"),
+        ])));
+        std::fs::write(harness.path().join("hello.txt"), "hello from disk\n").unwrap();
+
+        let result = harness
+            .orchestrator
+            .run_one(SubagentTask {
+                spec: SubagentSpec {
+                    name: "reader".into(),
+                    system_prompt: "Only read files.".into(),
+                    allowed_tools: vec!["read_file".into()],
+                },
+                task: "read hello.txt".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.output, "done");
+
+        let events = harness.event_log.read_all(&result.run_id).await.unwrap();
+        let tool_results: Vec<(String, bool)> = events
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::ToolResult {
+                    output, is_error, ..
+                } => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results.len(), 2, "one result per scripted call");
+        assert_eq!(tool_results[0], ("hello from disk\n".to_string(), false));
+        assert!(
+            tool_results[1].1,
+            "shell is outside the allow-list and must not run"
+        );
+        assert!(tool_results[1].0.contains("unknown tool: shell"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_many_runs_concurrently_and_preserves_input_order() {
+        let model = Arc::new(TrackedEchoModel::default());
+        let harness = Harness::new(model.clone());
+
+        let results = harness
+            .orchestrator
+            .run_many(vec![
+                task("alpha", "You are alpha.", "first task"),
+                task("beta", "You are beta.", "second task"),
+            ])
+            .await;
+
+        assert_eq!(results.len(), 2);
+        let results: Vec<SubagentResult> = results
+            .into_iter()
+            .map(|result| result.expect("subagent run must succeed"))
+            .collect();
+        assert_eq!(results[0].name, "alpha");
+        assert!(results[0].output.contains("You are alpha."));
+        assert!(results[0].output.contains("first task"));
+        assert_eq!(results[1].name, "beta");
+        assert!(results[1].output.contains("You are beta."));
+        assert!(results[1].output.contains("second task"));
+        assert_eq!(
+            model.max_in_flight(),
+            2,
+            "both subagent model calls must be in flight at the same time"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_subagent_run_gets_its_own_run_id_and_event_directory() {
+        let harness = Harness::new(Arc::new(EchoModel));
+
+        let results = harness
+            .orchestrator
+            .run_many(vec![
+                task("one", "You are one.", "alpha task"),
+                task("two", "You are two.", "beta task"),
+            ])
+            .await;
+        let first = results[0].as_ref().unwrap();
+        let second = results[1].as_ref().unwrap();
+
+        assert_ne!(first.run_id, second.run_id);
+
+        let first_path = harness.event_log.events_path(&first.run_id);
+        let second_path = harness.event_log.events_path(&second.run_id);
+        assert!(first_path.exists(), "first run must log its own events");
+        assert!(second_path.exists(), "second run must log its own events");
+        assert_ne!(first_path.parent(), second_path.parent());
+
+        for (result, expected_task) in [(first, "alpha task"), (second, "beta task")] {
+            let events = harness.event_log.read_all(&result.run_id).await.unwrap();
+            let started = events
+                .iter()
+                .find_map(|record| match &record.event {
+                    Event::RunStarted { run_id, prompt } => Some((run_id.clone(), prompt.clone())),
+                    _ => None,
+                })
+                .expect("every child run starts with run_started");
+            assert_eq!(started.0, result.run_id);
+            assert!(started.1.contains(expected_task));
+        }
+    }
+}
