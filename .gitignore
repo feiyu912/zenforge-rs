@@ -1,3 +1,5 @@
 /target
 .zenforge-rs/
 .DS_Store
+.idea/
+REVIEW_FINDINGS.md
