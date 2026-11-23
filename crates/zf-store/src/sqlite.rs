@@ -1,12 +1,14 @@
 //! SQLite-backed persistence for event logs and checkpoints.
 //!
-//! A single `rusqlite::Connection` is held behind a `tokio::sync::Mutex` and
-//! every operation runs its short, blocking SQLite call inline while holding
-//! the lock. That is an explicit MVP trade-off: it keeps the store dependency
-//! free of a connection pool and of a dedicated blocking thread, at the cost of
-//! serialising all store access and briefly blocking the async executor. Move
-//! to `tokio::task::spawn_blocking` (or a dedicated writer thread) before
-//! throughput or executor latency matters.
+//! File databases are opened in WAL mode with `synchronous = NORMAL` and a
+//! 5s busy timeout, so an external reader/writer does not immediately fail
+//! with `SQLITE_BUSY` while the store holds the database.
+//!
+//! A single `rusqlite::Connection` is held behind an
+//! `Arc<std::sync::Mutex<_>>`; every operation runs inside
+//! `tokio::task::spawn_blocking` so the blocking SQLite call never occupies an
+//! async executor thread. The mutex serialises store access, and a poisoned
+//! lock is reported as a store error rather than propagated as a panic.
 //!
 //! Layout (single file DB, one row per event record and per checkpoint save):
 //!
@@ -64,6 +66,7 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).map_err(sqlite_err)?;
+        configure_connection(&conn)?;
         Self::from_connection(conn)
     }
 
@@ -214,6 +217,26 @@ impl CheckpointStore for SqliteStore {
 
 fn sqlite_err(error: rusqlite::Error) -> ZfError {
     ZfError::Store(format!("sqlite: {error}"))
+}
+
+/// Applies the pragmas used by file-backed databases.
+///
+/// `PRAGMA journal_mode = WAL` returns the journal mode actually in effect,
+/// which is asserted to be `wal` so a silently degraded filesystem (for
+/// example one that cannot support WAL) fails loudly at open time instead of
+/// at the first concurrent write.
+fn configure_connection(conn: &Connection) -> Result<()> {
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(sqlite_err)?;
+    if journal_mode != "wal" {
+        return Err(ZfError::Store(format!(
+            "sqlite journal_mode is {journal_mode:?}, expected \"wal\""
+        )));
+    }
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")
+        .map_err(sqlite_err)?;
+    Ok(())
 }
 
 fn seq_to_i64(seq: u64) -> Result<i64> {
