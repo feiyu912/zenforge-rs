@@ -5,6 +5,7 @@
 //! initialize, list tools, and call a tool. SSE/HTTP transports, resource and
 //! prompt APIs, and the server side are intentionally out of scope.
 
+pub mod client;
 pub mod jsonrpc;
 pub mod transport;
 
