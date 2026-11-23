@@ -135,3 +135,6 @@ fn event_stream(
     });
     ReceiverStream::new(rx)
 }
+
+#[cfg(test)]
+mod tests;
