@@ -8,4 +8,4 @@ pub use config::Config;
 pub use error::{Result, ZfError};
 pub use event::{Event, EventRecord};
 pub use ids::RunId;
-pub use message::{Message, Role, ToolCall};
+pub use message::{Message, Role, ToolCall, ToolSpec};
