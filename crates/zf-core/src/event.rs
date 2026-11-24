@@ -38,6 +38,9 @@ pub enum Event {
     RunFailed {
         error: String,
     },
+    RunCancelled {
+        run_id: RunId,
+    },
     RunForked {
         run_id: RunId,
         parent_run_id: RunId,
@@ -56,6 +59,7 @@ impl Event {
             Event::ToolResult { .. } => "tool_result",
             Event::RunCompleted { .. } => "run_completed",
             Event::RunFailed { .. } => "run_failed",
+            Event::RunCancelled { .. } => "run_cancelled",
             Event::RunForked { .. } => "run_forked",
         }
     }
@@ -134,6 +138,23 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         match back.event {
             Event::RunStarted { run_id, .. } => assert_eq!(run_id, id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_cancelled_roundtrips_with_run_id() {
+        let id = RunId::new();
+        let record = EventRecord::new(2, Event::RunCancelled { run_id: id.clone() });
+        assert_eq!(record.event.type_name(), "run_cancelled");
+
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.contains("\"type\":\"run_cancelled\""));
+
+        let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+        match back.event {
+            Event::RunCancelled { run_id } => assert_eq!(run_id, id),
             other => panic!("unexpected event: {other:?}"),
         }
     }
