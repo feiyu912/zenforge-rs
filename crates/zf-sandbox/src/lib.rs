@@ -1,9 +1,17 @@
 //! Sandbox judgement layer (M6a).
 //!
 //! [`Sandbox::prepare`] turns a raw command string into the argv and cwd that
-//! an executor will spawn. This milestone ships one backend,
-//! [`NoopSandbox`], which provides **no isolation**: it only runs
-//! [`precheck`]'s hard rules and then hands the command to `/bin/sh -c`.
+//! an executor will spawn. Three backends exist:
+//!
+//! - [`NoopSandbox`] provides **no isolation**: it only runs [`precheck`]'s
+//!   hard rules and then hands the command to `/bin/sh -c`.
+//! - [`SeatbeltSandbox`] (macOS) wraps the command in `/usr/bin/sandbox-exec`
+//!   with a closed-by-default SBPL profile.
+//! - [`BwrapSandbox`] (Linux) wraps the command in `bwrap` with a read-only
+//!   root and a writable workspace.
+//!
+//! [`detect_backend`] picks the first usable one; a probe failure means
+//! [`NoopSandbox`], never a silent half-sandbox.
 //!
 //! # Layering
 //!
@@ -20,13 +28,20 @@
 //! [`parse_plain`] is exposed for the policy layer's single-command path; it
 //! returns `None` for any command a shell could rewrite before `exec`.
 
+#[cfg(target_os = "linux")]
+pub mod bwrap;
 mod parse_plain;
 mod prechecks;
+pub mod seatbelt;
 
+#[cfg(target_os = "linux")]
+pub use bwrap::BwrapSandbox;
 pub use parse_plain::parse_plain;
 pub use prechecks::{Level, PrecheckFinding, blocks, precheck};
+pub use seatbelt::SeatbeltSandbox;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -52,6 +67,11 @@ pub enum SandboxError {
     /// The sandbox backend could not prepare the command.
     #[error("sandbox io error: {0}")]
     Io(#[from] std::io::Error),
+    /// The platform backend is not usable (e.g. `sandbox-exec` or `bwrap`
+    /// is missing). Callers decide whether to fail; this backend does not
+    /// silently run the command without isolation.
+    #[error("sandbox backend unavailable: {0}")]
+    Unsupported(&'static str),
 }
 
 fn format_findings(findings: &[PrecheckFinding]) -> String {
@@ -114,6 +134,25 @@ impl Sandbox for NoopSandbox {
             cwd: workspace_root.to_path_buf(),
         })
     }
+}
+
+/// Pick the best backend available on this machine for `root`.
+///
+/// macOS with `/usr/bin/sandbox-exec` gets [`SeatbeltSandbox`]; Linux with a
+/// working `bwrap` gets [`BwrapSandbox`]; everything else — including a
+/// platform whose probe fails — gets [`NoopSandbox`], which is explicitly
+/// named `"none"` so callers can tell that no isolation is in effect.
+pub fn detect_backend(root: &Path) -> Arc<dyn Sandbox> {
+    #[cfg(target_os = "macos")]
+    if SeatbeltSandbox::available() {
+        return Arc::new(SeatbeltSandbox::new(root));
+    }
+    #[cfg(target_os = "linux")]
+    if BwrapSandbox::available() {
+        return Arc::new(BwrapSandbox::new(root));
+    }
+    let _ = root;
+    Arc::new(NoopSandbox)
 }
 
 #[cfg(test)]
@@ -198,5 +237,35 @@ mod tests {
             .prepare("git push --force origin main", &root())
             .await
             .expect("warnings must not block");
+    }
+
+    #[tokio::test]
+    async fn detect_backend_prefers_the_platform_backend() {
+        let backend = detect_backend(&root());
+        #[cfg(target_os = "macos")]
+        let expected = if SeatbeltSandbox::available() {
+            "seatbelt"
+        } else {
+            "none"
+        };
+        #[cfg(target_os = "linux")]
+        let expected = if BwrapSandbox::available() {
+            "bwrap"
+        } else {
+            "none"
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let expected = "none";
+        assert_eq!(backend.name(), expected);
+    }
+
+    #[tokio::test]
+    async fn detect_backend_still_blocks_destructive_commands() {
+        let backend = detect_backend(&root());
+        let err = backend
+            .prepare("rm -rf /", &root())
+            .await
+            .expect_err("must block on every backend");
+        assert!(matches!(err, SandboxError::Blocked { .. }));
     }
 }
