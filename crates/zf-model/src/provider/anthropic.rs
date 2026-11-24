@@ -271,15 +271,13 @@ mod tests {
     #[test]
     fn system_messages_are_lifted_and_roles_are_mapped() {
         let client = client();
-        let request = CompletionRequest {
-            messages: vec![
-                Message::system("first rule"),
-                Message::user("hi"),
-                Message::system("second rule"),
-                Message::assistant("hello"),
-                Message::tool("result"),
-            ],
-        };
+        let request = CompletionRequest::new(vec![
+            Message::system("first rule"),
+            Message::user("hi"),
+            Message::system("second rule"),
+            Message::assistant("hello"),
+            Message::tool("result"),
+        ]);
 
         let value = serde_json::to_value(client.build_body(&request.messages)).unwrap();
         assert_eq!(
@@ -300,9 +298,7 @@ mod tests {
     #[test]
     fn system_field_is_omitted_without_system_messages() {
         let client = client();
-        let request = CompletionRequest {
-            messages: vec![Message::user("hi")],
-        };
+        let request = CompletionRequest::new(vec![Message::user("hi")]);
 
         let value = serde_json::to_value(client.build_body(&request.messages)).unwrap();
         assert_eq!(

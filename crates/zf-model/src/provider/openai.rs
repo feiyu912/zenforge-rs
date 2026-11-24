@@ -260,14 +260,12 @@ mod tests {
     #[test]
     fn request_body_has_model_and_role_content_messages() {
         let client = client();
-        let request = CompletionRequest {
-            messages: vec![
-                Message::system("be nice"),
-                Message::user("hi"),
-                Message::assistant("hello"),
-                Message::tool("result"),
-            ],
-        };
+        let request = CompletionRequest::new(vec![
+            Message::system("be nice"),
+            Message::user("hi"),
+            Message::assistant("hello"),
+            Message::tool("result"),
+        ]);
 
         let value = serde_json::to_value(client.build_body(&request.messages)).unwrap();
         assert_eq!(
