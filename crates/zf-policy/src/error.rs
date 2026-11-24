@@ -43,4 +43,15 @@ pub enum PolicyError {
     /// infallible evaluator treats it as a denial.
     #[error("failed to parse shell command: {0}")]
     ShellParse(#[from] shell_words::ParseError),
+
+    /// A command line contains unquoted shell metacharacters (`&&`, `||`,
+    /// `;`, `|`, `` ` ``, `$(`, `)`, `<`, `>`, `>>`, `&`, or a newline).
+    /// Compound shell commands are rejected pending AST support: an
+    /// argv-prefix rule can only vouch for the leading command, never for
+    /// what a compound line would actually run, so the engine fails closed.
+    #[error("compound shell commands rejected pending AST support (found {operators:?})")]
+    CompoundCommand {
+        /// Operators found outside quotes, in first-seen order.
+        operators: Vec<&'static str>,
+    },
 }
