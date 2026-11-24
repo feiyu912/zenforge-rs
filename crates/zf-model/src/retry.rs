@@ -5,6 +5,22 @@ use std::time::Duration;
 
 use zf_core::{Result, ZfError};
 
+/// One failed attempt plus the caller's verdict on whether another try is
+/// worth it. Providers know which failures are transient (HTTP 429, 5xx,
+/// connection errors) and which will fail again identically (400, 401, 403),
+/// so retrying is a caller decision rather than a blanket policy.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) error: ZfError,
+    pub(crate) retry: bool,
+}
+
+impl Failure {
+    pub(crate) fn new(error: ZfError, retry: bool) -> Self {
+        Self { error, retry }
+    }
+}
+
 /// Runs `f` until it succeeds, calling it at most `attempts` times in total.
 ///
 /// After failure `n` (zero-based) and before the next attempt the task sleeps
@@ -14,6 +30,27 @@ pub async fn retry_async<T, F, Fut>(attempts: u32, base_delay: Duration, mut f: 
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
+{
+    retry_async_if(attempts, base_delay, move || {
+        let attempt = f();
+        async move { attempt.await.map_err(|error| Failure::new(error, true)) }
+    })
+    .await
+}
+
+/// [`retry_async`] for callers that classify their own failures.
+///
+/// A [`Failure`] with `retry == false` stops the loop immediately: no further attempt
+/// runs and no backoff sleep is paid, because the same request would fail the
+/// same way.
+pub(crate) async fn retry_async_if<T, F, Fut>(
+    attempts: u32,
+    base_delay: Duration,
+    mut f: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, Failure>>,
 {
     if attempts == 0 {
         return Err(ZfError::Model(
@@ -25,14 +62,16 @@ where
     for attempt in 0..attempts {
         match f().await {
             Ok(value) => return Ok(value),
-            Err(error) => {
-                last_error = Some(error);
-                if attempt + 1 < attempts {
-                    // Cap the exponent so the shift cannot overflow; the
-                    // Duration multiplication saturates instead of panicking.
-                    let delay = base_delay.saturating_mul(1u32 << attempt.min(31));
-                    tokio::time::sleep(delay).await;
+            Err(failure) => {
+                let retry = failure.retry;
+                last_error = Some(failure.error);
+                if !retry || attempt + 1 >= attempts {
+                    break;
                 }
+                // Cap the exponent so the shift cannot overflow; the
+                // Duration multiplication saturates instead of panicking.
+                let delay = base_delay.saturating_mul(1u32 << attempt.min(31));
+                tokio::time::sleep(delay).await;
             }
         }
     }
@@ -112,5 +151,41 @@ mod tests {
         let message = result.unwrap_err().to_string();
         assert!(message.contains("always broken"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retryable_failure_is_retried_until_it_succeeds() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&calls);
+
+        let result = retry_async_if(3, Duration::from_millis(1), move || {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if attempt < 2 {
+                    Err(Failure::new(ZfError::Model("429".into()), true))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fatal_failure_stops_after_one_attempt() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&calls);
+
+        let result: Result<()> = retry_async_if(3, Duration::from_millis(1), move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Err(Failure::new(ZfError::Model("400".into()), false)) }
+        })
+        .await;
+
+        assert!(result.unwrap_err().to_string().contains("400"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
