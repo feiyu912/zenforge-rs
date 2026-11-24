@@ -32,6 +32,21 @@ impl ToolRegistry {
         registry.register(Arc::new(ShellTool::new(root)?));
         Ok(registry)
     }
+
+    /// Like [`ToolRegistry::with_builtins`] but every shell command is routed
+    /// through the given sandbox backend.
+    pub fn with_builtins_sandboxed(
+        root: impl AsRef<Path>,
+        sandbox: Arc<dyn zf_sandbox::Sandbox>,
+    ) -> Result<ToolRegistry> {
+        let root = root.as_ref();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ReadFileTool::new(root)?));
+        registry.register(Arc::new(WriteFileTool::new(root)?));
+        registry.register(Arc::new(ListDirTool::new(root)?));
+        registry.register(Arc::new(ShellTool::with_sandbox(root, sandbox)?));
+        Ok(registry)
+    }
 }
 
 #[async_trait]
