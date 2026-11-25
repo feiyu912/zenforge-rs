@@ -75,9 +75,11 @@ impl AnthropicClient {
     ///
     /// System turns are lifted to the top-level `system` string. The tool
     /// protocol uses content blocks: an assistant turn with calls becomes
-    /// `text` (when non-empty) plus one `tool_use` block per call, and each
-    /// tool result becomes a `user` turn holding a single `tool_result` block
-    /// addressed by `tool_use_id`.
+    /// `text` (when non-empty) plus one `tool_use` block per call, and a
+    /// contiguous run of tool results becomes a *single* `user` turn holding
+    /// one `tool_result` block per call, in call order. The Messages API
+    /// rejects consecutive same-role turns, so a run that answered several
+    /// `tool_use` blocks must not be emitted as one user turn each.
     pub(crate) fn build_body(&self, request: &CompletionRequest) -> Value {
         let system_parts: Vec<&str> = request
             .messages
@@ -86,15 +88,31 @@ impl AnthropicClient {
             .map(|message| message.content.as_str())
             .collect();
 
+        let mut messages = Vec::with_capacity(request.messages.len());
+        // Blocks of the tool-result run currently being accumulated.
+        let mut pending_results: Option<Vec<Value>> = None;
+
+        for message in request.messages.iter().filter(|m| m.role != Role::System) {
+            match (message.role == Role::Tool, message.tool_call_id.as_deref()) {
+                (true, Some(call_id)) => {
+                    pending_results
+                        .get_or_insert_with(Vec::new)
+                        .push(tool_result_block(call_id, message));
+                }
+                // Any other turn closes the open run first; an unaddressed
+                // tool result degrades to the plain text turn it always was.
+                _ => {
+                    flush_tool_results(&mut messages, &mut pending_results);
+                    messages.push(message_body(message));
+                }
+            }
+        }
+        flush_tool_results(&mut messages, &mut pending_results);
+
         let mut body = json!({
             "model": self.model,
             "max_tokens": request.max_tokens.unwrap_or(MAX_TOKENS),
-            "messages": request
-                .messages
-                .iter()
-                .filter(|message| message.role != Role::System)
-                .map(message_body)
-                .collect::<Vec<Value>>(),
+            "messages": messages,
         });
 
         if !system_parts.is_empty() {
@@ -153,7 +171,27 @@ impl ModelClient for AnthropicClient {
     }
 }
 
-/// Maps one conversation turn onto the Messages API schema.
+/// Appends the accumulated tool-result run as one `user` turn and clears it.
+fn flush_tool_results(messages: &mut Vec<Value>, pending: &mut Option<Vec<Value>>) {
+    if let Some(blocks) = pending.take() {
+        messages.push(json!({"role": "user", "content": blocks}));
+    }
+}
+
+/// One `tool_result` content block addressing an assistant `tool_use` id.
+fn tool_result_block(call_id: &str, message: &Message) -> Value {
+    json!({
+        "type": "tool_result",
+        "tool_use_id": call_id,
+        "content": [{"type": "text", "text": message.content}],
+        "is_error": message.is_error,
+    })
+}
+
+/// Maps one non-aggregated conversation turn onto the Messages API schema.
+/// Addressed tool results are merged by [`AnthropicClient::build_body`]; the
+/// `Role::Tool` arm here only covers a result without a `tool_call_id`, which
+/// cannot be addressed by `tool_use_id` and degrades to a plain text turn.
 fn message_body(message: &Message) -> Value {
     match message.role {
         Role::Assistant if !message.tool_calls.is_empty() => {
@@ -171,21 +209,7 @@ fn message_body(message: &Message) -> Value {
             }));
             json!({"role": "assistant", "content": blocks})
         }
-        // Tool output rides in a user turn as a single tool_result block.
-        Role::Tool => match &message.tool_call_id {
-            Some(call_id) => json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": call_id,
-                    "content": [{"type": "text", "text": message.content}],
-                    "is_error": message.is_error,
-                }],
-            }),
-            // A result without a call id cannot be addressed by tool_use_id;
-            // degrade to the plain text turn older conversations used.
-            None => json!({"role": "user", "content": tool_text(message)}),
-        },
+        Role::Tool => json!({"role": "user", "content": tool_text(message)}),
         _ => json!({"role": api_role(&message.role), "content": message.content}),
     }
 }
@@ -376,6 +400,98 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn consecutive_tool_results_merge_into_one_user_turn() {
+        let client = client();
+        let call_one = ToolCall {
+            call_id: "call-1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path": "a.txt"}),
+        };
+        let call_two = ToolCall {
+            call_id: "call-2".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path": "b.txt"}),
+        };
+        let request = CompletionRequest::new(vec![
+            Message::user("read both"),
+            Message::assistant_with_tool_calls("", vec![call_one, call_two]),
+            Message::tool_result("call-1", "A", false),
+            Message::tool_result("call-2", "B", true),
+        ]);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        // The assistant turn plus exactly one merged user turn answer both calls.
+        assert_eq!(messages.len(), 3);
+        let merged = &messages[2];
+        assert_eq!(merged["role"], "user");
+        let blocks = merged["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+
+        let ids: Vec<&str> = blocks
+            .iter()
+            .map(|block| block["tool_use_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["call-1", "call-2"]);
+
+        assert_eq!(
+            blocks[0],
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": "call-1",
+                "content": [{"type": "text", "text": "A"}],
+                "is_error": false
+            })
+        );
+        assert_eq!(
+            blocks[1],
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": "call-2",
+                "content": [{"type": "text", "text": "B"}],
+                "is_error": true
+            })
+        );
+    }
+
+    #[test]
+    fn tool_results_split_by_an_assistant_turn_merge_per_segment() {
+        let client = client();
+        let first = ToolCall {
+            call_id: "call-1".into(),
+            name: "echo".into(),
+            args: serde_json::json!({}),
+        };
+        let second = ToolCall {
+            call_id: "call-2".into(),
+            name: "echo".into(),
+            args: serde_json::json!({}),
+        };
+        let request = CompletionRequest::new(vec![
+            Message::assistant_with_tool_calls("", vec![first]),
+            Message::tool_result("call-1", "one", false),
+            Message::assistant_with_tool_calls("again", vec![second]),
+            Message::tool_result("call-2", "two", false),
+        ]);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+
+        let first_user = &messages[1];
+        assert_eq!(first_user["role"], "user");
+        let first_blocks = first_user["content"].as_array().unwrap();
+        assert_eq!(first_blocks.len(), 1);
+        assert_eq!(first_blocks[0]["tool_use_id"], "call-1");
+
+        let second_user = &messages[3];
+        assert_eq!(second_user["role"], "user");
+        let second_blocks = second_user["content"].as_array().unwrap();
+        assert_eq!(second_blocks.len(), 1);
+        assert_eq!(second_blocks[0]["tool_use_id"], "call-2");
     }
 
     #[test]
