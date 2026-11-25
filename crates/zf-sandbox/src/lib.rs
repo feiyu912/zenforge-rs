@@ -155,6 +155,15 @@ pub fn detect_backend(root: &Path) -> Arc<dyn Sandbox> {
     Arc::new(NoopSandbox)
 }
 
+/// The sandbox a fresh process should use for `root`.
+///
+/// This is the entry point hosts are expected to call: it is the same as
+/// [`detect_backend`] but names the intent (a safe default), so wiring code
+/// reads as "use the default sandbox" rather than "detect a backend".
+pub fn default_sandbox(root: &Path) -> Arc<dyn Sandbox> {
+    detect_backend(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
