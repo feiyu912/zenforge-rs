@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
 use zf_core::{Event as RunEvent, EventRecord, RunId};
 use zf_runtime::Runner;
 use zf_store::JsonlEventLog;
@@ -76,14 +77,28 @@ impl RunStatus {
 pub struct AppState {
     pub runner: Arc<Runner>,
     pub event_log: Arc<JsonlEventLog>,
+    /// The broker runs consult for approval. Present when the server was
+    /// wired with gates; `None` keeps the older construction path (tests,
+    /// embedded callers) working.
+    pub approvals: Option<Arc<ApprovalBroker>>,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
 impl AppState {
     pub fn new(runner: Arc<Runner>, event_log: Arc<JsonlEventLog>) -> Self {
+        Self::with_approvals(runner, event_log, None)
+    }
+
+    /// Builds state whose approval endpoints talk to `approvals`.
+    pub fn with_approvals(
+        runner: Arc<Runner>,
+        event_log: Arc<JsonlEventLog>,
+        approvals: Option<Arc<ApprovalBroker>>,
+    ) -> Self {
         Self {
             runner,
             event_log,
+            approvals,
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -112,6 +127,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs", post(create_run))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(run_events))
+        .route("/runs/{run_id}/cancel", post(cancel_run))
+        .route("/approvals", get(list_approvals))
+        .route("/approvals/{approval_id}", post(resolve_approval))
         .with_state(state)
 }
 
@@ -335,6 +353,70 @@ async fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).await?;
     Ok(bytes)
+}
+
+/// Cancels the in-flight run `run_id`.
+///
+/// `202 Accepted` when this process is running it, `404` otherwise. The
+/// cancellation interrupts the model call, tool execution or approval wait in
+/// flight and records a `run_cancelled` event plus a failed checkpoint.
+async fn cancel_run(State(state): State<AppState>, UrlPath(run_id): UrlPath<String>) -> Response {
+    if state.run_status(&run_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown run `{run_id}`") })),
+        )
+            .into_response();
+    }
+    state.runner.cancel_run(&RunId(run_id));
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+/// Lists the approval requests currently waiting for a decision.
+async fn list_approvals(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let approvals = state
+        .approvals
+        .as_ref()
+        .map(|broker| broker.pending())
+        .unwrap_or_default();
+    Json(serde_json::json!({ "approvals": approvals }))
+}
+
+#[derive(Deserialize)]
+struct ResolveApprovalRequest {
+    #[serde(flatten)]
+    decision: ApprovalDecision,
+}
+
+/// Resolves one pending approval on behalf of the operator.
+///
+/// Body shape follows the `Decision` enum: `{"decision":"approved"}`,
+/// `{"decision":"approved_for_session"}` or
+/// `{"decision":"denied","reason":"..."}`.
+async fn resolve_approval(
+    State(state): State<AppState>,
+    UrlPath(approval_id): UrlPath<String>,
+    Json(body): Json<ResolveApprovalRequest>,
+) -> Response {
+    let Some(broker) = state.approvals.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "approvals are not configured" })),
+        )
+            .into_response();
+    };
+    match broker.resolve(&approval_id, body.decision, Approver::User) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(error) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
