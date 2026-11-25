@@ -1,41 +1,108 @@
 //! HTTP/SSE server for the Zenforge runtime.
 //!
-//! MVP shape (milestone M7): a `POST /runs` request runs one prompt to
-//! completion inside the request, while `GET /runs/{run_id}/events` replays
-//! the run's JSONL event log and then tails it with a short poll interval.
+//! `POST /runs` starts a run in the background and answers `202 Accepted`
+//! with its `run_id`; pass `?wait=true` to keep the old synchronous shape
+//! (`200` with the finished content). `GET /runs/{run_id}` reports the
+//! server's in-memory status and `GET /runs/{run_id}/events` streams the
+//! run's events as server-sent events.
+//!
+//! The SSE endpoint tails `events.jsonl` on disk instead of subscribing to
+//! the runner's in-process broadcast channel: the broadcast exists only
+//! inside one process, so a subscriber that reconnects, arrives after a
+//! restart, or lands on another replica of a multi-instance deployment could
+//! never see a run's past or live events through it. The JSONL file is the
+//! durable source of truth every replica shares, and tailing it keeps the
+//! stream correct regardless of which process drove the run.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::response::Response;
 use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use zf_core::{Event as RunEvent, RunId};
+use zf_core::{Event as RunEvent, EventRecord, RunId};
 use zf_runtime::Runner;
-use zf_store::{EventLog, JsonlEventLog};
+use zf_store::JsonlEventLog;
 
-/// How often the SSE endpoint re-reads `events.jsonl` for new records.
+pub mod cycling_model;
+
+pub use cycling_model::CyclingFakeModel;
+
+/// How often the SSE endpoint checks `events.jsonl` for newly appended bytes.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-/// Hard cap on how long a single event stream stays open.
-const STREAM_LIMIT: Duration = Duration::from_secs(60);
-/// Buffer between the polling task and the response body.
+/// How long the SSE endpoint stays quiet before sending a comment keep-alive.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Buffer between the tailing task and the response body.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
-/// Shared server state: one runner plus the event log it writes to.
+/// Lifecycle state of a run as tracked by this server process.
+///
+/// The registry is only an in-memory convenience for `GET /runs/{run_id}`;
+/// the JSONL event log on disk remains the durable record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    Running,
+    Completed { content: String },
+    Failed { error: String },
+}
+
+impl RunStatus {
+    /// Wire name used in status responses.
+    pub fn label(&self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Completed { .. } => "completed",
+            RunStatus::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// Shared server state: one runner, the event log it writes to, and the
+/// in-memory status of every run this process has started.
 #[derive(Clone)]
 pub struct AppState {
     pub runner: Arc<Runner>,
     pub event_log: Arc<JsonlEventLog>,
+    runs: Arc<Mutex<HashMap<String, RunStatus>>>,
+}
+
+impl AppState {
+    pub fn new(runner: Arc<Runner>, event_log: Arc<JsonlEventLog>) -> Self {
+        Self {
+            runner,
+            event_log,
+            runs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the tracked status of `run_id`, if this process started it.
+    pub fn run_status(&self, run_id: &str) -> Option<RunStatus> {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+    }
+
+    fn set_run_status(&self, run_id: String, status: RunStatus) {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(run_id, status);
+    }
 }
 
 /// Builds the axum router for the given state.
@@ -43,6 +110,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/runs", post(create_run))
+        .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(run_events))
         .with_state(state)
 }
@@ -62,23 +130,112 @@ struct CreateRunRequest {
     prompt: String,
 }
 
+#[derive(Deserialize)]
+struct CreateRunParams {
+    #[serde(default)]
+    wait: bool,
+}
+
 #[derive(Serialize)]
 struct CreateRunResponse {
     run_id: String,
     content: String,
 }
 
-/// Runs one prompt synchronously and returns the finished outcome.
-async fn create_run(State(state): State<AppState>, Json(body): Json<CreateRunRequest>) -> Response {
-    match state.runner.run(&body.prompt).await {
-        Ok(outcome) => Json(CreateRunResponse {
-            run_id: outcome.run_id.0,
-            content: outcome.content,
+/// Starts one prompt. By default the run is registered as `Running`, driven
+/// on a background task, and the `run_id` is returned immediately with
+/// `202 Accepted`; `?wait=true` drives it inside the request and returns the
+/// finished `200` outcome instead.
+async fn create_run(
+    State(state): State<AppState>,
+    Query(params): Query<CreateRunParams>,
+    Json(body): Json<CreateRunRequest>,
+) -> Response {
+    if params.wait {
+        return match state.runner.run(&body.prompt).await {
+            Ok(outcome) => {
+                state.set_run_status(
+                    outcome.run_id.0.clone(),
+                    RunStatus::Completed {
+                        content: outcome.content.clone(),
+                    },
+                );
+                Json(CreateRunResponse {
+                    run_id: outcome.run_id.0,
+                    content: outcome.content,
+                })
+                .into_response()
+            }
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+
+    let run_id = RunId::new();
+    state.set_run_status(run_id.0.clone(), RunStatus::Running);
+    let runner = state.runner.clone();
+    let spawning_state = state.clone();
+    let spawned_id = run_id.clone();
+    let prompt = body.prompt;
+    tokio::spawn(async move {
+        let status = match runner.run_with_id(spawned_id.clone(), &prompt).await {
+            Ok(outcome) => RunStatus::Completed {
+                content: outcome.content,
+            },
+            Err(error) => RunStatus::Failed {
+                error: error.to_string(),
+            },
+        };
+        spawning_state.set_run_status(spawned_id.0, status);
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "run_id": run_id.0 })),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct RunStatusResponse {
+    run_id: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Reports the tracked status of one run, or `404` when this process did not
+/// start it.
+async fn get_run(State(state): State<AppState>, UrlPath(run_id): UrlPath<String>) -> Response {
+    match state.run_status(&run_id) {
+        Some(RunStatus::Running) => Json(RunStatusResponse {
+            run_id,
+            status: RunStatus::Running.label(),
+            content: None,
+            error: None,
         })
         .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": error.to_string() })),
+        Some(RunStatus::Completed { content }) => Json(RunStatusResponse {
+            run_id,
+            status: "completed",
+            content: Some(content),
+            error: None,
+        })
+        .into_response(),
+        Some(RunStatus::Failed { error }) => Json(RunStatusResponse {
+            run_id,
+            status: "failed",
+            content: None,
+            error: Some(error),
+        })
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown run" })),
         )
             .into_response(),
     }
@@ -86,13 +243,18 @@ async fn create_run(State(state): State<AppState>, Json(body): Json<CreateRunReq
 
 /// Streams a run's persisted events as server-sent events.
 ///
-/// Every record is sent as `event: <type>` plus its JSON body under `data:`;
-/// already-written records are replayed first, then the file is polled for
-/// new ones. The stream ends after `run_completed`/`run_failed` or once the
-/// [`STREAM_LIMIT`] is reached.
+/// Every record is sent as `event: <type>` plus its JSON body under `data:`
+/// with an empty line terminating the frame. The endpoint tails the run's
+/// `events.jsonl` file incrementally: the first round replays everything from
+/// byte 0, and each later poll only reads bytes appended since the previous
+/// offset, so the cost of a long stream stays linear in the number of new
+/// events rather than re-reading and re-parsing the whole file. After
+/// `run_completed`/`run_failed`/`run_cancelled` and one quiet poll interval
+/// the stream ends; 15 seconds of silence produce a comment keep-alive frame
+/// instead of terminating, so long-running runs are never cut off.
 async fn run_events(
     State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    UrlPath(run_id): UrlPath<String>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     Sse::new(event_stream(state.event_log, RunId(run_id)))
 }
@@ -103,37 +265,76 @@ fn event_stream(
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(async move {
-        let deadline = Instant::now() + STREAM_LIMIT;
-        let mut sent = 0usize;
+        let path = event_log.events_path(&run_id);
+        let mut offset: u64 = 0;
+        let mut partial: Vec<u8> = Vec::new();
+        let mut terminal_seen = false;
+        let mut last_frame = Instant::now();
         loop {
-            // A missing file just means the run has not written anything yet;
-            // keep polling until it appears or the stream deadline passes.
-            if let Ok(records) = event_log.read_all(&run_id).await {
-                while sent < records.len() {
-                    let record = &records[sent];
-                    sent += 1;
-                    let event = Event::default()
-                        .event(record.event.type_name())
-                        .data(serde_json::to_string(record).expect("event record serializes"));
+            let mut fresh_bytes = false;
+            if let Ok(bytes) = read_from(&path, offset).await
+                && !bytes.is_empty()
+            {
+                fresh_bytes = true;
+                offset += bytes.len() as u64;
+                partial.extend_from_slice(&bytes);
+                while let Some(newline) = partial.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<u8> = partial.drain(..=newline).collect();
+                    let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(record) = serde_json::from_str::<EventRecord>(&line) else {
+                        continue;
+                    };
                     let terminal = matches!(
                         record.event,
-                        RunEvent::RunCompleted { .. } | RunEvent::RunFailed { .. }
+                        RunEvent::RunCompleted { .. }
+                            | RunEvent::RunFailed { .. }
+                            | RunEvent::RunCancelled { .. }
                     );
+                    let event = Event::default()
+                        .event(record.event.type_name())
+                        .data(serde_json::to_string(&record).expect("event record serializes"));
                     if tx.send(Ok(event)).await.is_err() {
                         return; // client hung up
                     }
-                    if terminal {
-                        return;
-                    }
+                    terminal_seen |= terminal;
                 }
+                last_frame = Instant::now();
             }
-            if Instant::now() >= deadline {
+            // End one quiet poll interval after the terminal event, so bytes
+            // appended concurrently with it are still delivered.
+            if terminal_seen && !fresh_bytes {
                 return;
+            }
+            if last_frame.elapsed() >= KEEP_ALIVE_INTERVAL {
+                if tx
+                    .send(Ok(Event::default().comment("keep-alive")))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                last_frame = Instant::now();
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     });
     ReceiverStream::new(rx)
+}
+
+/// Reads the bytes appended to `path` after `offset`.
+///
+/// A missing file is reported as an error; the caller treats it as "nothing
+/// written yet" and keeps polling, because the run may not have started
+/// writing when the subscriber connects.
+async fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

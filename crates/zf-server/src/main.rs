@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use zf_core::{Config, ToolCall};
-use zf_model::{CompletionResponse, FakeModel};
+use zf_model::CompletionResponse;
 use zf_runtime::Runner;
-use zf_server::{AppState, serve};
+use zf_server::{AppState, CyclingFakeModel, serve};
 use zf_store::{JsonlEventLog, MemoryCheckpointStore};
 use zf_tools::ToolRegistry;
 
@@ -71,8 +71,8 @@ async fn main() -> std::io::Result<()> {
 }
 
 /// Builds the shared state: JSONL events under `<data-dir>/sessions`, in-memory
-/// checkpoints, and the same two-step fake script the CLI demo uses (read
-/// `hello.txt` once, then finish with text).
+/// checkpoints, and a cycling two-step demo script (read `hello.txt`, then
+/// finish with text) that restarts for every run instead of running dry.
 fn build_state(workspace: &Path, data_dir: &Path) -> std::io::Result<AppState> {
     let event_log = Arc::new(JsonlEventLog::new(data_dir.join("sessions")));
     let tools = ToolRegistry::with_builtins(workspace)
@@ -89,7 +89,7 @@ fn build_state(workspace: &Path, data_dir: &Path) -> std::io::Result<AppState> {
         CompletionResponse::text("task complete"),
     ];
     let runner = Runner::new(
-        Arc::new(FakeModel::new(script)),
+        Arc::new(CyclingFakeModel::new(script)),
         tools,
         event_log.clone(),
         Arc::new(MemoryCheckpointStore::default()),
@@ -98,8 +98,5 @@ fn build_state(workspace: &Path, data_dir: &Path) -> std::io::Result<AppState> {
             workspace_root: workspace.to_path_buf(),
         },
     );
-    Ok(AppState {
-        runner: Arc::new(runner),
-        event_log,
-    })
+    Ok(AppState::new(Arc::new(runner), event_log))
 }
