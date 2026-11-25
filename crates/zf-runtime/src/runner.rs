@@ -99,7 +99,12 @@ impl Runner {
     }
 
     pub async fn run(&self, prompt: &str) -> Result<RunOutcome> {
-        let run_id = RunId::new();
+        self.run_with_id(RunId::new(), prompt).await
+    }
+
+    /// Like [`Runner::run`] but with a caller-chosen run id, so a server can
+    /// return the id before driving starts.
+    pub async fn run_with_id(&self, run_id: RunId, prompt: &str) -> Result<RunOutcome> {
         let mut seq = 0u64;
         let mut messages = vec![
             Message::system("You are a helpful agent. Use tools when needed."),
