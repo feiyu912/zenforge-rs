@@ -150,3 +150,137 @@ fn fork_starts_new_run_in_its_own_session_directory() {
         std::fs::read_to_string(sessions.join(&parent_id).join("events.jsonl")).unwrap();
     assert_eq!(parent_events.lines().count(), 8, "parent log is untouched");
 }
+
+#[test]
+fn tools_lists_the_builtin_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .arg("tools")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for name in ["list_dir", "read_file", "shell", "write_file"] {
+        let line = format!("{name}: ");
+        assert!(stdout.contains(&line), "missing `{line}` in:\n{stdout}");
+    }
+    assert!(stdout.contains("Run a shell command"));
+}
+
+fn latest_run_events(dir: &std::path::Path) -> String {
+    let sessions = dir.join(".zenforge-rs/sessions");
+    let run_dir = std::fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .max_by_key(|path| std::fs::metadata(path).unwrap().modified().unwrap())
+        .expect("at least one run directory");
+    std::fs::read_to_string(run_dir.join("events.jsonl")).unwrap()
+}
+
+#[test]
+fn run_with_a_denying_policy_reports_the_tool_result_as_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    // An empty rule set denies every tool and command.
+    std::fs::write(dir.path().join("deny.json"), r#"{"rules": []}"#).unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .args(["run", "read hello.txt", "--policy", "deny.json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The denial is visible to the model, so the scripted run still completes.
+    assert!(stdout.contains("content: task complete"));
+
+    let events = latest_run_events(dir.path());
+    let tool_result = events
+        .lines()
+        .find(|line| line.contains("\"type\":\"tool_result\""))
+        .expect("a tool result");
+    assert!(tool_result.contains("\"is_error\":true"), "{tool_result}");
+    assert!(tool_result.contains("denied by policy"), "{tool_result}");
+}
+
+#[test]
+fn policy_check_prints_the_evaluation_as_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("policy.json"),
+        r#"{"rules": [{"decision": "allow", "match": {"command_prefix": ["git", "status"]}}]}"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let allowed = Command::new(bin)
+        .args([
+            "policy-check",
+            "--policy",
+            "policy.json",
+            "git",
+            "status",
+            "--short",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(allowed.status.success());
+    let stdout = String::from_utf8_lossy(&allowed.stdout);
+    assert!(stdout.contains("\"decision\": \"allow\""), "{stdout}");
+    assert!(stdout.contains("\"matched_rule_index\": 0"), "{stdout}");
+
+    let denied = Command::new(bin)
+        .args(["policy-check", "--policy", "policy.json", "git", "push"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(denied.status.success());
+    let stdout = String::from_utf8_lossy(&denied.stdout);
+    assert!(stdout.contains("\"decision\": \"deny\""), "{stdout}");
+}
+
+#[test]
+fn workflow_runs_a_definition_on_the_builtin_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    std::fs::write(
+        dir.path().join("flow.json"),
+        r#"{
+            "name": "read-hello",
+            "steps": [
+                {"id": "load", "tool": "read_file", "args": {"path": "hello.txt"}},
+                {"id": "list", "tool": "list_dir", "args": {}, "depends_on": ["load"]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .args(["workflow", "flow.json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("load: completed"), "{stdout}");
+    assert!(stdout.contains("list: completed"), "{stdout}");
+    assert!(stdout.contains("workflow: completed"), "{stdout}");
+}
