@@ -2,14 +2,20 @@
 //!
 //! Each provider is a thin adapter over its chat API: one
 //! [`CompletionRequest`](crate::CompletionRequest) in, one
-//! [`CompletionResponse`](crate::CompletionResponse) out. Streaming is not
-//! wired into the [`ModelClient`](crate::ModelClient) trait yet; that is an
-//! M3 leftover scheduled for the runtime integration milestone.
-//! [`crate::sse::SseParser`] already exists so streaming can be built on it
-//! without touching the non-streaming contract.
+//! [`CompletionResponse`](crate::CompletionResponse) out.
+//!
+//! Both providers also implement
+//! [`ModelClient::complete_streamed`](crate::ModelClient::complete_streamed):
+//! the body gains `"stream": true`, the response bytes are fed through
+//! [`crate::sse::SseParser`], and each content slice is forwarded while tool
+//! calls are accumulated by index. The assembled response has the same shape
+//! as the non-streaming one, so callers never branch on which transport ran.
 
 pub mod anthropic;
 pub mod openai;
+
+#[cfg(test)]
+pub(crate) mod test_server;
 
 pub use anthropic::AnthropicClient;
 pub use openai::OpenAiClient;

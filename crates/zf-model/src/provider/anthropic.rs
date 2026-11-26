@@ -826,4 +826,144 @@ mod tests {
     fn malformed_json_is_an_error() {
         assert!(AnthropicClient::parse_body("<html>").is_err());
     }
+
+    #[test]
+    fn stream_body_keeps_the_plain_body_and_adds_the_flag() {
+        let client = client();
+        let request = CompletionRequest::new(vec![Message::user("hi")]);
+
+        let plain = serde_json::to_value(client.build_body(&request)).unwrap();
+        let streamed = serde_json::to_value(client.build_stream_body(&request)).unwrap();
+
+        assert_eq!(streamed["stream"], serde_json::json!(true));
+        assert_eq!(streamed["model"], plain["model"]);
+        assert_eq!(streamed["messages"], plain["messages"]);
+    }
+}
+
+/// A client aimed at the loopback server that ignores environment proxies.
+#[cfg(test)]
+fn local_client(base_url: &str) -> AnthropicClient {
+    AnthropicClient {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build a proxy-free client"),
+        api_key: "sk-ant-test".into(),
+        base_url: base_url.into(),
+        model: "claude-test".into(),
+    }
+}
+
+/// Drives one `complete_streamed` call against a local SSE server.
+#[cfg(test)]
+async fn stream_once(
+    body: &str,
+) -> (
+    Result<CompletionResponse>,
+    Vec<String>,
+    crate::provider::test_server::SseServer,
+) {
+    let server = crate::provider::test_server::SseServer::start(body).await;
+    let client = local_client(server.base_url());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let response = client
+        .complete_streamed(CompletionRequest::new(vec![Message::user("hi")]), Some(tx))
+        .await;
+
+    let mut deltas = Vec::new();
+    while let Ok(delta) = rx.try_recv() {
+        deltas.push(delta);
+    }
+    (response, deltas, server)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    const SSE: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[]}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\
+         \"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\
+         \"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\
+         \"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\
+         \"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\
+         \"name\":\"read_file\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\
+         \"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\
+         \"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    #[tokio::test]
+    async fn deltas_arrive_in_order_and_assemble_into_the_response() {
+        let (response, deltas, server) = stream_once(SSE).await;
+        let response = response.expect("the stream must succeed");
+
+        assert_eq!(deltas, ["Hel", "lo"]);
+        assert_eq!(response.content, "Hello");
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].call_id, "toolu_1");
+        assert_eq!(response.tool_calls[0].name, "read_file");
+        assert_eq!(
+            response.tool_calls[0].args,
+            serde_json::json!({"path": "a.txt"})
+        );
+
+        let request = server.request().await;
+        assert!(request.starts_with("POST /v1/messages "));
+        assert!(request.contains("\"stream\":true"));
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_message_stop_still_returns_what_arrived() {
+        let body = "data: {\"type\":\"content_block_delta\",\"index\":0,\
+                    \"delta\":{\"type\":\"text_delta\",\"text\":\"tail\"}}\n\n";
+        let (response, deltas, _) = stream_once(body).await;
+        let response = response.expect("end of stream ends the call");
+
+        assert_eq!(deltas, ["tail"]);
+        assert_eq!(response.content, "tail");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_frame_is_reported_as_a_model_error() {
+        let (response, deltas, _) = stream_once("data: {not json}\n\n").await;
+
+        assert!(response.is_err());
+        assert!(deltas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_accumulated_input_is_reported_with_the_call_id() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\
+             \"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\
+             \"name\":\"read_file\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\
+             \"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{oops\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (response, _, _) = stream_once(body).await;
+
+        let error = response.expect_err("broken input must fail");
+        assert!(error.to_string().contains("toolu_9"));
+    }
 }

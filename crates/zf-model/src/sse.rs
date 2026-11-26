@@ -7,9 +7,9 @@
 //! lines dispatch, and comment (`:`) and `event:`/`id:`/`retry:` lines are
 //! ignored.
 //!
-//! M3 leftover: the parser is intentionally not wired into
-//! [`ModelClient`](crate::ModelClient) yet; streaming integration is
-//! scheduled for the runtime integration milestone.
+//! [`ModelClient::complete_streamed`](crate::ModelClient::complete_streamed)
+//! feeds provider response bytes through this parser, so a stream can be split
+//! at any byte boundary without losing or reordering a frame.
 
 /// Incremental parser for `text/event-stream` data payloads.
 #[derive(Debug, Default)]
