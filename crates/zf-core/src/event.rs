@@ -22,6 +22,14 @@ pub enum Event {
         content: String,
         tool_calls: Vec<ToolCall>,
     },
+    /// One incremental slice of an assistant message that is still arriving.
+    ///
+    /// Streamed runs append these between [`Event::ModelRequest`] and the
+    /// final [`Event::ModelResponse`], which keeps carrying the assembled
+    /// content and tool calls.
+    ModelDelta {
+        content: String,
+    },
     ToolCall {
         call_id: String,
         name: String,
@@ -55,6 +63,7 @@ impl Event {
             Event::RunResumed { .. } => "run_resumed",
             Event::ModelRequest { .. } => "model_request",
             Event::ModelResponse { .. } => "model_response",
+            Event::ModelDelta { .. } => "model_delta",
             Event::ToolCall { .. } => "tool_call",
             Event::ToolResult { .. } => "tool_result",
             Event::RunCompleted { .. } => "run_completed",
@@ -155,6 +164,28 @@ mod tests {
         assert_eq!(back, record);
         match back.event {
             Event::RunCancelled { run_id } => assert_eq!(run_id, id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn model_delta_roundtrips_with_type_name() {
+        let record = EventRecord::new(
+            4,
+            Event::ModelDelta {
+                content: "partial".into(),
+            },
+        );
+        assert_eq!(record.event.type_name(), "model_delta");
+
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.contains("\"type\":\"model_delta\""));
+        assert!(line.contains("\"content\":\"partial\""));
+
+        let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+        match back.event {
+            Event::ModelDelta { content } => assert_eq!(content, "partial"),
             other => panic!("unexpected event: {other:?}"),
         }
     }
