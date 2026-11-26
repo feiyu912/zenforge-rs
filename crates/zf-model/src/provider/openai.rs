@@ -1,11 +1,14 @@
 //! OpenAI chat-completions provider.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zf_core::{Message, Result, Role, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
+use crate::sse::SseParser;
 use crate::{CompletionRequest, CompletionResponse, ModelClient};
 
 /// Environment variable holding the API key. Required by [`OpenAiClient::from_env`].
@@ -95,6 +98,14 @@ impl OpenAiClient {
         body
     }
 
+    /// [`Self::build_body`] plus the `stream` flag, which is what makes the
+    /// endpoint answer with `text/event-stream` instead of one JSON document.
+    pub(crate) fn build_stream_body(&self, request: &CompletionRequest) -> Value {
+        let mut body = self.build_body(request);
+        body["stream"] = json!(true);
+        body
+    }
+
     fn build_request(&self, body: &Value) -> reqwest::RequestBuilder {
         self.http
             .post(self.chat_completions_url())
@@ -150,6 +161,144 @@ impl ModelClient for OpenAiClient {
             .map_err(|err| ZfError::Model(format!("openai response read failed: {err}")))?;
         Self::parse_body(&text)
     }
+
+    async fn complete_streamed(
+        &self,
+        request: CompletionRequest,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<CompletionResponse> {
+        let body = self.build_stream_body(&request);
+        // The handshake retries exactly like `complete`: a 429, 5xx or connect
+        // failure means no body byte has been consumed, so no delta has reached
+        // the caller and replaying the request is unobservable. Everything
+        // after this point is deliberately not retried -- a failure mid-stream
+        // is returned as-is, because a second attempt would re-send slices the
+        // caller has already seen.
+        let response = send_with_retry("openai", || self.build_request(&body)).await?;
+
+        let mut parser = SseParser::new();
+        let mut content = String::new();
+        let mut calls: BTreeMap<u32, PendingToolCall> = BTreeMap::new();
+        let mut response = response;
+        let mut finished = false;
+
+        // `chunk()` yields whatever the transport has buffered, so one frame
+        // may arrive split across chunks and several may share one.
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| ZfError::Model(format!("openai stream read failed: {err}")))?
+        {
+            for payload in parser.feed(&chunk) {
+                finished = apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())?;
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        // A provider that closes without a trailing blank line still has one
+        // pending event in the parser.
+        if !finished {
+            for payload in parser.finish() {
+                if apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())? {
+                    break;
+                }
+            }
+        }
+
+        let mut tool_calls = Vec::with_capacity(calls.len());
+        for (_, call) in calls {
+            tool_calls.push(call.finish()?);
+        }
+        Ok(CompletionResponse {
+            content,
+            tool_calls,
+        })
+    }
+}
+
+/// One tool call being reassembled from the chunks that stream it.
+#[derive(Debug, Default)]
+struct PendingToolCall {
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
+impl PendingToolCall {
+    /// Turns the accumulated fragments into a [`ToolCall`], parsing the
+    /// arguments with the same rules as the non-streaming path.
+    fn finish(self) -> Result<ToolCall> {
+        let args = if self.arguments.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&self.arguments).map_err(|err| {
+                ZfError::Model(format!(
+                    "openai tool call `{}` carried invalid arguments: {err}",
+                    self.call_id
+                ))
+            })?
+        };
+        Ok(ToolCall {
+            call_id: self.call_id,
+            name: self.name,
+            args,
+        })
+    }
+}
+
+/// Applies one `data:` payload, returning `true` once `[DONE]` was seen.
+///
+/// Content fragments are appended *and* forwarded, so the caller's channel
+/// sees the exact ordered slices the provider sent. Tool-call fragments carry
+/// no `index`-stable identity beyond `index` itself, so fragments are
+/// accumulated per index and only ordered at the end.
+fn apply_stream_frame(
+    payload: &str,
+    content: &mut String,
+    calls: &mut BTreeMap<u32, PendingToolCall>,
+    delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<bool> {
+    if payload.trim() == "[DONE]" {
+        return Ok(true);
+    }
+
+    let chunk: ChatChunk = serde_json::from_str(payload)
+        .map_err(|err| ZfError::Model(format!("openai stream frame was not JSON: {err}")))?;
+    let Some(choice) = chunk.choices.into_iter().next() else {
+        // Keep-alive and usage-only frames carry no choices.
+        return Ok(false);
+    };
+
+    if let Some(text) = choice.delta.content
+        && !text.is_empty()
+    {
+        content.push_str(&text);
+        if let Some(delta) = delta {
+            // A closed receiver only means the caller stopped listening.
+            let _ = delta.send(text);
+        }
+    }
+
+    for fragment in choice.delta.tool_calls {
+        let call = calls.entry(fragment.index).or_default();
+        if let Some(id) = fragment.id {
+            call.call_id.push_str(&id);
+        }
+        if let Some(function) = fragment.function {
+            if let Some(name) = function.name {
+                call.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                call.arguments.push_str(&arguments);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 /// Maps one conversation turn onto the OpenAI message schema.
@@ -232,6 +381,47 @@ struct ChatFunctionCall {
     name: String,
     #[serde(default)]
     arguments: String,
+}
+
+/// One `data:` frame of a streamed completion.
+#[derive(Debug, Deserialize)]
+struct ChatChunk {
+    #[serde(default)]
+    choices: Vec<ChatChunkChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChunkChoice {
+    #[serde(default)]
+    delta: ChatDelta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChatDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ChatDeltaToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatDeltaToolCall {
+    /// Position of the call in the assistant turn; fragments of one call share
+    /// it, which is what lets them be reassembled out of order.
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<ChatDeltaFunction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatDeltaFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 #[cfg(test)]
@@ -498,5 +688,18 @@ mod tests {
     #[test]
     fn malformed_json_is_an_error() {
         assert!(OpenAiClient::parse_body("<html>").is_err());
+    }
+
+    #[test]
+    fn stream_body_keeps_the_plain_body_and_adds_the_flag() {
+        let client = client();
+        let request = CompletionRequest::new(vec![Message::user("hi")]);
+
+        let plain = serde_json::to_value(client.build_body(&request)).unwrap();
+        let streamed = serde_json::to_value(client.build_stream_body(&request)).unwrap();
+
+        assert_eq!(streamed["stream"], serde_json::json!(true));
+        assert_eq!(streamed["model"], plain["model"]);
+        assert_eq!(streamed["messages"], plain["messages"]);
     }
 }
