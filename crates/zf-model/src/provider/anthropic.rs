@@ -1,11 +1,14 @@
 //! Anthropic Messages API provider.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zf_core::{Message, Result, Role, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
+use crate::sse::SseParser;
 use crate::{CompletionRequest, CompletionResponse, ModelClient};
 
 /// Environment variable holding the API key. Required by [`AnthropicClient::from_env`].
@@ -124,6 +127,14 @@ impl AnthropicClient {
         body
     }
 
+    /// [`Self::build_body`] plus the `stream` flag, which is what makes the
+    /// endpoint answer with `text/event-stream` instead of one JSON document.
+    pub(crate) fn build_stream_body(&self, request: &CompletionRequest) -> Value {
+        let mut body = self.build_body(request);
+        body["stream"] = json!(true);
+        body
+    }
+
     fn build_request(&self, body: &Value) -> reqwest::RequestBuilder {
         self.http
             .post(self.messages_url())
@@ -169,6 +180,150 @@ impl ModelClient for AnthropicClient {
             .map_err(|err| ZfError::Model(format!("anthropic response read failed: {err}")))?;
         Self::parse_body(&text)
     }
+
+    async fn complete_streamed(
+        &self,
+        request: CompletionRequest,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<CompletionResponse> {
+        let body = self.build_stream_body(&request);
+        // The handshake retries exactly like `complete`: a 429, 5xx or connect
+        // failure happens before any body byte is consumed, so no delta has
+        // reached the caller and replaying the request is unobservable.
+        // Everything after this point is deliberately not retried -- a failure
+        // mid-stream is returned as-is, because a second attempt would re-send
+        // slices the caller has already seen.
+        let response = send_with_retry("anthropic", || self.build_request(&body)).await?;
+
+        let mut parser = SseParser::new();
+        let mut content = String::new();
+        let mut calls: BTreeMap<u32, PendingToolUse> = BTreeMap::new();
+        let mut response = response;
+        let mut finished = false;
+
+        // `chunk()` yields whatever the transport has buffered, so one event
+        // may arrive split across chunks and several may share one.
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| ZfError::Model(format!("anthropic stream read failed: {err}")))?
+        {
+            for payload in parser.feed(&chunk) {
+                finished = apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())?;
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        // A provider that closes without a trailing blank line still has one
+        // pending event in the parser.
+        if !finished {
+            for payload in parser.finish() {
+                if apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())? {
+                    break;
+                }
+            }
+        }
+
+        let mut tool_calls = Vec::with_capacity(calls.len());
+        for (_, call) in calls {
+            tool_calls.push(call.finish()?);
+        }
+        Ok(CompletionResponse {
+            content,
+            tool_calls,
+        })
+    }
+}
+
+/// One `tool_use` block reassembled from its stream events.
+#[derive(Debug, Default)]
+struct PendingToolUse {
+    call_id: String,
+    name: String,
+    /// Concatenated `input_json_delta.partial_json` fragments; the block is
+    /// only valid JSON once the stream stops appending to it.
+    input: String,
+}
+
+impl PendingToolUse {
+    /// Turns the accumulated fragments into a [`ToolCall`], parsing the input
+    /// with the same rules as the non-streaming path.
+    fn finish(self) -> Result<ToolCall> {
+        let args = if self.input.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&self.input).map_err(|err| {
+                ZfError::Model(format!(
+                    "anthropic tool call `{}` carried invalid input: {err}",
+                    self.call_id
+                ))
+            })?
+        };
+        Ok(ToolCall {
+            call_id: self.call_id,
+            name: self.name,
+            args,
+        })
+    }
+}
+
+/// Applies one `data:` payload, returning `true` once `message_stop` was seen.
+///
+/// A `content_block_start` of type `tool_use` is the only event carrying the
+/// call id and name; the `input_json_delta` events that follow carry input
+/// fragments keyed by the same block index, which is what lets them be
+/// reassembled even when text and tool blocks interleave.
+fn apply_stream_frame(
+    payload: &str,
+    content: &mut String,
+    calls: &mut BTreeMap<u32, PendingToolUse>,
+    delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<bool> {
+    let event: StreamEvent = serde_json::from_str(payload)
+        .map_err(|err| ZfError::Model(format!("anthropic stream frame was not JSON: {err}")))?;
+
+    match event {
+        StreamEvent::ContentBlockStart {
+            index,
+            content_block: Some(StartedBlock::ToolUse { id, name }),
+        } => {
+            let call = calls.entry(index).or_default();
+            call.call_id = id;
+            call.name = name;
+        }
+        StreamEvent::ContentBlockDelta {
+            delta: Some(BlockDelta::TextDelta { text }),
+            ..
+        } => {
+            if !text.is_empty() {
+                content.push_str(&text);
+                if let Some(delta) = delta {
+                    // A closed receiver only means the caller stopped listening.
+                    let _ = delta.send(text);
+                }
+            }
+        }
+        StreamEvent::ContentBlockDelta {
+            index,
+            delta: Some(BlockDelta::InputJsonDelta { partial_json }),
+        } => {
+            calls
+                .entry(index)
+                .or_default()
+                .input
+                .push_str(&partial_json);
+        }
+        StreamEvent::MessageStop => return Ok(true),
+        // ping, message_start, message_delta, content_block_stop and unknown
+        // event types carry nothing this adapter needs.
+        _ => {}
+    }
+
+    Ok(false)
 }
 
 /// Appends the accumulated tool-result run as one `user` turn and clears it.
@@ -259,6 +414,55 @@ enum ContentBlock {
         name: String,
         #[serde(default)]
         input: serde_json::Value,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// One `data:` frame of a streamed message.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StreamEvent {
+    ContentBlockStart {
+        #[serde(default)]
+        index: u32,
+        #[serde(default)]
+        content_block: Option<StartedBlock>,
+    },
+    ContentBlockDelta {
+        #[serde(default)]
+        index: u32,
+        #[serde(default)]
+        delta: Option<BlockDelta>,
+    },
+    MessageStop,
+    #[serde(other)]
+    Other,
+}
+
+/// The block announced by `content_block_start`; only `tool_use` carries an
+/// identity worth keeping.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StartedBlock {
+    ToolUse {
+        id: String,
+        name: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BlockDelta {
+    TextDelta {
+        #[serde(default)]
+        text: String,
+    },
+    InputJsonDelta {
+        #[serde(default)]
+        partial_json: String,
     },
     #[serde(other)]
     Other,
