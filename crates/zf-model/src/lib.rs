@@ -68,6 +68,32 @@ impl CompletionResponse {
 #[async_trait]
 pub trait ModelClient: Send + Sync {
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse>;
+
+    /// Like [`ModelClient::complete`], but reports the assistant text while it
+    /// arrives.
+    ///
+    /// `delta` receives successive slices of the assistant content; it is
+    /// `None` when the caller only wants the assembled response. Providers
+    /// that can stream override this; the default keeps the non-streaming
+    /// contract authoritative and forwards the whole content as exactly one
+    /// delta, so every model supports the same streamed call.
+    ///
+    /// The returned response is always the assembled one, so a caller that
+    /// ignores the channel sees exactly what [`ModelClient::complete`] would
+    /// have returned.
+    async fn complete_streamed(
+        &self,
+        request: CompletionRequest,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<CompletionResponse> {
+        let response = self.complete(request).await?;
+        if let Some(delta) = delta {
+            // A closed receiver means the caller stopped listening, which is
+            // not a failure of the call itself, so the send error is dropped.
+            let _ = delta.send(response.content.clone());
+        }
+        Ok(response)
+    }
 }
 
 #[cfg(test)]
@@ -99,5 +125,32 @@ mod tests {
         assert_eq!(request.tools, vec![spec()]);
         assert_eq!(request.max_tokens, Some(256));
         assert_eq!(request.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn default_streamed_forwards_the_whole_content_as_one_delta() {
+        let model = FakeModel::new(vec![CompletionResponse::text("hi there")]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let response = model
+            .complete_streamed(CompletionRequest::new(vec![Message::user("hi")]), Some(tx))
+            .await
+            .unwrap();
+
+        assert_eq!(response, CompletionResponse::text("hi there"));
+        assert_eq!(rx.try_recv(), Ok("hi there".to_string()));
+        assert!(rx.try_recv().is_err(), "exactly one delta is sent");
+    }
+
+    #[tokio::test]
+    async fn default_streamed_works_without_a_delta_channel() {
+        let model = FakeModel::new(vec![CompletionResponse::text("quiet")]);
+
+        let response = model
+            .complete_streamed(CompletionRequest::new(vec![Message::user("hi")]), None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.content, "quiet");
     }
 }
