@@ -35,6 +35,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
 use zf_core::{Event as RunEvent, EventRecord, RunId};
+use zf_goals::GoalStore;
+use zf_jobs::JobManager;
 use zf_runtime::Runner;
 use zf_store::JsonlEventLog;
 
@@ -81,12 +83,17 @@ pub struct AppState {
     /// wired with gates; `None` keeps the older construction path (tests,
     /// embedded callers) working.
     pub approvals: Option<Arc<ApprovalBroker>>,
+    /// Background runs are handed to this manager when it is present, which
+    /// makes them observable through `GET /jobs`.
+    pub jobs: Option<Arc<JobManager>>,
+    /// Backing store for the goal endpoints; `None` answers `404`.
+    pub goals: Option<Arc<dyn GoalStore>>,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
 impl AppState {
     pub fn new(runner: Arc<Runner>, event_log: Arc<JsonlEventLog>) -> Self {
-        Self::with_approvals(runner, event_log, None)
+        Self::with_services(runner, event_log, None, None, None)
     }
 
     /// Builds state whose approval endpoints talk to `approvals`.
@@ -95,10 +102,27 @@ impl AppState {
         event_log: Arc<JsonlEventLog>,
         approvals: Option<Arc<ApprovalBroker>>,
     ) -> Self {
+        Self::with_services(runner, event_log, approvals, None, None)
+    }
+
+    /// Builds state with every optional service a deployment can wire up.
+    ///
+    /// `jobs` makes background runs observable as managed jobs; `goals`
+    /// backs `POST /goals` and its read endpoints. Either may be `None`, in
+    /// which case the corresponding endpoints answer `404`.
+    pub fn with_services(
+        runner: Arc<Runner>,
+        event_log: Arc<JsonlEventLog>,
+        approvals: Option<Arc<ApprovalBroker>>,
+        jobs: Option<Arc<JobManager>>,
+        goals: Option<Arc<dyn GoalStore>>,
+    ) -> Self {
         Self {
             runner,
             event_log,
             approvals,
+            jobs,
+            goals,
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -130,6 +154,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs/{run_id}/cancel", post(cancel_run))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{approval_id}", post(resolve_approval))
+        .route("/jobs", get(list_jobs))
+        .route("/jobs/{job_id}", get(get_job))
         .with_state(state)
 }
 
@@ -199,27 +225,65 @@ async fn create_run(
     // the very token the driver later observes, instead of a run that has not
     // registered yet and would silently ignore it.
     let registration = state.runner.pre_register(&run_id);
-    let runner = state.runner.clone();
-    let spawning_state = state.clone();
-    let spawned_id = run_id.clone();
     let prompt = body.prompt;
+    let name = run_id.0.clone();
+
+    if let Some(jobs) = state.jobs.clone() {
+        let drive_state = state.clone();
+        let job_id = jobs.submit(&name, async move {
+            let _registration = registration;
+            drive_run(drive_state, run_id, prompt).await
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "run_id": name, "job_id": job_id.as_str() })),
+        )
+            .into_response();
+    }
+
+    let spawning_state = state.clone();
     tokio::spawn(async move {
         let _registration = registration;
-        let status = match runner.run_with_id(spawned_id.clone(), &prompt).await {
-            Ok(outcome) => RunStatus::Completed {
-                content: outcome.content,
-            },
-            Err(error) => RunStatus::Failed {
-                error: error.to_string(),
-            },
-        };
-        spawning_state.set_run_status(spawned_id.0, status);
+        let _ = drive_run(spawning_state, run_id, prompt).await;
     });
     (
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "run_id": run_id.0 })),
+        Json(serde_json::json!({ "run_id": name })),
     )
         .into_response()
+}
+
+/// Drives one already-registered run to completion and records its terminal
+/// status in the shared table.
+///
+/// Returns the final content on success and the error message on failure, so
+/// a job manager can mirror the same outcome into its own record.
+async fn drive_run(
+    state: AppState,
+    run_id: RunId,
+    prompt: String,
+) -> std::result::Result<String, String> {
+    match state.runner.run_with_id(run_id.clone(), &prompt).await {
+        Ok(outcome) => {
+            state.set_run_status(
+                run_id.0,
+                RunStatus::Completed {
+                    content: outcome.content.clone(),
+                },
+            );
+            Ok(outcome.content)
+        }
+        Err(error) => {
+            let error = error.to_string();
+            state.set_run_status(
+                run_id.0,
+                RunStatus::Failed {
+                    error: error.clone(),
+                },
+            );
+            Err(error)
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -380,6 +444,41 @@ async fn cancel_run(State(state): State<AppState>, UrlPath(run_id): UrlPath<Stri
         Json(serde_json::json!({ "ok": true })),
     )
         .into_response()
+}
+
+/// Lists every background job this process has started, oldest first.
+async fn list_jobs(State(state): State<AppState>) -> Response {
+    let Some(jobs) = state.jobs.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "jobs are not configured" })),
+        )
+            .into_response();
+    };
+    Json(serde_json::json!({ "jobs": jobs.list() })).into_response()
+}
+
+/// Reports one job's record, or `404` when no job carries that id.
+async fn get_job(State(state): State<AppState>, UrlPath(job_id): UrlPath<String>) -> Response {
+    let Some(jobs) = state.jobs.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "jobs are not configured" })),
+        )
+            .into_response();
+    };
+    match jobs
+        .list()
+        .into_iter()
+        .find(|record| record.id.as_str() == job_id)
+    {
+        Some(record) => Json(record).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown job `{job_id}`") })),
+        )
+            .into_response(),
+    }
 }
 
 /// Lists the approval requests currently waiting for a decision.

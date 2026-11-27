@@ -9,6 +9,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 use zf_approval::{ApprovalBroker, ApprovalKind, ApprovalRequest};
 use zf_core::{Config, Event, EventRecord, RunId, ToolCall};
+use zf_jobs::JobManager;
 use zf_model::{CompletionRequest, CompletionResponse, ModelClient};
 use zf_runtime::Runner;
 use zf_store::{EventLog, JsonlEventLog, MemoryCheckpointStore};
@@ -395,6 +396,85 @@ async fn cancel_immediately_after_202_is_not_lost() {
         status["error"].as_str().unwrap().contains("cancelled"),
         "status: {status}"
     );
+}
+
+/// Builds state like [`demo_state`] but with a job manager, so asynchronous
+/// runs are submitted as managed jobs.
+fn job_state(dir: &Path, jobs: Arc<JobManager>) -> AppState {
+    let base = demo_state(dir);
+    AppState::with_services(
+        base.runner.clone(),
+        base.event_log.clone(),
+        None,
+        Some(jobs),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn async_runs_appear_as_jobs_and_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = Arc::new(JobManager::new());
+    let app = build_router(job_state(dir.path(), jobs.clone()));
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let value = response_json(response).await;
+    let run_id = value["run_id"].as_str().unwrap().to_string();
+    let job_id = value["job_id"].as_str().unwrap().to_string();
+    assert!(!job_id.is_empty(), "jobs-managed runs report a job id");
+
+    let record = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(get_request(&format!("/jobs/{job_id}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value = response_json(response).await;
+            assert_eq!(value["name"], run_id.as_str());
+            if value["status"] == "completed" {
+                break value;
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("the run's job should reach completed within the timeout");
+
+    assert_eq!(record["output"], "task complete");
+    assert!(record.get("error").is_none() || record["error"].is_null());
+
+    let response = app.clone().oneshot(get_request("/jobs")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = response_json(response).await;
+    let listed = listed["jobs"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], job_id.as_str());
+
+    // The run status table tracks the same outcome.
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}")))
+        .await
+        .unwrap();
+    assert_eq!(response_json(response).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn job_endpoints_report_404_without_a_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app.clone().oneshot(get_request("/jobs")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app.oneshot(get_request("/jobs/whatever")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
