@@ -22,6 +22,9 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// Live cancellation tokens, keyed by run.
 type CancelRegistry = Arc<Mutex<HashMap<RunId, CancellationToken>>>;
 
+/// The system message every new run starts with.
+const BASE_SYSTEM_PROMPT: &str = "You are a helpful agent. Use tools when needed.";
+
 pub struct RunOutcome {
     pub run_id: RunId,
     pub content: String,
@@ -46,6 +49,8 @@ pub struct Runner {
     /// events. Off by default so the recorded event sequence is unchanged
     /// unless a caller opts in.
     streaming: bool,
+    /// Extra text appended to the base system prompt of new runs.
+    system_prompt: Option<String>,
 }
 
 impl Runner {
@@ -67,6 +72,7 @@ impl Runner {
             events,
             cancels: Arc::new(Mutex::new(HashMap::new())),
             streaming: false,
+            system_prompt: None,
         }
     }
 
@@ -79,6 +85,16 @@ impl Runner {
     /// event sequence is unchanged.
     pub fn with_streaming(mut self, enabled: bool) -> Self {
         self.streaming = enabled;
+        self
+    }
+
+    /// Appends `extra` to the base system prompt of every new run.
+    ///
+    /// The injected text is separated by a blank line and only applies to
+    /// runs that start after it is set; resumed and forked conversations keep
+    /// their checkpointed system message.
+    pub fn with_system_prompt(mut self, extra: String) -> Self {
+        self.system_prompt = Some(extra);
         self
     }
 
@@ -146,10 +162,11 @@ impl Runner {
     /// return the id before driving starts.
     pub async fn run_with_id(&self, run_id: RunId, prompt: &str) -> Result<RunOutcome> {
         let mut seq = 0u64;
-        let mut messages = vec![
-            Message::system("You are a helpful agent. Use tools when needed."),
-            Message::user(prompt),
-        ];
+        let system = match &self.system_prompt {
+            Some(extra) => format!("{BASE_SYSTEM_PROMPT}\n\n{extra}"),
+            None => BASE_SYSTEM_PROMPT.to_string(),
+        };
+        let mut messages = vec![Message::system(system), Message::user(prompt)];
 
         let started_seq = self
             .emit(
@@ -1268,5 +1285,39 @@ mod tests {
             Event::ModelDelta { content } => assert_eq!(content, "streamed ok"),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn system_prompt_hook_is_injected_into_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Arc::new(
+            Runner::new(
+                Arc::new(FakeModel::new(vec![CompletionResponse::text("ok")])),
+                ToolRegistry::new(),
+                event_log.clone(),
+                Arc::new(MemoryCheckpointStore::default()),
+                Config {
+                    max_steps: 4,
+                    workspace_root: dir.path().to_path_buf(),
+                },
+            )
+            .with_system_prompt("Extra guidance: be terse.".to_string()),
+        );
+
+        let outcome = runner.run("go").await.unwrap();
+        let events = event_log.read_all(&outcome.run_id).await.unwrap();
+        let request = events
+            .iter()
+            .find_map(|record| match &record.event {
+                Event::ModelRequest { messages } => Some(messages),
+                _ => None,
+            })
+            .expect("a model request must be recorded");
+
+        assert_eq!(request.first().unwrap().role, Role::System);
+        let system = &request.first().unwrap().content;
+        assert!(system.contains(BASE_SYSTEM_PROMPT), "{system}");
+        assert!(system.contains("Extra guidance: be terse."), "{system}");
     }
 }
