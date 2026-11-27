@@ -19,6 +19,9 @@ use crate::gates::Gates;
 /// oldest ones are dropped for it.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
+/// Live cancellation tokens, keyed by run.
+type CancelRegistry = Arc<Mutex<HashMap<RunId, CancellationToken>>>;
+
 pub struct RunOutcome {
     pub run_id: RunId,
     pub content: String,
@@ -35,8 +38,10 @@ pub struct Runner {
     /// One cancellation token per in-flight run. A run registers its token
     /// when it starts and removes it when it finishes, so cancelling one run
     /// can never touch another and a finished run's token cannot poison
-    /// later runs on the same runner.
-    cancels: Mutex<HashMap<RunId, CancellationToken>>,
+    /// later runs on the same runner. The registry is shared with each run's
+    /// [`RunRegistration`], whose `Drop` performs the removal even when the
+    /// drive unwinds.
+    cancels: CancelRegistry,
 }
 
 impl Runner {
@@ -56,7 +61,7 @@ impl Runner {
             config,
             gates: None,
             events,
-            cancels: Mutex::new(HashMap::new()),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -102,14 +107,18 @@ impl Runner {
     }
 
     /// Registers a fresh token for the run, replacing any stale one.
-    fn register_token(&self, run_id: &RunId) -> CancellationToken {
+    ///
+    /// The returned guard removes the entry when it is dropped, so a run's
+    /// registration disappears on completion, failure, cancellation, or even
+    /// a panic that unwinds the drive.
+    fn register(&self, run_id: &RunId) -> RunRegistration {
         let token = CancellationToken::new();
         self.lock_cancels().insert(run_id.clone(), token.clone());
-        token
-    }
-
-    fn unregister_token(&self, run_id: &RunId) {
-        self.lock_cancels().remove(run_id);
+        RunRegistration {
+            cancels: Arc::clone(&self.cancels),
+            run_id: run_id.clone(),
+            token,
+        }
     }
 
     pub async fn run(&self, prompt: &str) -> Result<RunOutcome> {
@@ -138,9 +147,10 @@ impl Runner {
         self.checkpoint(&run_id, started_seq, CheckpointState::Created, &messages)
             .await?;
 
-        let cancel = self.register_token(&run_id);
-        let result = self.drive(&run_id, &mut seq, &mut messages, &cancel).await;
-        self.unregister_token(&run_id);
+        let cancel = self.register(&run_id);
+        let result = self
+            .drive(&run_id, &mut seq, &mut messages, cancel.token())
+            .await;
         let content = result?;
         Ok(RunOutcome { run_id, content })
     }
@@ -198,9 +208,10 @@ impl Runner {
         .await?;
 
         let mut messages = checkpoint.messages;
-        let cancel = self.register_token(run_id);
-        let result = self.drive(run_id, &mut seq, &mut messages, &cancel).await;
-        self.unregister_token(run_id);
+        let cancel = self.register(run_id);
+        let result = self
+            .drive(run_id, &mut seq, &mut messages, cancel.token())
+            .await;
         let content = result?;
         Ok(RunOutcome {
             run_id: run_id.clone(),
@@ -251,9 +262,10 @@ impl Runner {
         .await?;
 
         let mut messages = parent_checkpoint.messages;
-        let cancel = self.register_token(&run_id);
-        let result = self.drive(&run_id, &mut seq, &mut messages, &cancel).await;
-        self.unregister_token(&run_id);
+        let cancel = self.register(&run_id);
+        let result = self
+            .drive(&run_id, &mut seq, &mut messages, cancel.token())
+            .await;
         let content = result?;
         Ok(RunOutcome { run_id, content })
     }
@@ -589,6 +601,32 @@ impl Runner {
                 messages: messages.to_vec(),
             })
             .await
+    }
+}
+
+/// A run's live registration in the cancellation registry.
+///
+/// Holding it keeps `is_running` true and `cancel_run` effective; dropping it
+/// removes the entry, including when the drive unwinds through a panic.
+pub struct RunRegistration {
+    cancels: CancelRegistry,
+    run_id: RunId,
+    token: CancellationToken,
+}
+
+impl RunRegistration {
+    /// The token the driver observes for cancellation.
+    pub fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for RunRegistration {
+    fn drop(&mut self) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.run_id);
     }
 }
 
@@ -1081,5 +1119,67 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
+    fn quiet_runner(dir: &std::path::Path, model: Arc<dyn ModelClient>) -> Arc<Runner> {
+        Arc::new(Runner::new(
+            model,
+            ToolRegistry::new(),
+            Arc::new(JsonlEventLog::new(dir.join("sessions"))),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.to_path_buf(),
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn registration_is_released_after_completion_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let runner = quiet_runner(
+            dir.path(),
+            Arc::new(FakeModel::new(vec![CompletionResponse::text("ok")])),
+        );
+        let completed = runner.run("go").await.unwrap();
+        assert!(
+            !runner.is_running(&completed.run_id),
+            "a completed run must unregister"
+        );
+
+        let failing = quiet_runner(dir.path(), Arc::new(FakeModel::new(vec![])));
+        let run_id = RunId::new();
+        assert!(failing.run_with_id(run_id.clone(), "boom").await.is_err());
+        assert!(!failing.is_running(&run_id), "a failed run must unregister");
+    }
+
+    struct PanicModel;
+
+    #[async_trait::async_trait]
+    impl ModelClient for PanicModel {
+        async fn complete(&self, _request: CompletionRequest) -> Result<CompletionResponse> {
+            panic!("model exploded");
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_is_released_when_the_model_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = quiet_runner(dir.path(), Arc::new(PanicModel));
+        let run_id = RunId::new();
+
+        let handle = {
+            let runner = runner.clone();
+            let id = run_id.clone();
+            tokio::spawn(async move { runner.run_with_id(id, "panic").await })
+        };
+        // A panic in the model unwinds the spawned drive; the registration
+        // guard's Drop still clears the entry while unwinding.
+        assert!(handle.await.is_err(), "the spawned drive must panic");
+        assert!(
+            !runner.is_running(&run_id),
+            "the Drop guard must unregister an unwound run"
+        );
     }
 }
