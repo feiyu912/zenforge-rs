@@ -139,14 +139,19 @@ impl Runner {
         self.cancels.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers a fresh token for the run, replacing any stale one.
+    /// Registers a cancellation token for the run, reusing an existing one.
     ///
-    /// The returned guard removes the entry when it is dropped, so a run's
-    /// registration disappears on completion, failure, cancellation, or even
-    /// a panic that unwinds the drive.
-    fn register(&self, run_id: &RunId) -> RunRegistration {
-        let token = CancellationToken::new();
-        self.lock_cancels().insert(run_id.clone(), token.clone());
+    /// A host that must hand out the run id before driving starts (a server
+    /// answering `202 Accepted`) calls this first and moves the guard into
+    /// the driving task; a cancel arriving in between reaches the token the
+    /// driver later observes. The returned guard removes the entry when it is
+    /// dropped, so a run's registration disappears on completion, failure,
+    /// cancellation, or even a panic that unwinds the drive.
+    pub fn pre_register(&self, run_id: &RunId) -> RunRegistration {
+        let token = {
+            let mut cancels = self.lock_cancels();
+            cancels.entry(run_id.clone()).or_default().clone()
+        };
         RunRegistration {
             cancels: Arc::clone(&self.cancels),
             run_id: run_id.clone(),
@@ -181,7 +186,7 @@ impl Runner {
         self.checkpoint(&run_id, started_seq, CheckpointState::Created, &messages)
             .await?;
 
-        let cancel = self.register(&run_id);
+        let cancel = self.pre_register(&run_id);
         let result = self
             .drive(&run_id, &mut seq, &mut messages, cancel.token())
             .await;
@@ -242,7 +247,7 @@ impl Runner {
         .await?;
 
         let mut messages = checkpoint.messages;
-        let cancel = self.register(run_id);
+        let cancel = self.pre_register(run_id);
         let result = self
             .drive(run_id, &mut seq, &mut messages, cancel.token())
             .await;
@@ -296,7 +301,7 @@ impl Runner {
         .await?;
 
         let mut messages = parent_checkpoint.messages;
-        let cancel = self.register(&run_id);
+        let cancel = self.pre_register(&run_id);
         let result = self
             .drive(&run_id, &mut seq, &mut messages, cancel.token())
             .await;
@@ -1319,5 +1324,26 @@ mod tests {
         let system = &request.first().unwrap().content;
         assert!(system.contains(BASE_SYSTEM_PROMPT), "{system}");
         assert!(system.contains("Extra guidance: be terse."), "{system}");
+    }
+
+    #[tokio::test]
+    async fn pre_register_receives_a_cancel_arriving_before_driving() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = slow_runner(dir.path(), std::time::Duration::from_millis(10));
+        let run_id = RunId::new();
+
+        // A server pre-registers before answering 202, then a cancel lands
+        // before the spawned task starts driving.
+        let registration = runner.pre_register(&run_id);
+        runner.cancel_run(&run_id);
+
+        let error = match runner.run_with_id(run_id.clone(), "never starts").await {
+            Ok(_) => panic!("a pre-cancelled run must not complete"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cancelled"), "{error}");
+
+        drop(registration);
+        assert!(!runner.is_running(&run_id));
     }
 }
