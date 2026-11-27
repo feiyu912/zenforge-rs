@@ -194,11 +194,17 @@ async fn create_run(
 
     let run_id = RunId::new();
     state.set_run_status(run_id.0.clone(), RunStatus::Running);
+    // Register the run's cancellation token before the `202` goes out. A
+    // cancel that lands between the response and the spawned driver then hits
+    // the very token the driver later observes, instead of a run that has not
+    // registered yet and would silently ignore it.
+    let registration = state.runner.pre_register(&run_id);
     let runner = state.runner.clone();
     let spawning_state = state.clone();
     let spawned_id = run_id.clone();
     let prompt = body.prompt;
     tokio::spawn(async move {
+        let _registration = registration;
         let status = match runner.run_with_id(spawned_id.clone(), &prompt).await {
             Ok(outcome) => RunStatus::Completed {
                 content: outcome.content,
