@@ -156,6 +156,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/approvals/{approval_id}", post(resolve_approval))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{job_id}", get(get_job))
+        .route("/goals", post(create_goal).get(list_goals))
+        .route("/goals/{goal_id}", get(get_goal))
         .with_state(state)
 }
 
@@ -476,6 +478,84 @@ async fn get_job(State(state): State<AppState>, UrlPath(job_id): UrlPath<String>
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("unknown job `{job_id}`") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateGoalRequest {
+    objective: String,
+}
+
+/// Creates one active goal from `{"objective": "..."}`.
+///
+/// `201 Created` with the new goal's `id` and `status`; `404` when no goal
+/// store is configured, and `400` when the objective is blank.
+async fn create_goal(
+    State(state): State<AppState>,
+    Json(body): Json<CreateGoalRequest>,
+) -> Response {
+    let Some(goals) = state.goals.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "goals are not configured" })),
+        )
+            .into_response();
+    };
+    match goals.create(&body.objective).await {
+        Ok(goal) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": goal.id, "status": goal.status })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Lists every known goal, oldest first.
+async fn list_goals(State(state): State<AppState>) -> Response {
+    let Some(goals) = state.goals.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "goals are not configured" })),
+        )
+            .into_response();
+    };
+    match goals.list().await {
+        Ok(goals) => Json(serde_json::json!({ "goals": goals })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Reports one goal's latest snapshot, or `404` for an unknown id.
+async fn get_goal(State(state): State<AppState>, UrlPath(goal_id): UrlPath<String>) -> Response {
+    let Some(goals) = state.goals.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "goals are not configured" })),
+        )
+            .into_response();
+    };
+    let id = zf_goals::GoalId(goal_id.clone());
+    match goals.get(&id).await {
+        Ok(Some(goal)) => Json(goal).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown goal `{goal_id}`") })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error.to_string() })),
         )
             .into_response(),
     }
