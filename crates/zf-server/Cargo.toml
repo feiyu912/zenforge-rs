@@ -19,6 +19,9 @@ zf-policy = { path = "../zf-policy" }
 zf-sandbox = { path = "../zf-sandbox" }
 zf-jobs = { path = "../zf-jobs" }
 zf-goals = { path = "../zf-goals" }
+zf-skills = { path = "../zf-skills" }
+zf-mcp = { path = "../zf-mcp" }
+zf-subagent = { path = "../zf-subagent" }
 axum = { version = "0.8.9", features = ["tokio"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
 tokio-stream = "0.1"
