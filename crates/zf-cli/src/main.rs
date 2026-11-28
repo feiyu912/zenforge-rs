@@ -1,17 +1,20 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
 use zf_core::{Config, RunId, ToolCall};
+use zf_mcp::bridge::register_mcp_tools;
 use zf_mcp::client::McpClient;
 use zf_mcp::transport::StdioTransport;
 use zf_model::{AnthropicClient, CompletionResponse, FakeModel, ModelClient, OpenAiClient};
 use zf_policy::{Policy, RuleSet};
 use zf_runtime::{Gates, RunOutcome, Runner};
 use zf_store::{EventLog, JsonlEventLog, SqliteStore};
+use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool};
 use zf_tools::ToolRegistry;
 use zf_workflow::{StepStatus, WorkflowDef, WorkflowEngine, WorkflowOutcome, WorkflowStatus};
 
@@ -61,6 +64,22 @@ enum Commands {
         /// Run shell commands without a sandbox backend (debugging only)
         #[arg(long)]
         no_sandbox: bool,
+        /// Skills directory; the rendered SKILL.md block joins the system
+        /// message of this run
+        #[arg(long)]
+        skills: Option<PathBuf>,
+        /// Drive every model call through the streamed path, recording one
+        /// `model_delta` event per chunk
+        #[arg(long)]
+        streaming: bool,
+        /// Register the `task` tool so the model can delegate to a helper
+        /// subagent that sees the builtin tools
+        #[arg(long)]
+        subagents: bool,
+        /// MCP stdio server to bridge, given as the server's command after
+        /// `--mcp`; repeat the flag to bridge several servers
+        #[arg(long, action = clap::ArgAction::Append, num_args = 1..)]
+        mcp: Vec<String>,
     },
     /// Resume a run from its persisted SQLite checkpoint
     Resume {
@@ -84,6 +103,18 @@ enum Commands {
         /// Run shell commands without a sandbox backend (debugging only)
         #[arg(long)]
         no_sandbox: bool,
+        // `resume` and `fork` accept `--skills`/`--streaming` only. Subagent
+        // and MCP wiring belongs to runs the CLI starts, and a continued
+        // conversation keeps its checkpointed system message anyway, so the
+        // skills block only reaches runs that resume or fork still has to drive.
+        /// Skills directory; the rendered SKILL.md block joins the system
+        /// message of any step this command still drives
+        #[arg(long)]
+        skills: Option<PathBuf>,
+        /// Drive every model call through the streamed path, recording one
+        /// `model_delta` event per chunk
+        #[arg(long)]
+        streaming: bool,
     },
     /// Fork a new run from another run's checkpointed messages
     Fork {
@@ -107,6 +138,15 @@ enum Commands {
         /// Run shell commands without a sandbox backend (debugging only)
         #[arg(long)]
         no_sandbox: bool,
+        // `fork` takes `--skills`/`--streaming` only; see the note on `resume`.
+        /// Skills directory; the rendered SKILL.md block joins the system
+        /// message of any step this command still drives
+        #[arg(long)]
+        skills: Option<PathBuf>,
+        /// Drive every model call through the streamed path, recording one
+        /// `model_delta` event per chunk
+        #[arg(long)]
+        streaming: bool,
     },
     /// Print a run's event log
     Replay {
@@ -141,7 +181,11 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
+    let matches = Cli::command().get_matches();
+    let mcp_servers = mcp_occurrences(&matches);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+
+    match cli.command {
         Commands::Run {
             prompt,
             data_dir,
@@ -150,12 +194,28 @@ async fn main() -> anyhow::Result<()> {
             policy,
             approve_auto,
             no_sandbox,
+            skills,
+            streaming,
+            subagents,
+            // The flattened values are meaningless on their own; the command
+            // groups come from `mcp_occurrences` above.
+            mcp: _,
         } => {
             let workspace = std::env::current_dir()?;
             let model = build_model(provider)?;
             let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let context = build_context(&data_dir, &workspace, max_steps)?;
+            let tools = build_run_registry(
+                &workspace,
+                !no_sandbox,
+                subagents,
+                &context,
+                model.clone(),
+                &mcp_servers,
+            )
+            .await?;
             let (runner, event_log) =
-                build_runner(&data_dir, &workspace, model, max_steps, gates, !no_sandbox)?;
+                assemble_runner(model, tools, context, gates, skills.as_deref(), streaming)?;
 
             let outcome = runner.run(&prompt).await?;
             print_outcome(&outcome, &event_log).await?;
@@ -168,12 +228,16 @@ async fn main() -> anyhow::Result<()> {
             policy,
             approve_auto,
             no_sandbox,
+            skills,
+            streaming,
         } => {
             let workspace = std::env::current_dir()?;
             let model = build_continuation_model(provider, "resumed done")?;
             let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let context = build_context(&data_dir, &workspace, max_steps)?;
+            let tools = builtin_registry_at(&workspace, !no_sandbox)?;
             let (runner, event_log) =
-                build_runner(&data_dir, &workspace, model, max_steps, gates, !no_sandbox)?;
+                assemble_runner(model, tools, context, gates, skills.as_deref(), streaming)?;
 
             let outcome = runner.resume(&RunId(run_id)).await?;
             print_outcome(&outcome, &event_log).await?;
@@ -186,12 +250,16 @@ async fn main() -> anyhow::Result<()> {
             policy,
             approve_auto,
             no_sandbox,
+            skills,
+            streaming,
         } => {
             let workspace = std::env::current_dir()?;
             let model = build_continuation_model(provider, "fork done")?;
             let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let context = build_context(&data_dir, &workspace, max_steps)?;
+            let tools = builtin_registry_at(&workspace, !no_sandbox)?;
             let (runner, event_log) =
-                build_runner(&data_dir, &workspace, model, max_steps, gates, !no_sandbox)?;
+                assemble_runner(model, tools, context, gates, skills.as_deref(), streaming)?;
 
             let outcome = runner.fork(&RunId(parent_run_id)).await?;
             print_outcome(&outcome, &event_log).await?;
@@ -247,12 +315,16 @@ async fn main() -> anyhow::Result<()> {
 /// Sandboxed by default: shell commands go through the platform backend's
 /// `prepare()` (prechecks plus argv rewriting where one exists).
 fn builtin_registry(sandboxed: bool) -> anyhow::Result<ToolRegistry> {
-    let workspace = std::env::current_dir()?;
+    builtin_registry_at(&std::env::current_dir()?, sandboxed)
+}
+
+/// The builtin registry bound to `workspace`.
+fn builtin_registry_at(workspace: &Path, sandboxed: bool) -> anyhow::Result<ToolRegistry> {
     if sandboxed {
-        ToolRegistry::with_builtins_sandboxed(&workspace, zf_sandbox::default_sandbox(&workspace))
+        ToolRegistry::with_builtins_sandboxed(workspace, zf_sandbox::default_sandbox(workspace))
             .context("register the builtin tools")
     } else {
-        ToolRegistry::with_builtins(&workspace).context("register the builtin tools")
+        ToolRegistry::with_builtins(workspace).context("register the builtin tools")
     }
 }
 
@@ -361,42 +433,187 @@ fn spawn_auto_approver(broker: Arc<ApprovalBroker>) {
     });
 }
 
-/// Builds a runner wired to JSONL events (`<data-dir>/sessions`) plus SQLite
-/// checkpoints (`<data-dir>/zenforge.db`) and every builtin tool.
+/// The stores and config one run writes to.
 ///
-/// `sandboxed` routes shell commands through the platform sandbox backend;
-/// it is the default and `--no-sandbox` is the explicit escape hatch.
-fn build_runner(
-    data_dir: &Path,
-    workspace: &Path,
-    model: Arc<dyn ModelClient>,
-    max_steps: u32,
-    gates: Option<Gates>,
-    sandboxed: bool,
-) -> anyhow::Result<(Runner, Arc<JsonlEventLog>)> {
-    let event_log = Arc::new(JsonlEventLog::new(data_dir.join("sessions")));
-    let checkpoints = Arc::new(SqliteStore::open(data_dir.join("zenforge.db"))?);
-    let tools = if sandboxed {
-        ToolRegistry::with_builtins_sandboxed(workspace, zf_sandbox::default_sandbox(workspace))
-    } else {
-        ToolRegistry::with_builtins(workspace)
-    }
-    .context("register the builtin tools")?;
+/// Built once so the parent [`Runner`] and every subagent orchestrator share
+/// the same event log, checkpoints, and workspace root.
+struct RunContext {
+    event_log: Arc<JsonlEventLog>,
+    checkpoints: Arc<SqliteStore>,
+    config: Config,
+}
 
-    let mut runner = Runner::new(
-        model,
-        tools,
-        event_log.clone(),
-        checkpoints,
-        Config {
+/// Opens the JSONL event log (`<data-dir>/sessions`) and SQLite checkpoints
+/// (`<data-dir>/zenforge.db`) for one run.
+fn build_context(data_dir: &Path, workspace: &Path, max_steps: u32) -> anyhow::Result<RunContext> {
+    Ok(RunContext {
+        event_log: Arc::new(JsonlEventLog::new(data_dir.join("sessions"))),
+        checkpoints: Arc::new(SqliteStore::open(data_dir.join("zenforge.db"))?),
+        config: Config {
             max_steps,
             workspace_root: workspace.to_path_buf(),
         },
+    })
+}
+
+/// Builds the tool registry one `run` uses: the builtins, then the optional
+/// `task` subagent tool, then one bridge per `--mcp` server.
+///
+/// `sandboxed` routes shell commands through the platform sandbox backend;
+/// it is the default and `--no-sandbox` is the explicit escape hatch.
+async fn build_run_registry(
+    workspace: &Path,
+    sandboxed: bool,
+    subagents: bool,
+    context: &RunContext,
+    model: Arc<dyn ModelClient>,
+    mcp_servers: &[Vec<String>],
+) -> anyhow::Result<ToolRegistry> {
+    let base = builtin_registry_at(workspace, sandboxed)?;
+    let mut registry = if subagents {
+        with_task_tool(base, model, context)?
+    } else {
+        base
+    };
+    register_mcp_servers(&mut registry, mcp_servers).await?;
+    Ok(registry)
+}
+
+/// Rebuilds the registry with the builtin tools plus the `task` tool.
+///
+/// The subagents see the builtins only, and the parent keeps using the same
+/// tool handles; `task` itself is registered on the parent's copy alone so a
+/// subagent cannot dispatch further subagents.
+///
+/// The single helper spec allows every builtin, so the child run sees exactly
+/// what the parent saw before `task` was added.
+fn with_task_tool(
+    base: ToolRegistry,
+    model: Arc<dyn ModelClient>,
+    context: &RunContext,
+) -> anyhow::Result<ToolRegistry> {
+    let allowed_tools: Vec<String> = base.names().into_iter().map(ToString::to_string).collect();
+
+    let mut registry = ToolRegistry::new();
+    for name in &allowed_tools {
+        let tool = base.get(name).expect("names come from the registry");
+        registry.register(tool);
+    }
+
+    let spec = SubagentSpec {
+        name: "helper".to_string(),
+        system_prompt: "You are a helper subagent. Finish the task with the tools you are \
+                        given and answer with a short result."
+            .to_string(),
+        allowed_tools,
+    };
+    let orchestrator = Arc::new(SubagentOrchestrator::new(
+        model,
+        context.event_log.clone(),
+        context.checkpoints.clone(),
+        Arc::new(base),
+        context.config.clone(),
+    ));
+    let task = TaskTool::new(orchestrator, vec![spec]).context("register the task tool")?;
+    registry.register(task);
+    Ok(registry)
+}
+
+/// The `--mcp` command groups, one per flag occurrence.
+///
+/// clap's derive flattens a multi-value argument into one `Vec<String>`, which
+/// loses where one `--mcp` ends and the next begins. Read the occurrence
+/// groups from the raw matches instead so `--mcp node a.js --mcp node b.js`
+/// spawns two servers rather than one six-word command.
+fn mcp_occurrences(matches: &clap::ArgMatches) -> Vec<Vec<String>> {
+    matches
+        .subcommand_matches("run")
+        .and_then(|run| run.get_occurrences::<String>("mcp"))
+        .map(|groups| groups.map(|values| values.cloned().collect()).collect())
+        .unwrap_or_default()
+}
+
+/// Spawns each `--mcp` server, connects, and bridges its tools into
+/// `registry` under `<label>.<tool>`.
+async fn register_mcp_servers(
+    registry: &mut ToolRegistry,
+    servers: &[Vec<String>],
+) -> anyhow::Result<()> {
+    let mut used_labels = HashSet::new();
+    for command in servers {
+        let (program, rest) = command
+            .split_first()
+            .context("--mcp needs the server command after the flag")?;
+        let label = server_label(program, &mut used_labels);
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let transport = StdioTransport::spawn(program, &rest)
+            .with_context(|| format!("spawn mcp server `{program}`"))?;
+        let client = Arc::new(
+            McpClient::connect(transport)
+                .await
+                .with_context(|| format!("connect to mcp server `{program}`"))?,
+        );
+        register_mcp_tools(registry, client, &label)
+            .await
+            .with_context(|| format!("register the tools of mcp server `{label}`"))?;
+    }
+    Ok(())
+}
+
+/// A unique `<server>.<tool>` prefix for one `--mcp` command.
+///
+/// The program's file stem names the server; a repeated stem gains a numeric
+/// suffix so two servers never overwrite each other's tools.
+fn server_label(program: &str, used: &mut HashSet<String>) -> String {
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("mcp")
+        .to_string();
+    let mut label = stem.clone();
+    let mut suffix = 2;
+    while !used.insert(label.clone()) {
+        label = format!("{stem}-{suffix}");
+        suffix += 1;
+    }
+    label
+}
+
+/// Assembles the runner over an already-built registry.
+///
+/// Adds the gates the flags asked for, folds in the `--skills` block, and
+/// switches the model calls to the streamed path when `--streaming` is set.
+fn assemble_runner(
+    model: Arc<dyn ModelClient>,
+    tools: ToolRegistry,
+    context: RunContext,
+    gates: Option<Gates>,
+    skills: Option<&Path>,
+    streaming: bool,
+) -> anyhow::Result<(Runner, Arc<JsonlEventLog>)> {
+    let mut runner = Runner::new(
+        model,
+        tools,
+        context.event_log.clone(),
+        context.checkpoints,
+        context.config,
     );
     if let Some(gates) = gates {
         runner = runner.with_gates(gates);
     }
-    Ok((runner, event_log))
+    if let Some(dir) = skills {
+        // An empty skills directory renders no block, leaving the base prompt
+        // untouched instead of appending a blank section.
+        let block = zf_skills::load_system_prompt(dir)
+            .with_context(|| format!("load skills from {}", dir.display()))?;
+        if let Some(block) = block {
+            runner = runner.with_system_prompt(block);
+        }
+    }
+    if streaming {
+        runner = runner.with_streaming(true);
+    }
+    Ok((runner, context.event_log))
 }
 
 async fn print_outcome(outcome: &RunOutcome, event_log: &JsonlEventLog) -> anyhow::Result<()> {

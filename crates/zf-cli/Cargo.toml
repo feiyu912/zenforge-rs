@@ -19,6 +19,8 @@ zf-policy = { path = "../zf-policy" }
 zf-sandbox = { path = "../zf-sandbox" }
 zf-workflow = { path = "../zf-workflow" }
 zf-mcp = { path = "../zf-mcp" }
+zf-skills = { path = "../zf-skills" }
+zf-subagent = { path = "../zf-subagent" }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
