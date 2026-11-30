@@ -5,8 +5,10 @@ use chrono::Utc;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
+use zf_compaction::{CompactRequest, Compactor, Reason, is_overflow_error};
 use zf_core::{
-    Config, Event, EventRecord, Message, Result, Role, RunId, ToolCall, ToolSpec, ZfError,
+    Config, Event, EventRecord, Message, Result, Role, RunId, TokenUsage, ToolCall, ToolSpec,
+    ZfError,
 };
 use zf_model::{CompletionRequest, ModelClient};
 use zf_policy::Decision as PolicyDecision;
@@ -28,6 +30,8 @@ const BASE_SYSTEM_PROMPT: &str = "You are a helpful agent. Use tools when needed
 pub struct RunOutcome {
     pub run_id: RunId,
     pub content: String,
+    /// Provider-reported usage summed across every model call in the run.
+    pub usage: TokenUsage,
 }
 
 pub struct Runner {
@@ -51,6 +55,9 @@ pub struct Runner {
     streaming: bool,
     /// Extra text appended to the base system prompt of new runs.
     system_prompt: Option<String>,
+    /// Automatic context compaction: pressure checks at each step boundary
+    /// and recovery from provider context-overflow failures.
+    compactor: Option<Arc<Compactor>>,
 }
 
 impl Runner {
@@ -73,6 +80,7 @@ impl Runner {
             cancels: Arc::new(Mutex::new(HashMap::new())),
             streaming: false,
             system_prompt: None,
+            compactor: None,
         }
     }
 
@@ -95,6 +103,18 @@ impl Runner {
     /// their checkpointed system message.
     pub fn with_system_prompt(mut self, extra: String) -> Self {
         self.system_prompt = Some(extra);
+        self
+    }
+
+    /// Installs automatic context compaction.
+    ///
+    /// At every step boundary the runner measures the prospective request
+    /// against the compactor's policy and shadows the oldest messages when
+    /// pressure reaches the threshold. A provider context-overflow failure
+    /// is recovered by compacting and retrying the same step, up to
+    /// [`zf_compaction::Policy::max_overflow_retries`].
+    pub fn with_compaction(mut self, compactor: Arc<Compactor>) -> Self {
+        self.compactor = Some(compactor);
         self
     }
 
@@ -190,8 +210,12 @@ impl Runner {
         let result = self
             .drive(&run_id, &mut seq, &mut messages, cancel.token())
             .await;
-        let content = result?;
-        Ok(RunOutcome { run_id, content })
+        let (content, usage) = result?;
+        Ok(RunOutcome {
+            run_id,
+            content,
+            usage,
+        })
     }
 
     /// Continues `run_id` from its latest checkpoint.
@@ -224,6 +248,7 @@ impl Runner {
             return Ok(RunOutcome {
                 run_id: run_id.clone(),
                 content,
+                usage: TokenUsage::default(),
             });
         }
 
@@ -251,10 +276,11 @@ impl Runner {
         let result = self
             .drive(run_id, &mut seq, &mut messages, cancel.token())
             .await;
-        let content = result?;
+        let (content, usage) = result?;
         Ok(RunOutcome {
             run_id: run_id.clone(),
             content,
+            usage,
         })
     }
 
@@ -305,8 +331,12 @@ impl Runner {
         let result = self
             .drive(&run_id, &mut seq, &mut messages, cancel.token())
             .await;
-        let content = result?;
-        Ok(RunOutcome { run_id, content })
+        let (content, usage) = result?;
+        Ok(RunOutcome {
+            run_id,
+            content,
+            usage,
+        })
     }
 
     /// Runs the model/tool loop until it completes, is cancelled at a step
@@ -327,75 +357,116 @@ impl Runner {
         seq: &mut u64,
         messages: &mut Vec<Message>,
         cancel: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<(String, TokenUsage)> {
         let tool_specs = self.tool_specs();
-        for _step in 0..self.config.max_steps {
+        let run_input = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        let mut total_usage = TokenUsage::default();
+
+        for step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
                 return self.finish_cancelled(run_id, seq, messages).await;
             }
 
-            self.emit(
-                seq,
-                run_id,
-                Event::ModelRequest {
-                    messages: messages.clone(),
-                },
-            )
-            .await?;
+            // Automatic pressure compaction runs at this step boundary.
+            if let Some(compactor) = &self.compactor {
+                let system_tokens = messages
+                    .first()
+                    .filter(|message| message.role == Role::System)
+                    .map(|message| compactor.estimator().estimate_text(&message.content))
+                    .unwrap_or(0);
+                let pressure = compactor.evaluate(system_tokens, &tool_specs, messages);
+                if pressure.should_compact {
+                    match self
+                        .compact(run_id, seq, messages, &run_input, step, Reason::Pressure)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(error) => {
+                            return self.fail(run_id, seq, messages, error).await;
+                        }
+                    }
+                }
+            }
 
-            let request = CompletionRequest::new(messages.clone()).with_tools(tool_specs.clone());
-            let completed = if self.streaming {
-                // Drive the streamed call and the delta forwarding together so
-                // cancellation still interrupts the model future, while each
-                // delta is recorded in arrival order before the response.
-                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-                let model_fut = self.model.complete_streamed(request, Some(tx));
-                tokio::pin!(model_fut);
-                let result = loop {
+            let mut overflow_retries = 0u32;
+            let response = loop {
+                self.emit(
+                    seq,
+                    run_id,
+                    Event::ModelRequest {
+                        messages: messages.clone(),
+                    },
+                )
+                .await?;
+
+                let request =
+                    CompletionRequest::new(messages.clone()).with_tools(tool_specs.clone());
+                let completed = if self.streaming {
+                    // Drive the streamed call and the delta forwarding together so
+                    // cancellation still interrupts the model future, while each
+                    // delta is recorded in arrival order before the response.
+                    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                    let model_fut = self.model.complete_streamed(request, Some(tx));
+                    tokio::pin!(model_fut);
+                    let result = loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return self.finish_cancelled(run_id, seq, messages).await;
+                            }
+                            Some(delta) = rx.recv() => {
+                                self.emit(seq, run_id, Event::ModelDelta { content: delta })
+                                    .await?;
+                            }
+                            result = &mut model_fut => break result,
+                        }
+                    };
+                    // A delta can race the completion; forward what is still
+                    // buffered so the deltas keep their order ahead of the
+                    // response.
+                    while let Ok(delta) = rx.try_recv() {
+                        self.emit(seq, run_id, Event::ModelDelta { content: delta })
+                            .await?;
+                    }
+                    result
+                } else {
                     tokio::select! {
+                        result = self.model.complete(request) => result,
                         _ = cancel.cancelled() => {
                             return self.finish_cancelled(run_id, seq, messages).await;
                         }
-                        Some(delta) = rx.recv() => {
-                            self.emit(seq, run_id, Event::ModelDelta { content: delta })
-                                .await?;
-                        }
-                        result = &mut model_fut => break result,
                     }
                 };
-                // A delta can race the completion; forward what is still
-                // buffered so the deltas keep their order ahead of the
-                // response.
-                while let Ok(delta) = rx.try_recv() {
-                    self.emit(seq, run_id, Event::ModelDelta { content: delta })
-                        .await?;
-                }
-                result
-            } else {
-                tokio::select! {
-                    result = self.model.complete(request) => result,
-                    _ = cancel.cancelled() => {
-                        return self.finish_cancelled(run_id, seq, messages).await;
+                match completed {
+                    Ok(response) => break response,
+                    Err(error) => {
+                        let recoverable = self
+                            .compactor
+                            .as_ref()
+                            .filter(|_| is_overflow_error(&error))
+                            .is_some_and(|compactor| {
+                                overflow_retries < compactor.policy().max_overflow_retries
+                            });
+                        if !recoverable {
+                            return self.fail(run_id, seq, messages, error).await;
+                        }
+                        overflow_retries += 1;
+                        if let Err(error) = self
+                            .compact(run_id, seq, messages, &run_input, step, Reason::Overflow)
+                            .await
+                        {
+                            return self.fail(run_id, seq, messages, error).await;
+                        }
                     }
                 }
             };
-            let response = match completed {
-                Ok(response) => response,
-                Err(error) => {
-                    let failed_seq = self
-                        .emit(
-                            seq,
-                            run_id,
-                            Event::RunFailed {
-                                error: error.to_string(),
-                            },
-                        )
-                        .await?;
-                    self.checkpoint(run_id, failed_seq, CheckpointState::Failed, messages)
-                        .await?;
-                    return Err(error);
-                }
-            };
+
+            if let Some(usage) = response.usage {
+                total_usage.merge(usage);
+            }
 
             self.emit(
                 seq,
@@ -421,7 +492,7 @@ impl Runner {
                     .await?;
                 self.checkpoint(run_id, completed_seq, CheckpointState::Completed, messages)
                     .await?;
-                return Ok(response.content);
+                return Ok((response.content, total_usage));
             }
 
             messages.push(Message::assistant_with_tool_calls(
@@ -482,6 +553,74 @@ impl Runner {
         Err(error)
     }
 
+    /// Compacts the conversation, records the provenance event and
+    /// checkpoints the rewritten history.
+    async fn compact(
+        &self,
+        run_id: &RunId,
+        seq: &mut u64,
+        messages: &mut Vec<Message>,
+        run_input: &str,
+        step: u32,
+        reason: Reason,
+    ) -> Result<()> {
+        let Some(compactor) = self.compactor.as_ref() else {
+            return Ok(());
+        };
+        let result = compactor
+            .compact(CompactRequest {
+                id: None,
+                run_id: run_id.0.clone(),
+                run_input: run_input.to_string(),
+                step,
+                reason,
+                messages: messages.clone(),
+            })
+            .await
+            .map_err(|error| ZfError::Run(format!("compaction failed: {error}")))?;
+        *messages = result.messages;
+        let compacted_seq = self
+            .emit(
+                seq,
+                run_id,
+                Event::ContextCompacted {
+                    id: result.record.id,
+                    reason: result.record.reason,
+                    step: result.record.step,
+                    tokens_before: result.record.tokens_before,
+                    tokens_after: result.record.tokens_after,
+                    shadowed_messages: result.record.shadowed_count,
+                    pruned_results: result.record.pruned_results,
+                },
+            )
+            .await?;
+        self.checkpoint(run_id, compacted_seq, CheckpointState::ModelTurn, messages)
+            .await
+    }
+
+    /// Emits the failure terminal event, checkpoints the run as failed and
+    /// returns the error.
+    async fn fail(
+        &self,
+        run_id: &RunId,
+        seq: &mut u64,
+        messages: &[Message],
+        error: ZfError,
+    ) -> Result<(String, TokenUsage)> {
+        let failed_seq = self
+            .emit(
+                seq,
+                run_id,
+                Event::RunFailed {
+                    error: error.to_string(),
+                },
+            )
+            .await?;
+        self.checkpoint(run_id, failed_seq, CheckpointState::Failed, messages)
+            .await?;
+        Err(error)
+    }
+
     /// Emits the cancellation terminal event, checkpoints the run as failed
     /// and returns the cancellation error. Used by every await point that
     /// observes cancellation so the recorded trace is identical regardless of
@@ -491,7 +630,7 @@ impl Runner {
         run_id: &RunId,
         seq: &mut u64,
         messages: &[Message],
-    ) -> Result<String> {
+    ) -> Result<(String, TokenUsage)> {
         let cancelled_seq = self
             .emit(
                 seq,
