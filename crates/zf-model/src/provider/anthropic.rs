@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zf_core::{Message, Result, Role, ToolCall, ToolSpec, ZfError};
+use zf_core::{Message, Result, Role, TokenUsage, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
 use crate::sse::SseParser;
@@ -147,6 +147,7 @@ impl AnthropicClient {
         let response: MessagesResponse = serde_json::from_str(body)
             .map_err(|err| ZfError::Model(format!("anthropic returned invalid JSON: {err}")))?;
 
+        let usage = response.usage.and_then(UsageBlock::into_token_usage);
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         for block in response.content {
@@ -164,6 +165,7 @@ impl AnthropicClient {
         Ok(CompletionResponse {
             content,
             tool_calls,
+            usage,
         })
     }
 }
@@ -198,6 +200,7 @@ impl ModelClient for AnthropicClient {
         let mut parser = SseParser::new();
         let mut content = String::new();
         let mut calls: BTreeMap<u32, PendingToolUse> = BTreeMap::new();
+        let mut usage = UsageAccumulator::default();
         let mut response = response;
         let mut finished = false;
 
@@ -209,7 +212,13 @@ impl ModelClient for AnthropicClient {
             .map_err(|err| ZfError::Model(format!("anthropic stream read failed: {err}")))?
         {
             for payload in parser.feed(&chunk) {
-                finished = apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())?;
+                finished = apply_stream_frame(
+                    &payload,
+                    &mut content,
+                    &mut calls,
+                    &mut usage,
+                    delta.as_ref(),
+                )?;
                 if finished {
                     break;
                 }
@@ -222,7 +231,13 @@ impl ModelClient for AnthropicClient {
         // pending event in the parser.
         if !finished {
             for payload in parser.finish() {
-                if apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())? {
+                if apply_stream_frame(
+                    &payload,
+                    &mut content,
+                    &mut calls,
+                    &mut usage,
+                    delta.as_ref(),
+                )? {
                     break;
                 }
             }
@@ -235,6 +250,7 @@ impl ModelClient for AnthropicClient {
         Ok(CompletionResponse {
             content,
             tool_calls,
+            usage: usage.finish(),
         })
     }
 }
@@ -281,12 +297,23 @@ fn apply_stream_frame(
     payload: &str,
     content: &mut String,
     calls: &mut BTreeMap<u32, PendingToolUse>,
+    usage: &mut UsageAccumulator,
     delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<bool> {
     let event: StreamEvent = serde_json::from_str(payload)
         .map_err(|err| ZfError::Model(format!("anthropic stream frame was not JSON: {err}")))?;
 
     match event {
+        StreamEvent::MessageStart {
+            message: Some(message),
+        } => {
+            if let Some(block) = message.usage {
+                usage.absorb(&block);
+            }
+        }
+        StreamEvent::MessageDelta {
+            usage: Some(block),
+        } => usage.absorb(&block),
         StreamEvent::ContentBlockStart {
             index,
             content_block: Some(StartedBlock::ToolUse { id, name }),
@@ -318,8 +345,8 @@ fn apply_stream_frame(
                 .push_str(&partial_json);
         }
         StreamEvent::MessageStop => return Ok(true),
-        // ping, message_start, message_delta, content_block_stop and unknown
-        // event types carry nothing this adapter needs.
+        // ping, content_block_stop and unknown event types carry nothing this
+        // adapter needs.
         _ => {}
     }
 
@@ -400,6 +427,80 @@ fn api_role(role: &Role) -> &'static str {
 struct MessagesResponse {
     #[serde(default)]
     content: Vec<ContentBlock>,
+    #[serde(default)]
+    usage: Option<UsageBlock>,
+}
+
+/// The `usage` object Anthropic returns on a message and inside the
+/// `message_start` / `message_delta` stream events.
+///
+/// `input_tokens` counts only the non-cached prompt, so the full prompt is
+/// `input + cache_creation + cache_read`; [`UsageBlock::into_token_usage`]
+/// folds that into the provider-neutral [`TokenUsage`].
+#[derive(Debug, Default, Deserialize)]
+struct UsageBlock {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+}
+
+impl UsageBlock {
+    fn into_token_usage(self) -> Option<TokenUsage> {
+        let input = self
+            .input_tokens
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens);
+        if input == 0 && self.output_tokens == 0 {
+            return None;
+        }
+        Some(TokenUsage::new(
+            input,
+            self.output_tokens,
+            self.cache_read_input_tokens,
+        ))
+    }
+}
+
+/// Folds partial stream usage frames: `message_start` carries the input
+/// counts and `message_delta` the final output count.
+#[derive(Debug, Default)]
+struct UsageAccumulator {
+    block: UsageBlock,
+    seen: bool,
+}
+
+impl UsageAccumulator {
+    fn absorb(&mut self, frame: &UsageBlock) {
+        for (slot, value) in [
+            (&mut self.block.input_tokens, frame.input_tokens),
+            (&mut self.block.output_tokens, frame.output_tokens),
+            (
+                &mut self.block.cache_read_input_tokens,
+                frame.cache_read_input_tokens,
+            ),
+            (
+                &mut self.block.cache_creation_input_tokens,
+                frame.cache_creation_input_tokens,
+            ),
+        ] {
+            if value > 0 {
+                *slot = value;
+                self.seen = true;
+            }
+        }
+    }
+
+    fn finish(self) -> Option<TokenUsage> {
+        if !self.seen {
+            return None;
+        }
+        self.block.into_token_usage()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,6 +524,14 @@ enum ContentBlock {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StreamEvent {
+    MessageStart {
+        #[serde(default)]
+        message: Option<StartedMessage>,
+    },
+    MessageDelta {
+        #[serde(default)]
+        usage: Option<UsageBlock>,
+    },
     ContentBlockStart {
         #[serde(default)]
         index: u32,
@@ -438,6 +547,12 @@ enum StreamEvent {
     MessageStop,
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct StartedMessage {
+    #[serde(default)]
+    usage: Option<UsageBlock>,
 }
 
 /// The block announced by `content_block_start`; only `tool_use` carries an
@@ -816,6 +931,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_usage_folding_cache_into_the_prompt() {
+        let fixture = r#"{
+            "content": [{"type": "text", "text": "hi"}],
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "cache_read_input_tokens": 3,
+                "cache_creation_input_tokens": 2
+            }
+        }"#;
+        let response = AnthropicClient::parse_body(fixture).unwrap();
+        // 11 uncached + 3 cache-read + 2 cache-creation = 16 prompt tokens,
+        // with 3 of them reported as cache reads.
+        assert_eq!(response.usage, Some(TokenUsage::new(16, 7, 3)));
+    }
+
+    #[test]
+    fn omits_usage_when_absent() {
+        let response = AnthropicClient::parse_body(r#"{"content": []}"#).unwrap();
+        assert_eq!(response.usage, None);
+    }
+
+    #[test]
     fn parses_empty_content() {
         let response = AnthropicClient::parse_body(r#"{"content": []}"#).unwrap();
         assert_eq!(response.content, "");
@@ -885,7 +1023,8 @@ mod stream_tests {
 
     const SSE: &str = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[]}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[],\
+         \"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":4,\"output_tokens\":1}}}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\
          \"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
@@ -907,7 +1046,8 @@ mod stream_tests {
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\
+         \"usage\":{\"output_tokens\":8}}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
@@ -926,6 +1066,9 @@ mod stream_tests {
             response.tool_calls[0].args,
             serde_json::json!({"path": "a.txt"})
         );
+        // message_start carried 12 uncached + 4 cache-read input tokens and
+        // message_delta upgraded the output count from 1 to 8.
+        assert_eq!(response.usage, Some(TokenUsage::new(16, 8, 4)));
 
         let request = server.request().await;
         assert!(request.starts_with("POST /v1/messages "));
