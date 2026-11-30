@@ -1,0 +1,13 @@
+[package]
+name = "zf-config"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde = { version = "1", features = ["derive"] }
