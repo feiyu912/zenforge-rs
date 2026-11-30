@@ -272,10 +272,7 @@ mod tests {
         );
         let line = serde_json::to_string(&without).unwrap();
         assert!(!line.contains("usage"), "{line}");
-        assert_eq!(
-            serde_json::from_str::<EventRecord>(&line).unwrap(),
-            without
-        );
+        assert_eq!(serde_json::from_str::<EventRecord>(&line).unwrap(), without);
 
         let with = EventRecord::new(
             8,
