@@ -3,9 +3,11 @@ pub mod error;
 pub mod event;
 pub mod ids;
 pub mod message;
+pub mod usage;
 
 pub use config::Config;
 pub use error::{Result, ZfError};
 pub use event::{Event, EventRecord};
 pub use ids::RunId;
 pub use message::{Message, Role, ToolCall, ToolSpec};
+pub use usage::TokenUsage;
