@@ -17,6 +17,11 @@ members = [
     "crates/zf-subagent",
     "crates/zf-jobs",
     "crates/zf-goals",
+    "crates/zf-memory",
+    "crates/zf-planner",
+    "crates/zf-commands",
+    "crates/zf-schedule",
+    "crates/zf-review",
 ]
 
 [workspace.package]
@@ -33,6 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 async-trait = "0.1"
 anyhow = "1"
+sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 
