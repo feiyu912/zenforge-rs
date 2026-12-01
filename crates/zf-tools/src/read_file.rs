@@ -43,6 +43,10 @@ impl Tool for ReadFileTool {
         })
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn call(&self, args: Value) -> Result<String> {
         let path = args
             .get("path")
