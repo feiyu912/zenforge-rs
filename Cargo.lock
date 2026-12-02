@@ -2516,10 +2516,13 @@ dependencies = [
  "zf-approval",
  "zf-compaction",
  "zf-core",
+ "zf-hooks",
  "zf-model",
  "zf-policy",
+ "zf-redact",
  "zf-sandbox",
  "zf-store",
+ "zf-telemetry",
  "zf-tools",
 ]
 
