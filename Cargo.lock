@@ -2649,6 +2649,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "zf-workflow"
 version = "0.1.0"
 dependencies = [
