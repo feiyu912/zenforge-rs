@@ -20,13 +20,28 @@
 //! judged by a policy rule, so a rule for `env` cannot vouch for what `env`
 //! runs.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::analyze::Scanner;
 
 const ERROR_KIND: &str = "ERROR";
+
+thread_local! {
+    /// A per-thread parser reused across every `analyze` call on this thread.
+    /// `Parser::set_language` allocates parser internals, so constructing a
+    /// parser per command is pure overhead on the hot policy path; the parser
+    /// holds no state between parses. Each thread owns its own parser because
+    /// `Parser` is not `Sync`.
+    static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
+
+fn bash_language() -> &'static Language {
+    static LANGUAGE: OnceLock<Language> = OnceLock::new();
+    LANGUAGE.get_or_init(|| tree_sitter_bash::LANGUAGE.into())
+}
 
 /// Bound on nested wrapper expansion, so `env env env …` cannot recurse.
 const MAX_EXPANSION_DEPTH: usize = 4;
@@ -104,13 +119,14 @@ pub(crate) fn analyze(command: &str) -> Option<Analysis> {
 
 impl Lexed {
     fn parse(source: &str) -> Option<Self> {
-        let language = OnceLock::new();
         let scan = Scanner::new(source).run();
-        let mut parser = Parser::new();
-        parser
-            .set_language(language.get_or_init(|| tree_sitter_bash::LANGUAGE.into()))
-            .ok()?;
-        let tree = parser.parse(&scan.text, None)?;
+        let tree = PARSER.with(|parser| {
+            let mut parser = parser.borrow_mut();
+            // `set_language` is idempotent: the parser keeps the same language
+            // across calls, so only the first parse on each thread pays for it.
+            parser.set_language(bash_language()).ok()?;
+            parser.parse(&scan.text, None)
+        })?;
         Some(Self {
             masked: scan.text,
             words: scan.words,

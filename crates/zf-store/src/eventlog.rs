@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
@@ -12,17 +14,41 @@ pub trait EventLog: Send + Sync {
 
 pub struct JsonlEventLog {
     root: PathBuf,
+    /// Run directories already created on this instance. `create_dir_all` is a
+    /// synchronous syscall per append otherwise; the set lets the hot append
+    /// path skip it after the first event of a run.
+    created: Mutex<HashSet<String>>,
 }
 
 impl JsonlEventLog {
     pub fn new(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             root: sessions_root.into(),
+            created: Mutex::new(HashSet::new()),
         }
     }
 
     fn run_dir(&self, run_id: &RunId) -> PathBuf {
         self.root.join(&run_id.0)
+    }
+
+    /// Ensures `run_id`'s directory exists, skipping the syscall once this
+    /// instance has already created it.
+    async fn ensure_dir(&self, run_id: &RunId) -> Result<()> {
+        {
+            let created = self
+                .created
+                .lock()
+                .map_err(|_| ZfError::Store("jsonl directory cache lock poisoned".into()))?;
+            if created.contains(&run_id.0) {
+                return Ok(());
+            }
+        }
+        tokio::fs::create_dir_all(self.run_dir(run_id)).await?;
+        if let Ok(mut created) = self.created.lock() {
+            created.insert(run_id.0.clone());
+        }
+        Ok(())
     }
 
     pub fn events_path(&self, run_id: &RunId) -> PathBuf {
@@ -33,7 +59,7 @@ impl JsonlEventLog {
 #[async_trait]
 impl EventLog for JsonlEventLog {
     async fn append(&self, run_id: &RunId, record: &EventRecord) -> Result<()> {
-        tokio::fs::create_dir_all(self.run_dir(run_id)).await?;
+        self.ensure_dir(run_id).await?;
         let mut line = serde_json::to_string(record)?;
         line.push('\n');
         let mut file = tokio::fs::OpenOptions::new()
