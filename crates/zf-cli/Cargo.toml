@@ -23,10 +23,15 @@ zf-skills = { path = "../zf-skills" }
 zf-subagent = { path = "../zf-subagent" }
 zf-config.workspace = true
 zf-prompt.workspace = true
+zf-planner = { path = "../zf-planner" }
+zf-commands = { path = "../zf-commands" }
+zf-memory = { path = "../zf-memory" }
+zf-review = { path = "../zf-review" }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
