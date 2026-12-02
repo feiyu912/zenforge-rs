@@ -37,21 +37,15 @@ pub enum PolicyError {
         index: usize,
     },
 
-    /// A command line could not be split into shell words (for example an
-    /// unterminated quote). Exploring this error with
-    /// [`crate::Policy::try_evaluate_command_str`] is optional; the
-    /// infallible evaluator treats it as a denial.
-    #[error("failed to parse shell command: {0}")]
-    ShellParse(#[from] shell_words::ParseError),
-
-    /// A command line contains unquoted shell metacharacters (`&&`, `||`,
-    /// `;`, `|`, `` ` ``, `$(`, `)`, `<`, `>`, `>>`, `&`, or a newline).
-    /// Compound shell commands are rejected pending AST support: an
-    /// argv-prefix rule can only vouch for the leading command, never for
-    /// what a compound line would actually run, so the engine fails closed.
-    #[error("compound shell commands rejected pending AST support (found {operators:?})")]
-    CompoundCommand {
-        /// Operators found outside quotes, in first-seen order.
-        operators: Vec<&'static str>,
+    /// A command line was not evaluated because its shell structure could
+    /// not be proven: a write redirection, a command or process substitution,
+    /// a variable expansion, a subshell or group, a shell keyword, or an
+    /// unparseable line. The engine fails closed, so the evaluation is a
+    /// denial; [`crate::Policy::explain_command_str`] names the exact
+    /// construct and [`Explanation`](crate::Explanation) carries the reason.
+    #[error("command line not provably safe: {reason}")]
+    UnsafeCommand {
+        /// A static description of why the line was refused.
+        reason: &'static str,
     },
 }
