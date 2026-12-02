@@ -175,23 +175,38 @@ impl FrameCodec {
 
 /// A consumer's resume position: the last `seq` it fully processed.
 ///
-/// `after_seq == 0` means "from the beginning". The cursor also knows how to
-/// skip a slice of records whose positions are already consumed, which is how
-/// a reconnecting SSE client avoids re-rendering what it has seen.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Durable event sequence numbers in Zenforge are zero-based, so "nothing
+/// consumed" is modeled as `after_seq == -1` rather than `0`: a [`start`]
+/// cursor wants seq 0, while an [`after`] cursor built from a header of `0`
+/// has consumed exactly that first record. The cursor also knows how to skip a
+/// slice of records whose positions are already consumed, which is how a
+/// reconnecting SSE client avoids re-rendering what it has seen.
+///
+/// [`start`]: StreamCursor::start
+/// [`after`]: StreamCursor::after
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamCursor {
-    after_seq: u64,
+    after_seq: i64,
+}
+
+impl Default for StreamCursor {
+    fn default() -> Self {
+        Self::start()
+    }
 }
 
 impl StreamCursor {
-    /// A cursor positioned at the very start of the stream (nothing consumed).
+    /// A cursor positioned at the very start of the stream (nothing consumed,
+    /// so seq 0 is still wanted).
     pub fn start() -> Self {
-        Self { after_seq: 0 }
+        Self { after_seq: -1 }
     }
 
     /// A cursor that has already consumed through `seq`.
     pub fn after(seq: u64) -> Self {
-        Self { after_seq: seq }
+        Self {
+            after_seq: i64::try_from(seq).unwrap_or(i64::MAX),
+        }
     }
 
     /// Parses an HTTP `Last-Event-ID` header value.
@@ -225,24 +240,29 @@ impl StreamCursor {
     pub fn resolve(header: Option<&str>, after_seq: Option<u64>) -> Result<Self, WireError> {
         match header {
             Some(_) => Self::from_last_event_id(header),
-            None => Ok(Self::after(after_seq.unwrap_or(0))),
+            // No query value means no resume point at all, so seq 0 is still
+            // wanted; collapsing it to `after(0)` would silently drop it.
+            None => Ok(match after_seq {
+                Some(seq) => Self::after(seq),
+                None => Self::start(),
+            }),
         }
     }
 
-    /// The last consumed `seq` (0 when nothing has been consumed).
-    pub fn after_seq(&self) -> u64 {
-        self.after_seq
+    /// The last consumed `seq`, or `None` when nothing has been consumed.
+    pub fn after_seq(&self) -> Option<u64> {
+        u64::try_from(self.after_seq).ok()
     }
 
     /// Whether a record at `seq` should be delivered under this cursor.
     pub fn wants(&self, seq: u64) -> bool {
-        seq > self.after_seq
+        i64::try_from(seq).is_ok_and(|seq| seq > self.after_seq)
     }
 
     /// Advances the cursor to at least `seq`, never moving it backwards.
     pub fn observe(&mut self, seq: u64) {
-        if seq > self.after_seq {
-            self.after_seq = seq;
+        if self.wants(seq) {
+            self.after_seq = i64::try_from(seq).unwrap_or(i64::MAX);
         }
     }
 
@@ -452,21 +472,22 @@ mod tests {
 
     #[test]
     fn last_event_id_parses_and_rejects() {
-        assert_eq!(
-            StreamCursor::from_last_event_id(None).unwrap().after_seq(),
-            0
-        );
+        // Absent header: a fresh cursor that still wants seq 0.
+        let fresh = StreamCursor::from_last_event_id(None).unwrap();
+        assert_eq!(fresh.after_seq(), None);
+        assert!(fresh.wants(0));
         assert_eq!(
             StreamCursor::from_last_event_id(Some(" 42 "))
                 .unwrap()
                 .after_seq(),
-            42
+            Some(42)
         );
+        // An empty header behaves like an absent one.
         assert_eq!(
             StreamCursor::from_last_event_id(Some(""))
                 .unwrap()
                 .after_seq(),
-            0
+            None
         );
         assert_eq!(
             StreamCursor::from_last_event_id(Some("abc")),
@@ -480,24 +501,39 @@ mod tests {
         let mut cursor = StreamCursor::after(2);
         let keep = cursor.skip_consumed(&records, |seq| *seq);
         assert_eq!(keep, vec![2, 3, 4]);
-        assert_eq!(cursor.after_seq(), 5);
+        assert_eq!(cursor.after_seq(), Some(5));
+    }
+
+    #[test]
+    fn start_cursor_includes_the_zero_seq() {
+        // Durable sequences are zero-based: a fresh cursor must keep seq 0.
+        let records: Vec<u64> = vec![0, 1, 2];
+        let mut cursor = StreamCursor::start();
+        let keep = cursor.skip_consumed(&records, |seq| *seq);
+        assert_eq!(keep, vec![0, 1, 2]);
+        assert_eq!(cursor.after_seq(), Some(2));
     }
 
     #[test]
     fn cursor_header_wins_over_query_and_never_rewinds() {
         // Header present: query is ignored even when it would rewind.
         let cursor = StreamCursor::resolve(Some("10"), Some(2)).unwrap();
-        assert_eq!(cursor.after_seq(), 10);
+        assert_eq!(cursor.after_seq(), Some(10));
+        // A header of `0` consumes exactly the first (seq 0) record.
+        let cursor = StreamCursor::resolve(Some("0"), None).unwrap();
+        assert!(!cursor.wants(0));
+        assert!(cursor.wants(1));
         // No header: the query value is used.
         let cursor = StreamCursor::resolve(None, Some(4)).unwrap();
-        assert_eq!(cursor.after_seq(), 4);
-        // Neither: start.
+        assert_eq!(cursor.after_seq(), Some(4));
+        // Neither: start, still wanting seq 0.
         let cursor = StreamCursor::resolve(None, None).unwrap();
-        assert_eq!(cursor.after_seq(), 0);
+        assert_eq!(cursor.after_seq(), None);
+        assert!(cursor.wants(0));
         // observe never moves backwards.
         let mut cursor = StreamCursor::after(7);
         cursor.observe(3);
-        assert_eq!(cursor.after_seq(), 7);
+        assert_eq!(cursor.after_seq(), Some(7));
     }
 
     #[test]
