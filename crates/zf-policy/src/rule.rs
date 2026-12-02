@@ -22,6 +22,18 @@ pub enum Decision {
     Deny,
 }
 
+impl Decision {
+    /// Strictness rank for aggregation: `Deny > Prompt > Allow`. The max of
+    /// several sub-command decisions is the decided outcome.
+    pub(crate) fn strictness(self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::Prompt => 1,
+            Self::Deny => 2,
+        }
+    }
+}
+
 /// How a [`Rule`] selects commands or tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

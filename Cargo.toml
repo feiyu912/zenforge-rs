@@ -25,6 +25,9 @@ members = [
     "crates/zf-commands",
     "crates/zf-schedule",
     "crates/zf-review",
+    "crates/zf-hooks",
+    "crates/zf-redact",
+    "crates/zf-telemetry",
 ]
 
 [workspace.package]
@@ -33,7 +36,7 @@ version = "0.1.0"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "io-util", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "io-util", "time", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
@@ -44,6 +47,9 @@ anyhow = "1"
 sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+regex = "1"
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
 
 zf-core = { path = "crates/zf-core" }
 zf-store = { path = "crates/zf-store" }
@@ -53,3 +59,4 @@ zf-runtime = { path = "crates/zf-runtime" }
 zf-compaction = { path = "crates/zf-compaction" }
 zf-config = { path = "crates/zf-config" }
 zf-prompt = { path = "crates/zf-prompt" }
+zf-redact = { path = "crates/zf-redact" }
