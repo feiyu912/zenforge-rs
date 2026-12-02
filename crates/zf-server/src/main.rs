@@ -352,6 +352,13 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     }
     .map_err(|error| std::io::Error::other(format!("failed to build tools: {error}")))?;
 
+    // Every server-driven run gets the planner's `todo` tool so the model can
+    // record a structured plan; it is bound to a per-process plan store.
+    tools.register(Arc::new(zf_planner::TodoTool::new(
+        zf_core::RunId::new().0,
+        Arc::new(zf_planner::MemoryManager::default()),
+    )));
+
     register_mcp_servers(&mut tools, &args.mcp).await?;
 
     let broker = Arc::new(ApprovalBroker::new());
@@ -409,13 +416,20 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
             .await
             .map_err(|error| std::io::Error::other(format!("open goal store: {error}")))?,
     );
+    let schedules = Arc::new(std::sync::Mutex::new(
+        zf_schedule::File::open(args.data_dir.join("schedules.jsonl"))
+            .map_err(|error| std::io::Error::other(format!("open schedule store: {error}")))?,
+    ));
+    let memories = Arc::new(zf_memory::FileStore::new(args.data_dir.join("memories")));
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
         Some(broker),
         Some(Arc::new(zf_jobs::JobManager::new())),
         Some(goals),
-    ))
+    )
+    .with_schedules(schedules)
+    .with_memories(memories))
 }
 
 #[cfg(test)]
