@@ -688,3 +688,166 @@ async fn shell_tool_runs_through_the_sandbox_backend() {
         "the sandbox backend must have rejected it: {result:?}"
     );
 }
+
+fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn schedule_state(dir: &Path) -> AppState {
+    let base = demo_state(dir);
+    let schedules = Arc::new(std::sync::Mutex::new(
+        zf_schedule::File::open(dir.join("schedules.jsonl")).unwrap(),
+    ));
+    base.with_schedules(schedules)
+}
+
+#[tokio::test]
+async fn schedule_endpoints_create_and_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(schedule_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/schedules",
+            serde_json::json!({ "spec": "every 1h", "task": "review the repo" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert!(!id.is_empty());
+    assert_eq!(created["task"], "review the repo");
+    assert!(created["nextRunAt"].is_string(), "{created}");
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/schedules"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = response_json(response).await;
+    let schedules = listed["schedules"].as_array().unwrap();
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0]["id"], id.as_str());
+
+    // An unparsable spec is rejected, not stored.
+    let response = app
+        .oneshot(post_json(
+            "/schedules",
+            serde_json::json!({ "spec": "whenever", "task": "x" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn schedule_endpoints_report_404_without_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/schedules"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .oneshot(post_json(
+            "/schedules",
+            serde_json::json!({ "spec": "every 1h", "task": "x" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+fn memory_state(dir: &Path) -> AppState {
+    let base = demo_state(dir);
+    let memories = Arc::new(zf_memory::FileStore::new(dir.join("memories")));
+    base.with_memories(memories)
+}
+
+#[tokio::test]
+async fn memory_endpoints_create_list_and_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(memory_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/memories",
+            serde_json::json!({ "text": "Always run tests offline", "scope": "user" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    assert_eq!(created["memory"]["text"], "Always run tests offline");
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/memories",
+            serde_json::json!({ "text": "Prefer rustls", "scope": "user", "tags": ["net"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/memories?scope=user"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = response_json(response).await;
+    assert_eq!(listed["memories"].as_array().unwrap().len(), 2);
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/memories?scope=user&query=rustls"))
+        .await
+        .unwrap();
+    let filtered = response_json(response).await;
+    let matches = filtered["memories"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["text"], "Prefer rustls");
+
+    // A blank text is rejected, and an unknown scope is a bad request.
+    let response = app
+        .clone()
+        .oneshot(post_json("/memories", serde_json::json!({ "text": "  " })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = app
+        .oneshot(get_request("/memories?scope=galaxy"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn memory_endpoints_report_404_without_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app.clone().oneshot(get_request("/memories")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .oneshot(post_json("/memories", serde_json::json!({ "text": "x" })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
