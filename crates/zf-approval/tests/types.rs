@@ -34,6 +34,25 @@ fn approval_kind_serializes_with_a_snake_case_tag() {
         serde_json::from_value::<ApprovalKind>(serde_json::to_value(&tool).unwrap()).unwrap(),
         tool
     );
+
+    let escalation = ApprovalKind::SandboxEscalation {
+        command: "touch /etc/x".to_owned(),
+        backend: "seatbelt".to_owned(),
+        denial: "sandbox-exec: Operation not permitted".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(&escalation).unwrap(),
+        json!({
+            "type": "sandbox_escalation",
+            "command": "touch /etc/x",
+            "backend": "seatbelt",
+            "denial": "sandbox-exec: Operation not permitted",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ApprovalKind>(serde_json::to_value(&escalation).unwrap()).unwrap(),
+        escalation
+    );
 }
 
 #[test]

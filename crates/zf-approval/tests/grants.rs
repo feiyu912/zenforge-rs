@@ -92,6 +92,23 @@ fn a_grant_only_covers_its_own_kind() {
 }
 
 #[test]
+fn a_command_prefix_covers_matching_sandbox_escalations() {
+    let store = GrantStore::new();
+    store.grant("session-a", git_status_grant());
+
+    let escalation = ApprovalRequest::new(
+        RunId("run-1".to_owned()),
+        ApprovalKind::SandboxEscalation {
+            command: "git status --short".to_owned(),
+            backend: "seatbelt".to_owned(),
+            denial: "sandbox-exec: Operation not permitted".to_owned(),
+        },
+        "sandboxed command was denied",
+    );
+    assert!(store.is_granted("session-a", &escalation));
+}
+
+#[test]
 fn granting_the_same_pattern_twice_keeps_it_working() {
     let store = GrantStore::new();
     store.grant("session-a", git_status_grant());

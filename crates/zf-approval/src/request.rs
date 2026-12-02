@@ -50,6 +50,16 @@ pub enum ApprovalKind {
         /// The arguments it would be invoked with.
         args: serde_json::Value,
     },
+    /// A sandboxed command blocked by the sandbox profile; approving retries
+    /// it once outside the sandbox.
+    SandboxEscalation {
+        /// The command line the sandbox refused.
+        command: String,
+        /// The backend that reported the denial (e.g. `seatbelt`, `bwrap`).
+        backend: String,
+        /// The sandbox denial text, carried for the operator's context.
+        denial: String,
+    },
 }
 
 /// What an approver decided about a request.

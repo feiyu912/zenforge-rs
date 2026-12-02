@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
@@ -23,6 +24,9 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Live cancellation tokens, keyed by run.
 type CancelRegistry = Arc<Mutex<HashMap<RunId, CancellationToken>>>;
+
+/// How many consecutive read-only tool calls run at once by default.
+const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 8;
 
 /// The system message every new run starts with.
 const BASE_SYSTEM_PROMPT: &str = "You are a helpful agent. Use tools when needed.";
@@ -58,6 +62,9 @@ pub struct Runner {
     /// Automatic context compaction: pressure checks at each step boundary
     /// and recovery from provider context-overflow failures.
     compactor: Option<Arc<Compactor>>,
+    /// Upper bound on how many consecutive read-only tool calls run
+    /// concurrently within one model turn. Always at least one.
+    max_tool_concurrency: usize,
 }
 
 impl Runner {
@@ -81,7 +88,16 @@ impl Runner {
             streaming: false,
             system_prompt: None,
             compactor: None,
+            max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
         }
+    }
+
+    /// Sets how many consecutive read-only tool calls in one model turn run
+    /// concurrently. Values below one are treated as one, which restores
+    /// strictly sequential execution.
+    pub fn with_max_tool_concurrency(mut self, max: usize) -> Self {
+        self.max_tool_concurrency = max.max(1);
+        self
     }
 
     /// Enables or disables streamed model calls for this runner.
@@ -499,36 +515,11 @@ impl Runner {
                 response.content.clone(),
                 response.tool_calls.clone(),
             ));
-            for call in response.tool_calls {
-                self.emit(
-                    seq,
-                    run_id,
-                    Event::ToolCall {
-                        call_id: call.call_id.clone(),
-                        name: call.name.clone(),
-                        args: call.args.clone(),
-                    },
-                )
-                .await?;
-
-                let (output, is_error) = tokio::select! {
-                    outcome = self.execute_call(run_id, &call) => outcome,
-                    _ = cancel.cancelled() => {
-                        return self.finish_cancelled(run_id, seq, messages).await;
-                    }
-                };
-
-                self.emit(
-                    seq,
-                    run_id,
-                    Event::ToolResult {
-                        call_id: call.call_id.clone(),
-                        output: output.clone(),
-                        is_error,
-                    },
-                )
-                .await?;
-                messages.push(Message::tool_result(call.call_id, output, is_error));
+            if let Some(interrupted) = self
+                .execute_turn(run_id, seq, messages, response.tool_calls, cancel)
+                .await?
+            {
+                return Ok(interrupted);
             }
 
             self.checkpoint(run_id, *seq - 1, CheckpointState::ToolTurn, messages)
@@ -659,18 +650,207 @@ impl Runner {
             .collect()
     }
 
-    /// Executes one requested call: an unknown tool fails, otherwise the call
-    /// must pass [`Runner::authorize`] before the tool itself runs.
-    async fn execute_call(&self, run_id: &RunId, call: &ToolCall) -> (String, bool) {
+    /// Executes every call of one assistant turn, appending its results.
+    ///
+    /// Runs of consecutive read-only calls (per [`zf_tools::Tool::is_read_only`])
+    /// are executed concurrently up to [`Runner::with_max_tool_concurrency`],
+    /// while a mutating call is a barrier that runs alone. `ToolCall` and
+    /// `ToolResult` events, and the tool messages, are always recorded in the
+    /// original `tool_calls` order regardless of completion order. Returns
+    /// `Ok(Some((content, usage)))` when the turn was cancelled mid-flight, so
+    /// the caller can return the finished cancellation outcome, and `Ok(None)`
+    /// on normal completion.
+    async fn execute_turn(
+        &self,
+        run_id: &RunId,
+        seq: &mut u64,
+        messages: &mut Vec<Message>,
+        calls: Vec<ToolCall>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(String, TokenUsage)>> {
+        // Emit every call, then authorize them in order before anything runs.
+        // Authorization is serial by design: it may prompt for approval and
+        // record session grants, so a concurrently-run batch can never race
+        // two prompts for one command. A call that fails authorization is
+        // recorded as an error result and takes no further part.
+        let mut call_flags: Vec<bool> = Vec::with_capacity(calls.len());
+        let mut auth: Vec<Option<String>> = Vec::with_capacity(calls.len());
+        for call in &calls {
+            call_flags.push(self.is_read_only_call(call));
+            self.emit(
+                seq,
+                run_id,
+                Event::ToolCall {
+                    call_id: call.call_id.clone(),
+                    name: call.name.clone(),
+                    args: call.args.clone(),
+                },
+            )
+            .await?;
+            auth.push(self.authorize_call(run_id, call).await.err());
+        }
+
+        // `call_flags` still marks pure read-only calls for batching; a call
+        // whose authorization failed holds no tool work, so it is treated as
+        // a lone (already-resolved) call in the default per-call path below.
+        let executable: Vec<bool> = call_flags
+            .iter()
+            .zip(&auth)
+            .map(|(read_only, denied)| *read_only && denied.is_none())
+            .collect();
+
+        for range in execution_ranges(&executable) {
+            if range.end - range.start > 1 {
+                let max = self.max_tool_concurrency;
+                let owned: Vec<ToolCall> = calls[range.clone()].to_vec();
+                let mut outcomes = stream::iter(owned.clone())
+                    .map(|call| async move { self.run_authorized(run_id, &call).await })
+                    .buffered(max);
+                for call in &owned {
+                    let (output, is_error) = tokio::select! {
+                        outcome = outcomes.next() => outcome.expect("buffered yields one per input"),
+                        _ = cancel.cancelled() => {
+                            return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
+                        }
+                    };
+                    self.record_result(seq, run_id, messages, call, output, is_error)
+                        .await?;
+                }
+            } else {
+                let index = range.start;
+                let call = &calls[index];
+                let (output, is_error) = match &auth[index] {
+                    Some(reason) => (reason.clone(), true),
+                    None => tokio::select! {
+                        outcome = self.run_authorized(run_id, call) => outcome,
+                        _ = cancel.cancelled() => {
+                            return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
+                        }
+                    },
+                };
+                self.record_result(seq, run_id, messages, call, output, is_error)
+                    .await?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Emits one call's `ToolResult` and appends its tool message.
+    async fn record_result(
+        &self,
+        seq: &mut u64,
+        run_id: &RunId,
+        messages: &mut Vec<Message>,
+        call: &ToolCall,
+        output: String,
+        is_error: bool,
+    ) -> Result<()> {
+        self.emit(
+            seq,
+            run_id,
+            Event::ToolResult {
+                call_id: call.call_id.clone(),
+                output: output.clone(),
+                is_error,
+            },
+        )
+        .await?;
+        messages.push(Message::tool_result(call.call_id.clone(), output, is_error));
+        Ok(())
+    }
+
+    /// Whether `call` is a registered tool that only reads state, so it is
+    /// safe to run concurrently with its read-only neighbours. An unknown
+    /// tool is never read-only.
+    fn is_read_only_call(&self, call: &ToolCall) -> bool {
+        self.tools
+            .get(&call.name)
+            .is_some_and(|tool| tool.is_read_only())
+    }
+
+    /// Checks that `call` names a known tool and passes [`Runner::authorize`],
+    /// returning the refusal reason on failure. Runs serially before any tool
+    /// of the turn executes.
+    async fn authorize_call(
+        &self,
+        run_id: &RunId,
+        call: &ToolCall,
+    ) -> std::result::Result<(), String> {
+        if self.tools.get(&call.name).is_none() {
+            return Err(format!("unknown tool: {}", call.name));
+        }
+        self.authorize(run_id, &call.name, &call.args).await
+    }
+
+    /// Runs one already-authorized call. A sandboxed shell command the sandbox
+    /// profile refused is escalated once per [`Runner::escalate_denial`] when
+    /// policy permits.
+    async fn run_authorized(&self, run_id: &RunId, call: &ToolCall) -> (String, bool) {
         let Some(tool) = self.tools.get(&call.name) else {
             return (format!("unknown tool: {}", call.name), true);
         };
-        if let Err(reason) = self.authorize(run_id, &call.name, &call.args).await {
-            return (reason, true);
-        }
+        let command = shell_command(&call.name, &call.args);
         match tool.call(call.args.clone()).await {
             Ok(output) => (output, false),
-            Err(error) => (error.to_string(), true),
+            Err(error) => {
+                let message = error.to_string();
+                if let Some(command) = command
+                    && let Some(output) = self
+                        .escalate_denial(run_id, command, &call.args, &message)
+                        .await
+                {
+                    return output;
+                }
+                (message, true)
+            }
+        }
+    }
+
+    /// Recognises a sandbox denial in a failed shell call and, when
+    /// [`Gates::escalate_on_denial`] is on, asks for a one-off escalation
+    /// approval and retries the command without the sandbox.
+    ///
+    /// Returns the retry outcome when an escalation applied, or `None` to let
+    /// the original failure stand: no gates, escalation disabled, the error
+    /// is not a sandbox denial, the denial was already approved this session,
+    /// or the approval was denied/timed out (fail-closed).
+    async fn escalate_denial(
+        &self,
+        run_id: &RunId,
+        command: &str,
+        args: &serde_json::Value,
+        error: &str,
+    ) -> Option<(String, bool)> {
+        let gates = self.gates.as_ref()?;
+        if !gates.escalate_on_denial {
+            return None;
+        }
+        let unsandboxed = gates.escalation_tool.as_ref()?;
+        let denial = zf_sandbox::classify_denial(failure_exit_code(error), error)?;
+        let kind = ApprovalKind::SandboxEscalation {
+            command: command.to_string(),
+            backend: denial.as_str().to_string(),
+            denial: error.to_string(),
+        };
+        let request = ApprovalRequest::new(run_id.clone(), kind, "sandbox denial escalation");
+        if let Some(grants) = &gates.grants
+            && grants.is_granted(&run_id.0, &request)
+        {
+            return Some(run_unsandboxed(unsandboxed.as_ref(), args).await);
+        }
+        let broker = gates.approval.as_ref()?;
+        match broker
+            .submit_with_timeout(request.clone(), gates.approval_timeout)
+            .await
+        {
+            ApprovalDecision::Approved => Some(run_unsandboxed(unsandboxed.as_ref(), args).await),
+            ApprovalDecision::ApprovedForSession => {
+                if let Some(grants) = &gates.grants {
+                    grants.grant(&run_id.0, grant_pattern(&request));
+                }
+                Some(run_unsandboxed(unsandboxed.as_ref(), args).await)
+            }
+            ApprovalDecision::Denied { .. } => None,
         }
     }
 
@@ -849,7 +1029,63 @@ fn grant_pattern(request: &ApprovalRequest) -> GrantPattern {
             GrantPattern::CommandPrefix(command.split_whitespace().map(str::to_string).collect())
         }
         ApprovalKind::ToolCall { name, .. } => GrantPattern::ToolName(name.clone()),
+        // Approving an escalation once ("for session") covers further
+        // escalations of the same command prefix.
+        ApprovalKind::SandboxEscalation { command, .. } => {
+            GrantPattern::CommandPrefix(command.split_whitespace().map(str::to_string).collect())
+        }
     }
+}
+
+/// The command line a `shell` call would run, for escalation checks.
+fn shell_command<'a>(name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
+    if name == "shell" {
+        args.get("command").and_then(serde_json::Value::as_str)
+    } else {
+        None
+    }
+}
+
+/// The process exit code encoded in a tool error's `exit <code>: ...` prefix
+/// (see [`zf_tools::ShellTool`]); `1` when no code is present (a signal death
+/// or a non-shell error), which is never a quick-reject code.
+fn failure_exit_code(message: &str) -> i32 {
+    message
+        .strip_prefix("exit ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|code| code.trim().parse().ok())
+        .unwrap_or(1)
+}
+
+/// Runs `args` through the unsandboxed shell tool for an approved escalation.
+/// This is the single place the sandbox is bypassed.
+async fn run_unsandboxed(tool: &dyn zf_tools::Tool, args: &serde_json::Value) -> (String, bool) {
+    match tool.call(args.clone()).await {
+        Ok(output) => (output, false),
+        Err(error) => (error.to_string(), true),
+    }
+}
+
+/// Partition `flags` (per call, `true` = read-only) into `[start, end)` runs
+/// that execute as one unit. Consecutive read-only calls form a single
+/// concurrent run; every non-read-only call is its own single-call barrier
+/// between those runs.
+fn execution_ranges(flags: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < flags.len() {
+        if flags[index] {
+            let begin = index;
+            while index < flags.len() && flags[index] {
+                index += 1;
+            }
+            ranges.push(begin..index);
+        } else {
+            ranges.push(index..index + 1);
+            index += 1;
+        }
+    }
+    ranges
 }
 
 #[cfg(test)]
@@ -1485,5 +1721,389 @@ mod tests {
 
         drop(registration);
         assert!(!runner.is_running(&run_id));
+    }
+
+    // --- Concurrency & sandbox escalation --------------------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use zf_approval::{ApprovalBroker, Approver, Decision, GrantStore};
+    use zf_tools::Tool;
+
+    /// A tool that sleeps for `delay`, records peak concurrency, and echoes a
+    /// tag derived from its args so results can be matched to calls.
+    struct SlowTool {
+        name: &'static str,
+        delay: Duration,
+        read_only: bool,
+        live: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SlowTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "slow test tool"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+        async fn call(&self, args: serde_json::Value) -> Result<String> {
+            let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            let _ = self.live.fetch_sub(1, Ordering::SeqCst);
+            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(format!("{}-{tag}", self.name))
+        }
+    }
+
+    fn read_call(id: &str, tool: &str, tag: &str) -> ToolCall {
+        ToolCall {
+            call_id: id.into(),
+            name: tool.into(),
+            args: serde_json::json!({ "tag": tag }),
+        }
+    }
+
+    fn one_turn_model(calls: Vec<ToolCall>) -> FakeModel {
+        FakeModel::new(vec![
+            CompletionResponse::with_tool_calls("", calls),
+            CompletionResponse::text("done"),
+        ])
+    }
+
+    async fn tool_results(event_log: &JsonlEventLog, run: &RunId) -> Vec<(String, String)> {
+        event_log
+            .read_all(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                Event::ToolResult {
+                    call_id, output, ..
+                } => Some((call_id, output)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn read_only_calls_run_concurrently_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SlowTool {
+            name: "peek",
+            delay: Duration::from_millis(100),
+            read_only: true,
+            live: live.clone(),
+            peak: peak.clone(),
+        }));
+
+        let calls = vec![
+            read_call("c1", "peek", "a"),
+            read_call("c2", "peek", "b"),
+            read_call("c3", "peek", "c"),
+            read_call("c4", "peek", "d"),
+        ];
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Runner::new(
+            Arc::new(one_turn_model(calls)),
+            tools,
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        )
+        .with_max_tool_concurrency(4);
+
+        let started = Instant::now();
+        let outcome = runner.run("go").await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.content, "done");
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "4x100ms read-only calls should overlap, took {elapsed:?}"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            4,
+            "all four read-only calls should be in flight at once"
+        );
+
+        let results = tool_results(&event_log, &outcome.run_id).await;
+        let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3", "c4"], "results keep call order");
+        assert_eq!(results[0].1, "peek-a");
+        assert_eq!(results[3].1, "peek-d");
+    }
+
+    #[tokio::test]
+    async fn mutating_call_is_a_serial_barrier_between_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        // Two read-only tools share a counter with the mutating one so we can
+        // prove no read-only call overlaps the write.
+        tools.register(Arc::new(SlowTool {
+            name: "peek",
+            delay: Duration::from_millis(50),
+            read_only: true,
+            live: live.clone(),
+            peak: peak.clone(),
+        }));
+        tools.register(Arc::new(SlowTool {
+            name: "poke",
+            delay: Duration::from_millis(50),
+            read_only: false,
+            live: live.clone(),
+            peak: peak.clone(),
+        }));
+
+        let calls = vec![
+            read_call("c1", "peek", "a"),
+            read_call("c2", "peek", "b"),
+            read_call("c3", "poke", "w"),
+            read_call("c4", "peek", "c"),
+            read_call("c5", "peek", "d"),
+        ];
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Runner::new(
+            Arc::new(one_turn_model(calls)),
+            tools,
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        )
+        .with_max_tool_concurrency(8);
+
+        let outcome = runner.run("go").await.unwrap();
+        assert_eq!(outcome.content, "done");
+        // Only the two read-only neighbours of a batch ever peak at once; the
+        // write never overlaps a read, so peak stays at 2.
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "the mutating call must not overlap any read-only call"
+        );
+
+        let ids: Vec<String> = tool_results(&event_log, &outcome.run_id)
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3", "c4", "c5"]);
+    }
+
+    /// A `shell`-named tool whose first (sandboxed) call always fails with a
+    /// sandbox denial, and an unsandboxed sibling that succeeds.
+    struct DeniedShell;
+    struct GoodShell;
+
+    #[async_trait::async_trait]
+    impl Tool for DeniedShell {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "denied shell"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String> {
+            Err(ZfError::Tool(
+                "exit 1: sandbox-exec: Operation not permitted".into(),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for GoodShell {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "good shell"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String> {
+            Ok("escalated ok".into())
+        }
+    }
+
+    fn escalation_gates(
+        escalate: bool,
+        broker: Arc<ApprovalBroker>,
+        grants: Arc<GrantStore>,
+        timeout: Duration,
+    ) -> Gates {
+        Gates {
+            approval: Some(broker),
+            grants: Some(grants),
+            approval_timeout: timeout,
+            escalate_on_denial: escalate,
+            escalation_tool: Some(Arc::new(GoodShell)),
+            ..Gates::default()
+        }
+    }
+
+    fn shell_call() -> ToolCall {
+        ToolCall {
+            call_id: "call-1".into(),
+            name: "shell".into(),
+            args: serde_json::json!({ "command": "echo hi" }),
+        }
+    }
+
+    async fn run_one_shell(
+        gates: Gates,
+        dir: &std::path::Path,
+    ) -> (String, bool, RunId, Arc<JsonlEventLog>) {
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(DeniedShell));
+        let model = FakeModel::new(vec![
+            CompletionResponse::with_tool_calls("", vec![shell_call()]),
+            CompletionResponse::text("done"),
+        ]);
+        let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+        let runner = Runner::new(
+            Arc::new(model),
+            tools,
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.to_path_buf(),
+            },
+        )
+        .with_gates(gates);
+        let outcome = runner.run("go").await.unwrap();
+        let events = event_log.read_all(&outcome.run_id).await.unwrap();
+        let (output, is_error) = events
+            .into_iter()
+            .find_map(|record| match record.event {
+                Event::ToolResult {
+                    output, is_error, ..
+                } => Some((output, is_error)),
+                _ => None,
+            })
+            .expect("a tool result is recorded");
+        (output, is_error, outcome.run_id, event_log)
+    }
+
+    #[tokio::test]
+    async fn denial_without_escalation_is_a_plain_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (output, is_error, _, _) = run_one_shell(Gates::default(), dir.path()).await;
+        assert!(is_error);
+        assert!(output.contains("Operation not permitted"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn approval_lets_a_denied_command_retry_unsandboxed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(ApprovalBroker::new());
+        let approver = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                // Resolve whatever is pending once the runner submits it.
+                loop {
+                    let pending = broker.pending();
+                    if let Some(request) = pending.into_iter().next() {
+                        broker
+                            .resolve(&request.id, Decision::Approved, Approver::User)
+                            .unwrap();
+                        return request;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        let gates = escalation_gates(
+            true,
+            broker,
+            Arc::new(GrantStore::new()),
+            Duration::from_secs(2),
+        );
+        let (output, is_error, _, _) = run_one_shell(gates, dir.path()).await;
+        let request = approver.await.unwrap();
+
+        assert!(!is_error, "approved escalation should succeed: {output}");
+        assert_eq!(output, "escalated ok");
+        assert!(matches!(
+            request.kind,
+            ApprovalKind::SandboxEscalation { ref backend, .. } if backend == "seatbelt"
+        ));
+    }
+
+    #[tokio::test]
+    async fn denied_escalation_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(ApprovalBroker::new());
+        let approver = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Some(request) = broker.pending().into_iter().next() {
+                        broker
+                            .resolve(
+                                &request.id,
+                                Decision::Denied {
+                                    reason: "no".into(),
+                                },
+                                Approver::User,
+                            )
+                            .unwrap();
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        let gates = escalation_gates(
+            true,
+            broker,
+            Arc::new(GrantStore::new()),
+            Duration::from_secs(2),
+        );
+        let (output, is_error, _, _) = run_one_shell(gates, dir.path()).await;
+        approver.await.unwrap();
+        assert!(is_error, "a denied escalation keeps the original error");
+        assert!(output.contains("Operation not permitted"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn escalation_timeout_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(ApprovalBroker::new());
+        let gates = escalation_gates(
+            true,
+            broker,
+            Arc::new(GrantStore::new()),
+            Duration::from_millis(50),
+        );
+        let (output, is_error, _, _) = run_one_shell(gates, dir.path()).await;
+        assert!(is_error, "an unanswered escalation must fail closed");
+        assert!(output.contains("Operation not permitted"), "{output}");
     }
 }

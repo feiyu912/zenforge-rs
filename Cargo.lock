@@ -2508,6 +2508,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "criterion",
+ "futures-util",
  "serde_json",
  "tempfile",
  "tokio",
