@@ -154,6 +154,27 @@ impl SqliteStore {
         })
         .await
     }
+
+    /// Seeds `run_id` with a fresh `Created` checkpoint at `seq`, carrying
+    /// `messages`, so a runner can continue the conversation from there.
+    ///
+    /// This is the write side of rewinding to a historical state: it records a
+    /// checkpoint a normal run would not have produced (a restored conversation
+    /// at an arbitrary sequence) that the run loop then extends.
+    pub async fn seed_restored(
+        &self,
+        run_id: &RunId,
+        seq: u64,
+        messages: Vec<Message>,
+    ) -> Result<()> {
+        let checkpoint = Checkpoint {
+            run_id: run_id.clone(),
+            seq,
+            state: CheckpointState::Created,
+            messages,
+        };
+        CheckpointStore::save(self, &checkpoint).await
+    }
 }
 
 #[async_trait]
