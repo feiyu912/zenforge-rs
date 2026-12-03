@@ -9,7 +9,7 @@ use zf_core::{Message, Result, Role, TokenUsage, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
 use crate::sse::SseParser;
-use crate::{CompletionRequest, CompletionResponse, ModelClient};
+use crate::{CompletionRequest, CompletionResponse, ModelClient, ReasoningEffort};
 
 /// Environment variable holding the API key. Required by [`OpenAiClient::from_env`].
 pub const API_KEY_ENV: &str = "OPENAI_API_KEY";
@@ -28,6 +28,7 @@ pub struct OpenAiClient {
     base_url: String,
     model: String,
     extra_headers: Vec<(String, String)>,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl OpenAiClient {
@@ -74,7 +75,15 @@ impl OpenAiClient {
             base_url,
             model: model.into(),
             extra_headers,
+            reasoning_effort: None,
         }
+    }
+
+    /// Sets the client-wide default reasoning effort. A request's own
+    /// `reasoning_effort` takes precedence when set.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     /// Attaches an extra HTTP header to every request sent by this client.
@@ -112,6 +121,10 @@ impl OpenAiClient {
         }
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
+        }
+        let effort = request.reasoning_effort.or(self.reasoning_effort);
+        if let Some(value) = effort.and_then(ReasoningEffort::openai_value) {
+            body["reasoning_effort"] = json!(value);
         }
         body
     }
@@ -699,6 +712,50 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_is_omitted_for_auto_and_absent() {
+        let client = client();
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        assert_eq!(
+            serde_json::to_value(client.build_body(&plain)).unwrap()["reasoning_effort"],
+            Value::Null
+        );
+        let auto = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::Auto));
+        assert_eq!(
+            serde_json::to_value(client.build_body(&auto)).unwrap()["reasoning_effort"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_low_medium_high() {
+        let client = client();
+        for (effort, expected) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+        ] {
+            let request = CompletionRequest::new(vec![Message::user("hi")])
+                .with_reasoning_effort(Some(effort));
+            assert_eq!(
+                serde_json::to_value(client.build_body(&request)).unwrap()["reasoning_effort"],
+                serde_json::json!(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn request_effort_overrides_client_default() {
+        let client = client().with_reasoning_effort(Some(ReasoningEffort::Low));
+        let request = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::High));
+        assert_eq!(
+            serde_json::to_value(client.build_body(&request)).unwrap()["reasoning_effort"],
+            serde_json::json!("high")
+        );
+    }
+
+    #[test]
     fn request_carries_bearer_auth_and_endpoint() {
         let client = client();
         let body = client.build_body(&CompletionRequest::new(vec![]));
@@ -876,6 +933,7 @@ fn local_client(base_url: &str) -> OpenAiClient {
         base_url: base_url.into(),
         model: "gpt-test".into(),
         extra_headers: Vec::new(),
+        reasoning_effort: None,
     }
 }
 

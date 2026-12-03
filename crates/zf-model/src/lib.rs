@@ -15,7 +15,63 @@ pub use sse::SseParser;
 pub use swappable::SwappableModelClient;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use zf_core::{Message, Result, TokenUsage, ToolCall, ToolSpec};
+
+/// How much hidden reasoning a provider should spend on a request.
+///
+/// `Auto` leaves the choice to the provider and omits the field from the
+/// wire body, exactly like an absent value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// Parses a case-insensitive effort spelling; `None` for unknown values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    /// OpenAI `reasoning_effort` string, or `None` for [`Self::Auto`].
+    pub fn openai_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+
+    /// Anthropic `thinking.budget_tokens`, or `None` for [`Self::Auto`].
+    pub fn anthropic_budget(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some(1024),
+            Self::Medium => Some(4096),
+            Self::High => Some(16384),
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown reasoning effort: {s}"))
+    }
+}
 
 /// One model call: the conversation so far plus the optional protocol
 /// extensions a provider may honour.
@@ -27,6 +83,7 @@ pub struct CompletionRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: Option<u32>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl CompletionRequest {
@@ -35,6 +92,7 @@ impl CompletionRequest {
             messages,
             tools: Vec::new(),
             max_tokens: None,
+            reasoning_effort: None,
         }
     }
 
@@ -45,6 +103,11 @@ impl CompletionRequest {
 
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = reasoning_effort;
         self
     }
 }
@@ -140,6 +203,40 @@ mod tests {
         assert_eq!(request.tools, vec![spec()]);
         assert_eq!(request.max_tokens, Some(256));
         assert_eq!(request.messages.len(), 1);
+    }
+
+    #[test]
+    fn reasoning_effort_serde_is_snake_case() {
+        let auto = serde_json::to_string(&ReasoningEffort::Auto).unwrap();
+        assert_eq!(auto, "\"auto\"");
+        assert_eq!(
+            serde_json::to_string(&ReasoningEffort::Medium).unwrap(),
+            "\"medium\""
+        );
+        let parsed: ReasoningEffort = serde_json::from_str("\"high\"").unwrap();
+        assert_eq!(parsed, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn reasoning_effort_parse_is_case_insensitive() {
+        assert_eq!(
+            "Low".parse::<ReasoningEffort>().unwrap(),
+            ReasoningEffort::Low
+        );
+        assert_eq!(
+            ReasoningEffort::parse(" MEDIUM "),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(ReasoningEffort::parse("bogus"), None);
+        assert!("bogus".parse::<ReasoningEffort>().is_err());
+    }
+
+    #[test]
+    fn builders_attach_reasoning_effort() {
+        let request = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::High));
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(CompletionRequest::new(vec![]).reasoning_effort, None);
     }
 
     #[tokio::test]
