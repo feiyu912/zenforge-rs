@@ -10,6 +10,8 @@
 //! actions drive is injected, so the binary can pass its provider-backed client
 //! while tests pass a scripted one.
 
+pub mod chat;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
