@@ -154,35 +154,57 @@ mod tests {
         }
     }
 
-    /// Echoes like [`EchoModel`], but yields a few times per call while
+    /// Echoes like [`EchoModel`], but blocks on a shared barrier while
     /// tracking how many calls are in flight at once.
-    #[derive(Default)]
-    struct TrackedEchoModel {
+    ///
+    /// A call only returns once `parties` calls have reached the barrier at
+    /// the same moment, so the test proves concurrency instead of hoping for
+    /// it: a serialized orchestrator never fills the barrier and the caller's
+    /// timeout fires. A barrier generation that both calls pass together also
+    /// blocks a rare third overlapping call rather than miscounting it.
+    struct BarrierEchoModel {
+        barrier: Arc<tokio::sync::Barrier>,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
     }
 
-    impl TrackedEchoModel {
+    impl BarrierEchoModel {
+        fn new(parties: usize) -> Self {
+            Self {
+                barrier: Arc::new(tokio::sync::Barrier::new(parties)),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+            }
+        }
+
         fn max_in_flight(&self) -> usize {
             self.max_in_flight.load(Ordering::SeqCst)
         }
     }
 
     #[async_trait]
-    impl ModelClient for TrackedEchoModel {
+    impl ModelClient for BarrierEchoModel {
         async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
             let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+            let rendezvous = tokio::time::timeout(CONCURRENCY_TIMEOUT, self.barrier.wait()).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if rendezvous.is_err() {
+                return Err(ZfError::Run(format!(
+                    "barrier timed out after {CONCURRENCY_TIMEOUT:?}: subagent calls ran serially"
+                )));
+            }
             Ok(CompletionResponse::text(format!(
                 "echo: {}",
                 last_user_content(&request)
             )))
         }
     }
+
+    /// Upper bound on the barrier rendezvous; generous enough for a loaded CI
+    /// box, short enough to fail a serialized orchestrator well within the
+    /// test harness default.
+    const CONCURRENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// Offline orchestrator over a temp session root and a `read_file` +
     /// `shell` base registry.
@@ -322,7 +344,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_many_runs_concurrently_and_preserves_input_order() {
-        let model = Arc::new(TrackedEchoModel::default());
+        let model = Arc::new(BarrierEchoModel::new(2));
         let harness = Harness::new(model.clone());
 
         let results = harness
