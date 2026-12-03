@@ -27,6 +27,7 @@ pub struct OpenAiClient {
     api_key: String,
     base_url: String,
     model: String,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl OpenAiClient {
@@ -60,12 +61,29 @@ impl OpenAiClient {
         if base_url.is_empty() {
             base_url = DEFAULT_BASE_URL.to_string();
         }
+        let mut extra_headers = Vec::new();
+        if base_url.to_ascii_lowercase().contains("opencode.ai") {
+            extra_headers.push((
+                "x-opencode-session".to_string(),
+                format!("ses_{}", zf_core::RunId::new().0),
+            ));
+        }
         Self {
             http: reqwest::Client::new(),
             api_key: api_key.into(),
             base_url,
             model: model.into(),
+            extra_headers,
         }
+    }
+
+    /// Attaches an extra HTTP header to every request sent by this client.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        self.extra_headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+        self.extra_headers.push((name, value.into()));
+        self
     }
 
     fn chat_completions_url(&self) -> String {
@@ -110,10 +128,14 @@ impl OpenAiClient {
     }
 
     fn build_request(&self, body: &Value) -> reqwest::RequestBuilder {
-        self.http
+        let mut req = self
+            .http
             .post(self.chat_completions_url())
-            .bearer_auth(&self.api_key)
-            .json(body)
+            .bearer_auth(&self.api_key);
+        for (name, value) in &self.extra_headers {
+            req = req.header(name, value);
+        }
+        req.json(body)
     }
 
     fn parse_body(body: &str) -> Result<CompletionResponse> {
@@ -842,7 +864,31 @@ fn local_client(base_url: &str) -> OpenAiClient {
         api_key: "sk-test".into(),
         base_url: base_url.into(),
         model: "gpt-test".into(),
+        extra_headers: Vec::new(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn opencode_base_url_attaches_session_header() {
+    let client = OpenAiClient::new(
+        "public",
+        "https://opencode.ai/zen/v1",
+        "deepseek-v4.1-flash",
+    );
+    let req = client
+        .build_request(&serde_json::json!({}))
+        .build()
+        .expect("build request");
+    let session = req
+        .headers()
+        .get("x-opencode-session")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        session.starts_with("ses_"),
+        "expected x-opencode-session header, got `{session}`"
+    );
 }
 
 #[cfg(test)]
