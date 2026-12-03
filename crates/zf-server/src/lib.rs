@@ -41,18 +41,22 @@ use zf_memory::FileStore as MemoryFileStore;
 use zf_memory::Store as MemoryStoreTrait;
 use zf_runtime::Runner;
 use zf_schedule::File as ScheduleFile;
-use zf_store::JsonlEventLog;
+use zf_store::{CheckpointStore, JsonlEventLog, MemoryCheckpointStore};
 use zf_wire::StreamCursor;
 
 pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
+pub mod runtime_config;
+mod sessions;
 mod webui;
 
 pub use cycling_model::CyclingFakeModel;
 pub use model_config::{
-    ModelConfig, ModelConfigManager, OPENCODE_BASE_URL, OPENCODE_MODEL, ProviderKind,
+    ModelConfig, ModelConfigManager, ModelProfile, OPENCODE_BASE_URL, OPENCODE_MODEL, ProviderKind,
+    ReasoningEffort, StoredConfig,
 };
+pub use runtime_config::{ApprovalMode, RuntimeConfig, RuntimeConfigManager, SandboxMode};
 
 /// How often the SSE endpoint checks `events.jsonl` for newly appended bytes.
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -105,6 +109,12 @@ pub struct AppState {
     /// Runtime model-configuration manager backing `/config/model`; `None`
     /// answers `404` and the model stays fixed at startup.
     pub model_config: Option<ModelConfigManager>,
+    /// Durable checkpoint store backing `/runs` and `/runs/{id}/history`.
+    /// The default in-memory store keeps the construction path unchanged.
+    pub checkpoints: Arc<dyn CheckpointStore>,
+    /// Runtime workspace/sandbox/approval configuration backing
+    /// `/config/runtime`; `None` answers `404`.
+    pub runtime_config: Option<runtime_config::RuntimeConfigManager>,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
@@ -143,8 +153,26 @@ impl AppState {
             schedules: None,
             memories: None,
             model_config: None,
+            checkpoints: Arc::new(MemoryCheckpointStore::default()),
+            runtime_config: None,
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Wires the durable checkpoint store behind `/runs` and
+    /// `/runs/{id}/history`.
+    pub fn with_checkpoints(mut self, checkpoints: Arc<dyn CheckpointStore>) -> Self {
+        self.checkpoints = checkpoints;
+        self
+    }
+
+    /// Wires the runtime configuration manager behind `/config/runtime`.
+    pub fn with_runtime_config(
+        mut self,
+        runtime_config: runtime_config::RuntimeConfigManager,
+    ) -> Self {
+        self.runtime_config = Some(runtime_config);
+        self
     }
 
     /// Wires the durable schedule store behind `/schedules`.
@@ -180,6 +208,16 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(run_id, status);
     }
+
+    /// Snapshot of every run this process knows, for merging into `GET /runs`.
+    pub(crate) fn listed_runs(&self) -> Vec<(String, RunStatus)> {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(run_id, status)| (run_id.clone(), status.clone()))
+            .collect()
+    }
 }
 
 /// Builds the axum router for the given state.
@@ -187,8 +225,9 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(webui::index))
         .route("/health", get(health))
-        .route("/runs", post(create_run))
+        .route("/runs", post(create_run).get(sessions::list))
         .route("/runs/{run_id}", get(get_run))
+        .route("/runs/{run_id}/history", get(sessions::history))
         .route("/runs/{run_id}/messages", post(continue_run_endpoint))
         .route("/runs/{run_id}/events", get(run_events))
         .route("/runs/{run_id}/cancel", post(cancel_run))
@@ -203,6 +242,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/config/model",
             get(model_config::get_config).post(model_config::set_config),
+        )
+        .route("/config/model/test", post(model_config::test_config))
+        .route(
+            "/config/runtime",
+            get(runtime_config::get_runtime_config).post(runtime_config::set_runtime_config),
         )
         .with_state(state)
 }

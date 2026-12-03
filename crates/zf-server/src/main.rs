@@ -25,7 +25,10 @@ use zf_model::{
 };
 use zf_policy::{Policy, RuleSet};
 use zf_runtime::{Gates, Runner};
-use zf_server::{AppState, CyclingFakeModel, ModelConfig, ModelConfigManager, ProviderKind, serve};
+use zf_server::{
+    AppState, CyclingFakeModel, ModelConfig, ModelConfigManager, ProviderKind, RuntimeConfig,
+    RuntimeConfigManager, StoredConfig, serve,
+};
 use zf_store::{CheckpointStore, EventLog, JsonlEventLog, SqliteStore};
 use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool};
 use zf_tools::ToolRegistry;
@@ -267,11 +270,30 @@ fn build_model(
 fn startup_model(
     args: &Args,
     script: Vec<CompletionResponse>,
-) -> std::io::Result<(ModelConfig, Arc<dyn ModelClient>)> {
+) -> std::io::Result<(StoredConfig, Arc<dyn ModelClient>)> {
     if !args.provider_explicit
-        && let Some(saved) = ModelConfigManager::load(&args.data_dir)?
+        && let Some(mut saved) = ModelConfigManager::load(&args.data_dir)?
     {
-        let client = saved.build_client().map_err(std::io::Error::other)? as Arc<dyn ModelClient>;
+        if saved.profiles.is_empty() {
+            saved.profiles.push(zf_server::ModelProfile {
+                id: zf_server::model_config::DEFAULT_PROFILE_ID.to_string(),
+                name: String::new(),
+                config: ModelConfig::fake(),
+            });
+        }
+        let active = saved
+            .profiles
+            .iter()
+            .find(|profile| profile.id == saved.active_profile)
+            .or_else(|| saved.profiles.first())
+            .expect("saved config has at least one profile");
+        if saved.active_profile.is_empty() {
+            saved.active_profile = active.id.clone();
+        }
+        let client = active
+            .config
+            .build_client()
+            .map_err(std::io::Error::other)? as Arc<dyn ModelClient>;
         return Ok((saved, client));
     }
 
@@ -285,7 +307,8 @@ fn startup_model(
     } else if args.provider == Provider::Anthropic {
         config.api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
     }
-    Ok((config, client))
+    let stored = StoredConfig::from_legacy(config);
+    Ok((stored, client))
 }
 
 /// Resolves every pending request as approved, on behalf of the operator.
@@ -401,13 +424,35 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     let swappable = Arc::new(SwappableModelClient::new(startup_client));
     let model: Arc<dyn ModelClient> = swappable.clone();
     let model_config =
-        ModelConfigManager::new(Arc::clone(&swappable), startup_config, &args.data_dir);
+        ModelConfigManager::from_stored(Arc::clone(&swappable), startup_config, &args.data_dir);
 
     let event_log = Arc::new(JsonlEventLog::new(args.data_dir.join("sessions")));
-    let checkpoints = Arc::new(
+    let checkpoints: Arc<SqliteStore> = Arc::new(
         SqliteStore::open(args.data_dir.join("zenforge.db"))
             .map_err(|error| std::io::Error::other(format!("open checkpoint db: {error}")))?,
     );
+
+    // Runtime workspace/sandbox/approval config: a persisted file wins over the
+    // defaults derived from the launch directory and flags.
+    let runtime_config = match RuntimeConfigManager::load(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("load runtime config: {error}")))?
+    {
+        Some(saved) if Path::new(&saved.workspace_root).is_dir() => saved,
+        _ => RuntimeConfig {
+            workspace_root: workspace.to_string_lossy().into_owned(),
+            sandbox_mode: if args.no_sandbox {
+                zf_server::SandboxMode::DangerFullAccess
+            } else {
+                zf_server::SandboxMode::WorkspaceWrite
+            },
+            approval_mode: if args.approve_auto {
+                zf_server::ApprovalMode::Auto
+            } else {
+                zf_server::ApprovalMode::Ask
+            },
+        },
+    };
+    let runtime_config_manager = RuntimeConfigManager::new(runtime_config, &args.data_dir);
     let mut tools = if args.no_sandbox {
         ToolRegistry::with_builtins(workspace)
     } else {
@@ -431,6 +476,10 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
 
     register_mcp_servers(&mut tools, &args.mcp).await?;
 
+    // Every tool call re-reads the live runtime config: deny_all/read_only
+    // modes refuse restricted tools and shell runs under the current sandbox.
+    tools = zf_server::runtime_config::wrap_registry(tools, runtime_config_manager.clone());
+
     let broker = Arc::new(ApprovalBroker::new());
     if args.approve_auto {
         spawn_auto_approver(broker.clone());
@@ -442,7 +491,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
                 .map_err(|error| std::io::Error::other(format!("load policy rules: {error}")))?;
             Some(Arc::new(Policy::new(rules)))
         }
-        None => None,
+        None => runtime_config_manager.policy(),
     };
     let gates = Gates {
         policy,
@@ -467,8 +516,14 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         )?;
     }
 
-    let mut runner =
-        Runner::new(model, tools, event_log.clone(), checkpoints, config).with_gates(gates);
+    let mut runner = Runner::new(
+        model,
+        tools,
+        event_log.clone(),
+        Arc::clone(&checkpoints) as Arc<dyn CheckpointStore>,
+        config,
+    )
+    .with_gates(gates);
     if args.streaming {
         runner = runner.with_streaming(true);
     }
@@ -511,7 +566,9 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     )
     .with_schedules(schedules)
     .with_memories(memories)
-    .with_model_config(model_config))
+    .with_model_config(model_config)
+    .with_runtime_config(runtime_config_manager)
+    .with_checkpoints(checkpoints))
 }
 
 #[cfg(test)]

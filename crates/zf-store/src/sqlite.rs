@@ -101,6 +101,43 @@ impl SqliteStore {
         .map_err(|error| ZfError::Store(format!("sqlite blocking task failed: {error}")))?
     }
 
+    /// Returns the latest checkpoint of every run that has ever saved one,
+    /// most recently persisted run first.
+    ///
+    /// Ordering is by the `rowid` of each run's latest `checkpoint_history`
+    /// row: an upsert into `checkpoints` keeps the original rowid for an
+    /// existing run, so the history table is the reliable recency clock.
+    pub async fn list_checkpoints(&self) -> Result<Vec<Checkpoint>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.run_id, c.seq, c.state, c.messages FROM checkpoints c \
+                     JOIN (SELECT run_id, MAX(rowid) AS last_rowid FROM checkpoint_history \
+                           GROUP BY run_id) latest \
+                       ON latest.run_id = c.run_id \
+                     ORDER BY latest.last_rowid DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            let mut checkpoints = Vec::new();
+            for row in rows {
+                let (run_id, seq, state, messages) = row.map_err(sqlite_err)?;
+                checkpoints.push(decode_checkpoint(&RunId(run_id), seq, &state, &messages)?);
+            }
+            Ok(checkpoints)
+        })
+        .await
+    }
+
     /// Returns every checkpoint ever saved for `run_id`, in save order.
     pub async fn load_history(&self, run_id: &RunId) -> Result<Vec<Checkpoint>> {
         let run_id = run_id.clone();
@@ -299,6 +336,10 @@ impl CheckpointStore for SqliteStore {
         })
         .await
     }
+
+    async fn list(&self) -> Result<Vec<Checkpoint>> {
+        self.list_checkpoints().await
+    }
 }
 
 /// Reads the latest checkpoint row for `run_id` via a cached statement.
@@ -472,6 +513,42 @@ mod tests {
         // An empty batch is a no-op.
         store.append_batch(&run_id, &[]).await.unwrap();
         assert_eq!(store.read_all(&run_id).await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn list_checkpoints_returns_latest_per_run_newest_first() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(store.list_checkpoints().await.unwrap().is_empty());
+
+        let first = RunId::new();
+        let second = RunId::new();
+        let third = RunId::new();
+
+        store
+            .save(&sample_checkpoint(&first, 1, CheckpointState::Created))
+            .await
+            .unwrap();
+        store
+            .save(&sample_checkpoint(&second, 1, CheckpointState::Created))
+            .await
+            .unwrap();
+        // A newer save of `first` bumps its rowid to the most recent position.
+        let latest_first = sample_checkpoint(&first, 9, CheckpointState::Completed);
+        store.save(&latest_first).await.unwrap();
+        store
+            .save(&sample_checkpoint(&third, 2, CheckpointState::ToolTurn))
+            .await
+            .unwrap();
+
+        let listed = store.list_checkpoints().await.unwrap();
+        assert_eq!(
+            listed.iter().map(|c| c.run_id.clone()).collect::<Vec<_>>(),
+            vec![third.clone(), first.clone(), second.clone()]
+        );
+        assert_eq!(listed[1], latest_first, "only the latest checkpoint wins");
+        // The trait method reports the same listing.
+        let via_trait = CheckpointStore::list(&store).await.unwrap();
+        assert_eq!(via_trait, listed);
     }
 
     #[tokio::test]

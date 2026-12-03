@@ -27,6 +27,14 @@ pub struct Checkpoint {
 pub trait CheckpointStore: Send + Sync {
     async fn save(&self, checkpoint: &Checkpoint) -> Result<()>;
     async fn load(&self, run_id: &RunId) -> Result<Option<Checkpoint>>;
+
+    /// Returns the latest checkpoint of every known run, most recent first.
+    ///
+    /// Backends that cannot list (for example an append-only custom store)
+    /// keep the default of an empty list.
+    async fn list(&self) -> Result<Vec<Checkpoint>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +54,14 @@ impl CheckpointStore for MemoryCheckpointStore {
 
     async fn load(&self, run_id: &RunId) -> Result<Option<Checkpoint>> {
         Ok(self.inner.lock().await.get(run_id).cloned())
+    }
+
+    /// Memory checkpoints have no insertion clock, so the order is arbitrary
+    /// but deterministic (by run id).
+    async fn list(&self) -> Result<Vec<Checkpoint>> {
+        let mut checkpoints: Vec<Checkpoint> = self.inner.lock().await.values().cloned().collect();
+        checkpoints.sort_by(|a, b| b.run_id.0.cmp(&a.run_id.0));
+        Ok(checkpoints)
     }
 }
 
