@@ -574,8 +574,8 @@ function subscribeRun(run) {
   const onEvent = (ev) => {
     try {
       const rec = JSON.parse(ev.data);
-      if (rec.type === 'model_delta' && typeof rec.delta === 'string') {
-        run.content = (run.content || '') + rec.delta;
+      if (rec.type === 'model_delta' && typeof rec.content === 'string') {
+        run.content = (run.content || '') + rec.content;
         renderThread();
         return;
       }
