@@ -28,6 +28,7 @@ members = [
     "crates/zf-hooks",
     "crates/zf-redact",
     "crates/zf-telemetry",
+    "crates/zf-wire",
 ]
 
 [workspace.package]
@@ -60,3 +61,4 @@ zf-compaction = { path = "crates/zf-compaction" }
 zf-config = { path = "crates/zf-config" }
 zf-prompt = { path = "crates/zf-prompt" }
 zf-redact = { path = "crates/zf-redact" }
+zf-wire = { path = "crates/zf-wire" }
