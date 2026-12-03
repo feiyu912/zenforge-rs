@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -42,8 +42,10 @@ use zf_memory::Store as MemoryStoreTrait;
 use zf_runtime::Runner;
 use zf_schedule::File as ScheduleFile;
 use zf_store::JsonlEventLog;
+use zf_wire::StreamCursor;
 
 pub mod cycling_model;
+mod webui;
 
 pub use cycling_model::CyclingFakeModel;
 
@@ -168,6 +170,7 @@ impl AppState {
 /// Builds the axum router for the given state.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(webui::index))
         .route("/health", get(health))
         .route("/runs", post(create_run))
         .route("/runs/{run_id}", get(get_run))
@@ -365,16 +368,45 @@ async fn get_run(State(state): State<AppState>, UrlPath(run_id): UrlPath<String>
 /// `run_completed`/`run_failed`/`run_cancelled` and one quiet poll interval
 /// the stream ends; 15 seconds of silence produce a comment keep-alive frame
 /// instead of terminating, so long-running runs are never cut off.
+///
+/// Resumption: every frame carries `id: <seq>`, so a browser `EventSource`
+/// reconnecting after a drop sends the last id back as `Last-Event-ID`. The
+/// handler also accepts `?after_seq=N` for clients that cannot set headers.
+/// Either way a [`StreamCursor`] skips every record at or below the resume
+/// point, so a reconnecting client never sees an event twice. A malformed
+/// `Last-Event-ID` is answered with `400` rather than silently replaying.
 async fn run_events(
     State(state): State<AppState>,
     UrlPath(run_id): UrlPath<String>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    Sse::new(event_stream(state.event_log, RunId(run_id)))
+    headers: HeaderMap,
+    Query(params): Query<EventsParams>,
+) -> Response {
+    let header = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok());
+    let cursor = match StreamCursor::resolve(header, params.after_seq) {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    Sse::new(event_stream(state.event_log, RunId(run_id), cursor)).into_response()
+}
+
+#[derive(Deserialize)]
+struct EventsParams {
+    #[serde(default)]
+    after_seq: Option<u64>,
 }
 
 fn event_stream(
     event_log: Arc<JsonlEventLog>,
     run_id: RunId,
+    mut cursor: StreamCursor,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(async move {
@@ -406,7 +438,14 @@ fn event_stream(
                             | RunEvent::RunFailed { .. }
                             | RunEvent::RunCancelled { .. }
                     );
+                    // Already-consumed positions (reconnect from a cursor or
+                    // a late subscriber that started past them) are skipped.
+                    if !cursor.wants(record.seq) {
+                        continue;
+                    }
+                    cursor.observe(record.seq);
                     let event = Event::default()
+                        .id(record.seq.to_string())
                         .event(record.event.type_name())
                         .data(serde_json::to_string(&record).expect("event record serializes"));
                     if tx.send(Ok(event)).await.is_err() {
