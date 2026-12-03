@@ -415,11 +415,18 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     }
     .map_err(|error| std::io::Error::other(format!("failed to build tools: {error}")))?;
 
-    // Every server-driven run gets the planner's `todo` tool so the model can
-    // record a structured plan; it is bound to a per-process plan store.
+    // Every server-driven run gets the planner's `todo` tool and durable
+    // cross-conversation memory tools (`save_memory` / `search_memory`).
+    let memories = Arc::new(zf_memory::FileStore::new(args.data_dir.join("memories")));
     tools.register(Arc::new(zf_planner::TodoTool::new(
         zf_core::RunId::new().0,
         Arc::new(zf_planner::MemoryManager::default()),
+    )));
+    tools.register(Arc::new(zf_server::memory_tools::SaveMemoryTool::new(
+        Arc::clone(&memories),
+    )));
+    tools.register(Arc::new(zf_server::memory_tools::SearchMemoryTool::new(
+        Arc::clone(&memories),
     )));
 
     register_mcp_servers(&mut tools, &args.mcp).await?;
@@ -465,14 +472,26 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     if args.streaming {
         runner = runner.with_streaming(true);
     }
+    let mut system_sections: Vec<String> = vec![
+        "You are a helpful agent with durable cross-conversation memory. \
+         Use `save_memory` whenever the user asks you to remember a preference, fact, or decision, \
+         and use `search_memory` to recall previously saved memories across conversations."
+            .to_string(),
+    ];
+    if let Ok(summary) = zf_memory::Store::summary(memories.as_ref(), "").await
+        && !summary.trim().is_empty()
+    {
+        system_sections.push(summary);
+    }
     if let Some(dir) = &args.skills {
         match zf_skills::load_system_prompt(dir)
             .map_err(|error| std::io::Error::other(format!("load skills: {error}")))?
         {
-            Some(prompt) => runner = runner.with_system_prompt(prompt),
+            Some(prompt) => system_sections.push(prompt),
             None => eprintln!("--skills {}: no skills found", dir.display()),
         }
     }
+    runner = runner.with_system_prompt(system_sections.join("\n\n"));
 
     let goals: Arc<dyn zf_goals::GoalStore> = Arc::new(
         zf_goals::JsonlGoalStore::open(args.data_dir.join("goals.jsonl"))
@@ -483,7 +502,6 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_schedule::File::open(args.data_dir.join("schedules.jsonl"))
             .map_err(|error| std::io::Error::other(format!("open schedule store: {error}")))?,
     ));
-    let memories = Arc::new(zf_memory::FileStore::new(args.data_dir.join("memories")));
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
