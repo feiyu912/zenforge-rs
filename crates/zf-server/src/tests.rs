@@ -1071,3 +1071,314 @@ async fn root_serves_the_embedded_console() {
         assert!(body.contains(needle), "console missing `{needle}`");
     }
 }
+
+// ---- runtime model provider configuration --------------------------------
+
+use crate::{ModelConfig, ModelConfigManager, ProviderKind};
+use zf_model::SwappableModelClient;
+
+use crate::{model_config, webui};
+
+/// State whose runner calls `swappable`, with `/config/model` managed and the
+/// configuration persisted under `data_dir`.
+fn swappable_state(dir: &Path) -> (AppState, Arc<SwappableModelClient>) {
+    std::fs::write(dir.join("hello.txt"), "hello from disk\n").unwrap();
+    let swappable = Arc::new(SwappableModelClient::new(Arc::new(CyclingFakeModel::new(
+        vec![CompletionResponse::text("fake answer")],
+    ))));
+    let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+    let runner = Runner::new(
+        swappable.clone() as Arc<dyn ModelClient>,
+        ToolRegistry::with_builtins(dir).unwrap(),
+        event_log.clone(),
+        Arc::new(MemoryCheckpointStore::default()),
+        Config {
+            max_steps: 8,
+            workspace_root: dir.to_path_buf(),
+        },
+    );
+    let manager = ModelConfigManager::new(Arc::clone(&swappable), ModelConfig::fake(), dir);
+    let state = AppState::new(Arc::new(runner), event_log).with_model_config(manager);
+    (state, swappable)
+}
+
+#[cfg(unix)]
+fn bypass_proxy_for_loopback() {
+    // SAFETY: tests in this binary may run on parallel threads and set the
+    // same value; a concurrent identical `set_var` of a process-global is
+    // exactly what `std::env::set_var` documents as unsound, so the socket is
+    // exempted once here through an atomic guard instead of per test.
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    });
+}
+
+#[cfg(not(unix))]
+fn bypass_proxy_for_loopback() {}
+
+/// A loopback OpenAI-compatible server that answers every request with a
+/// chat-completions document whose content is `reply`. Returns its base URL
+/// and the number of requests handled so far.
+async fn mock_openai(reply: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    bypass_proxy_for_loopback();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{reply}"}}}}]}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (format!("http://{address}"), hits)
+}
+
+fn config_request(body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/config/model")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn get_config_model_never_leaks_the_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    let secret = "sk-super-secret-value";
+    let response = app
+        .clone()
+        .oneshot(config_request(serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://127.0.0.1:1",
+            "model": "gpt-test",
+            "api_key": secret,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "save must succeed");
+
+    let response = app.oneshot(get_request("/config/model")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response_text(response).await;
+    assert!(!text.contains(secret), "GET leaked the api key: {text}");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["provider"], "openai");
+    assert_eq!(value["api_key_set"], true);
+    assert!(value.get("api_key").is_none());
+}
+
+#[tokio::test]
+async fn post_config_switches_runs_to_a_new_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, swappable) = swappable_state(dir.path());
+    let event_log = state.event_log.clone();
+    let (base_url, hits) = mock_openai("hello from the mock provider").await;
+
+    let app = build_router(state);
+    let response = app
+        .clone()
+        .oneshot(config_request(serde_json::json!({
+            "provider": "opencode",
+            "base_url": base_url,
+            "model": "deepseek-v4.1-flash",
+            "api_key": "public",
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The swap reached the very client the runner holds.
+    let response = swappable
+        .complete(CompletionRequest::new(vec![zf_core::Message::user("hi")]))
+        .await
+        .unwrap();
+    assert_eq!(response.content, "hello from the mock provider");
+
+    // A real run also lands on the new provider.
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "say hi"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["content"], "hello from the mock provider");
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    let run_id = RunId(value["run_id"].as_str().unwrap().to_string());
+    let events = event_log.read_all(&run_id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|record| record.event.type_name() == "run_completed")
+    );
+}
+
+#[tokio::test]
+async fn saved_config_is_reloaded_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+    let response = app
+        .oneshot(config_request(serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://example.invalid/v1",
+            "model": "gpt-persisted",
+            "api_key": "sk-persisted",
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Permissions are owner-only on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(model_config::CONFIG_FILE);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "config file must be 0600");
+    }
+
+    // A fresh manager loads exactly what was saved.
+    let loaded = ModelConfigManager::load(dir.path()).unwrap().unwrap();
+    assert_eq!(loaded.provider, ProviderKind::Openai);
+    assert_eq!(loaded.base_url, "http://example.invalid/v1");
+    assert_eq!(loaded.model, "gpt-persisted");
+    assert_eq!(loaded.api_key, "sk-persisted");
+
+    // And a restarted server serves the restored configuration.
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(vec![CompletionResponse::text("x")])),
+        ToolRegistry::with_builtins(dir.path()).unwrap(),
+        event_log.clone(),
+        Arc::new(MemoryCheckpointStore::default()),
+        Config {
+            max_steps: 2,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let restored = ModelConfigManager::load(dir.path()).unwrap().unwrap();
+    let manager = ModelConfigManager::new(
+        Arc::new(SwappableModelClient::new(restored.build_client().unwrap())),
+        restored,
+        dir.path(),
+    );
+    let app = build_router(AppState::new(Arc::new(runner), event_log).with_model_config(manager));
+    let response = app.oneshot(get_request("/config/model")).await.unwrap();
+    let value = response_json(response).await;
+    assert_eq!(value["provider"], "openai");
+    assert_eq!(value["model"], "gpt-persisted");
+    assert_eq!(value["api_key_set"], true);
+}
+
+#[tokio::test]
+async fn blank_api_key_keeps_the_persisted_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+    let _ = app
+        .clone()
+        .oneshot(config_request(serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://example.invalid/v1",
+            "model": "gpt-1",
+            "api_key": "sk-keep-me",
+        })))
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(config_request(serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://example.invalid/v1",
+            "model": "gpt-2",
+            "api_key": "",
+        })))
+        .await
+        .unwrap();
+    let value = response_json(response).await;
+    assert_eq!(value["model"], "gpt-2");
+    assert_eq!(value["api_key_set"], true);
+
+    let loaded = ModelConfigManager::load(dir.path()).unwrap().unwrap();
+    assert_eq!(loaded.api_key, "sk-keep-me");
+}
+
+#[tokio::test]
+async fn unknown_provider_is_rejected_with_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    let response = app
+        .oneshot(config_request(serde_json::json!({
+            "provider": "ollama",
+            "model": "llama",
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn opencode_defaults_to_the_zen_endpoint_and_public_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ModelConfigManager::new(
+        Arc::new(SwappableModelClient::new(Arc::new(CyclingFakeModel::new(
+            vec![CompletionResponse::text("x")],
+        )))),
+        ModelConfig::fake(),
+        dir.path(),
+    );
+
+    let view = manager
+        .apply(model_config::ModelConfigUpdate {
+            provider: "opencode".to_string(),
+            base_url: None,
+            model: None,
+            api_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.provider, "opencode");
+    assert_eq!(view.base_url, model_config::OPENCODE_BASE_URL);
+    assert_eq!(view.model, model_config::OPENCODE_MODEL);
+    assert!(view.api_key_set, "public fallback key must be set");
+}
+
+#[test]
+fn webui_includes_the_model_provider_card() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "Model Provider",
+        "/config/model",
+        "opencode",
+        "OpenCode Zen",
+        "Save &amp; Apply",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}

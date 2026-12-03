@@ -45,9 +45,13 @@ use zf_store::JsonlEventLog;
 use zf_wire::StreamCursor;
 
 pub mod cycling_model;
+pub mod model_config;
 mod webui;
 
 pub use cycling_model::CyclingFakeModel;
+pub use model_config::{
+    ModelConfig, ModelConfigManager, OPENCODE_BASE_URL, OPENCODE_MODEL, ProviderKind,
+};
 
 /// How often the SSE endpoint checks `events.jsonl` for newly appended bytes.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -97,6 +101,9 @@ pub struct AppState {
     pub schedules: Option<Arc<Mutex<ScheduleFile>>>,
     /// Durable memories backing `/memories`; `None` answers `404`.
     pub memories: Option<Arc<MemoryFileStore>>,
+    /// Runtime model-configuration manager backing `/config/model`; `None`
+    /// answers `404` and the model stays fixed at startup.
+    pub model_config: Option<ModelConfigManager>,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
@@ -134,6 +141,7 @@ impl AppState {
             goals,
             schedules: None,
             memories: None,
+            model_config: None,
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -147,6 +155,12 @@ impl AppState {
     /// Wires the durable memory store behind `/memories`.
     pub fn with_memories(mut self, memories: Arc<MemoryFileStore>) -> Self {
         self.memories = Some(memories);
+        self
+    }
+
+    /// Wires the runtime model-configuration manager behind `/config/model`.
+    pub fn with_model_config(mut self, model_config: ModelConfigManager) -> Self {
+        self.model_config = Some(model_config);
         self
     }
 
@@ -184,6 +198,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/goals/{goal_id}", get(get_goal))
         .route("/schedules", get(list_schedules).post(create_schedule))
         .route("/memories", get(list_memories).post(create_memory))
+        .route(
+            "/config/model",
+            get(model_config::get_config).post(model_config::set_config),
+        )
         .with_state(state)
 }
 
