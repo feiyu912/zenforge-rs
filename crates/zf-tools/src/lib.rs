@@ -7,6 +7,7 @@ pub mod read_file;
 pub mod registry;
 pub mod shell;
 pub mod web_fetch;
+pub mod web_search;
 pub mod workspace;
 pub mod write_file;
 
@@ -16,6 +17,7 @@ pub use read_file::ReadFileTool;
 pub use registry::ToolRegistry;
 pub use shell::ShellTool;
 pub use web_fetch::WebFetchTool;
+pub use web_search::WebSearchTool;
 pub use workspace::{FindFilesTool, GrepFilesTool};
 pub use write_file::WriteFileTool;
 
@@ -62,6 +64,7 @@ fn register_workspace_tools(registry: &mut ToolRegistry, root: &Path) -> Result<
     registry.register(Arc::new(GrepFilesTool::new(root)?));
     registry.register(Arc::new(FindFilesTool::new(root)?));
     registry.register(Arc::new(WebFetchTool::new()));
+    registry.register(Arc::new(WebSearchTool::new()));
     Ok(())
 }
 
@@ -99,6 +102,7 @@ mod tests {
             "read_file",
             "shell",
             "web_fetch",
+            "web_search",
             "write_file",
         ];
         assert_eq!(registry.names(), expected);
@@ -161,6 +165,7 @@ mod tests {
             "grep_files",
             "find_files",
             "web_fetch",
+            "web_search",
         ] {
             assert!(
                 registry.get(name).unwrap().is_read_only(),
