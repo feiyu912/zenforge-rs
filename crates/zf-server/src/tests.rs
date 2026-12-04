@@ -2062,3 +2062,151 @@ async fn continuing_a_session_keeps_one_run_row_and_workspace() {
         .count();
     assert_eq!(count, 1, "in-memory session must keep one row: {value}");
 }
+
+// ---- web retrieval configuration -----------------------------------------
+
+fn web_config_state(dir: &Path) -> AppState {
+    let base = demo_state(dir);
+    let manager = crate::WebConfigManager::load(dir).unwrap();
+    base.with_web_config(manager)
+}
+
+#[tokio::test]
+async fn web_config_404_without_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/config/web"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .clone()
+        .oneshot(post_json("/config/web", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .oneshot(post_json("/config/web/test", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_config_get_and_post_persist_without_leaking_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(web_config_state(dir.path()));
+
+    // Initial GET exposes defaults and never any secret field.
+    let response = app
+        .clone()
+        .oneshot(get_request("/config/web"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let initial = response_json(response).await;
+    assert_eq!(initial["searxng_url"], "");
+    assert_eq!(initial["jina_fallback"], false);
+    assert_eq!(initial["rrf_merge"], false);
+    assert_eq!(initial["exa_api_key_set"], false);
+    assert_eq!(initial["tavily_api_key_set"], false);
+    assert_eq!(initial["brave_api_key_set"], false);
+
+    // POST persists settings and secrets.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/web",
+            serde_json::json!({
+                "searxng_url": "https://searx.example",
+                "jina_fallback": true,
+                "rrf_merge": true,
+                "exa_api_key": "exa-secret",
+                "tavily_api_key": "tvly-secret",
+                "brave_api_key": "brave-secret"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response_text(response).await;
+    for secret in ["exa-secret", "tvly-secret", "brave-secret"] {
+        assert!(
+            !text.contains(secret),
+            "POST response leaked {secret}: {text}"
+        );
+    }
+    let updated: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(updated["searxng_url"], "https://searx.example");
+    assert_eq!(updated["jina_fallback"], true);
+    assert_eq!(updated["rrf_merge"], true);
+    assert_eq!(updated["exa_api_key_set"], true);
+    assert_eq!(updated["tavily_api_key_set"], true);
+    assert_eq!(updated["brave_api_key_set"], true);
+
+    // GET never returns any secret value.
+    let response = app
+        .clone()
+        .oneshot(get_request("/config/web"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let get_text = response_text(response).await;
+    for secret in ["exa-secret", "tvly-secret", "brave-secret"] {
+        assert!(
+            !get_text.contains(secret),
+            "GET leaked {secret}: {get_text}"
+        );
+    }
+
+    // Persisted file survives a reload and is owner-only (0600 on Unix).
+    let file = dir.path().join(crate::web_config::WEB_CONFIG_FILE);
+    assert!(file.exists(), "web-config.json must be written");
+    let saved = zf_web::WebConfig::load(dir.path()).unwrap();
+    assert_eq!(saved.searxng_url, "https://searx.example");
+    assert_eq!(saved.exa_api_key, "exa-secret");
+    assert!(saved.jina_fallback && saved.rrf_merge);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "web-config.json must be 0600");
+    }
+
+    // Invalid SearXNG URL is rejected with 400 and does not overwrite.
+    let response = app
+        .oneshot(post_json(
+            "/config/web",
+            serde_json::json!({ "searxng_url": "ftp://not-valid" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let reloaded = zf_web::WebConfig::load(dir.path()).unwrap();
+    assert_eq!(reloaded.searxng_url, "https://searx.example");
+}
+
+#[test]
+fn webui_includes_the_web_search_settings_tab() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "/config/web",
+        "/config/web/test",
+        "Web Search",
+        "data-mtab=\"web\"",
+        "pane-web",
+        "wsSearxng",
+        "wsJina",
+        "wsRrf",
+        "wsTest",
+        "Test Search",
+        "loadWebConfig",
+        "saveWebConfig",
+        "testWebSearch",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}
