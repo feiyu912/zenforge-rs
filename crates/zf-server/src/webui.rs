@@ -73,15 +73,32 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     padding: 14px 10px 6px; letter-spacing: .3px;
   }
   .run-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+  /* Workspace groups: one collapsible header per workspace_root. */
+  .ws-group { display: flex; flex-direction: column; gap: 1px; margin-bottom: 4px; }
+  .ws-head {
+    display: flex; align-items: center; gap: 7px; width: 100%; text-align: left;
+    padding: 6px 8px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
+    color: var(--text-3); letter-spacing: .2px; text-transform: none;
+  }
+  .ws-head:hover { background: var(--hover); color: var(--text-2); }
+  .ws-head .caret { font-size: 9px; width: 9px; transition: transform .12s; }
+  .ws-group.collapsed .ws-head .caret { transform: rotate(-90deg); }
+  .ws-head .ws-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+  .ws-head .ws-count {
+    font-size: 10.5px; font-weight: 600; padding: 0 6px; border-radius: 99px;
+    background: var(--surface-2); color: var(--text-3); border: 1px solid var(--border);
+  }
+  .ws-group.collapsed .ws-items { display: none; }
+  .ws-items { display: flex; flex-direction: column; gap: 1px; padding-left: 6px; border-left: 1px solid var(--border); margin-left: 12px; }
   .run-item {
     display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
-    padding: 8px 10px; border-radius: 8px; color: var(--text-2); font-size: 13px;
+    padding: 7px 9px; border-radius: 7px; color: var(--text-2); font-size: 13px;
     transition: background .12s, color .12s;
   }
   .run-item:hover { background: var(--hover); color: var(--text); }
   .run-item.active { background: var(--surface-2); color: var(--text); }
   .run-item .label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .run-item .time { font-size: 11px; color: var(--text-3); flex-shrink: 0; }
+  .run-item .turns { font-size: 11px; color: var(--text-3); flex-shrink: 0; font-family: var(--mono); }
   .status-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--text-3); }
   .status-dot.running { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
   .status-dot.completed { background: var(--ok); }
@@ -113,9 +130,42 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   }
   .icon-btn:hover, .icon-btn.active { background: var(--hover); color: var(--text); }
 
-  /* Thread */
-  .thread-wrap { flex: 1; overflow-y: auto; padding: 28px 20px 18px; scroll-behavior: smooth; }
+  /* Thread + turn rail (Antigravity-style jump dots) */
+  .stage-body { flex: 1; display: flex; min-height: 0; position: relative; }
+  .turn-rail {
+    width: 34px; flex-shrink: 0; overflow: hidden; position: relative;
+    display: none; padding: 28px 6px 18px 2px;
+  }
+  .turn-rail.has-turns { display: flex; }
+  .turn-rail-inner {
+    display: flex; flex-direction: column; gap: 14px; align-items: center;
+    margin-left: auto; margin-right: auto;
+  }
+  .turn-dot {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    background: var(--border-strong); border: none; padding: 0; cursor: pointer;
+    transition: background .15s, transform .15s, box-shadow .15s;
+    position: relative;
+  }
+  .turn-dot::after { content: ''; position: absolute; inset: -5px; border-radius: 50%; }
+  .turn-dot:hover { background: var(--text-2); transform: scale(1.3); }
+  .turn-dot.active { background: #fff; box-shadow: 0 0 8px rgba(255,255,255,.65); transform: scale(1.15); }
+  .turn-dot .tip {
+    position: absolute; right: 18px; top: 50%; transform: translateY(-50%);
+    max-width: 280px; padding: 5px 9px; border-radius: 7px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; text-align: left;
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong);
+    font-size: 12px; font-weight: 400; pointer-events: none; opacity: 0;
+    transition: opacity .12s; z-index: 25; box-shadow: 0 6px 18px rgba(0,0,0,.5);
+  }
+  .turn-dot:hover .tip { opacity: 1; }
+  .thread-wrap { flex: 1; overflow-y: auto; padding: 28px 20px 18px; scroll-behavior: smooth; min-width: 0; }
   .thread { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }
+  .turn {
+    display: flex; flex-direction: column; gap: 12px; padding: 8px 10px; margin: -8px -10px;
+    border-radius: 14px; transition: background .2s;
+  }
+  .turn.current { background: rgba(255, 255, 255, 0.025); }
   .empty-state {
     margin: 12vh auto 0; max-width: 560px; text-align: center;
   }
@@ -407,7 +457,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   <section class="stage">
     <header class="topbar">
       <div class="crumb">
-        <span>zenforge-rs</span>
+        <span id="crumbWorkspace">zenforge-rs</span>
         <span>/</span>
         <strong id="activeTitle">Zenforge Console</strong>
       </div>
@@ -425,8 +475,13 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       </div>
     </header>
 
-    <div class="thread-wrap" id="threadWrap">
-      <div class="thread" id="thread"></div>
+    <div class="stage-body">
+      <nav class="turn-rail" id="turnRail" aria-label="Turn navigation">
+        <div class="turn-rail-inner" id="turnRailInner"></div>
+      </nav>
+      <div class="thread-wrap" id="threadWrap">
+        <div class="thread" id="thread"></div>
+      </div>
     </div>
 
     <div class="composer-wrap">
@@ -561,6 +616,10 @@ const PRESETS = {
 
 let runs = [];
 let activeRunId = null;
+// Workspaces whose group the operator collapsed; groups default to open.
+const collapsedWorkspaces = new Set();
+// Zero-based index of the turn whose dot is highlighted on the rail.
+let activeTurnIdx = -1;
 let activeTab = 'approvals';
 let modalTab = 'models';
 let sse = null;
@@ -655,29 +714,137 @@ async function api(path, opts) {
 
 function activeRun() { return runs.find((r) => r.id === activeRunId) || null; }
 
+// Short directory name of a workspace path, mirroring the server's
+// workspace_name so a locally created run groups identically.
+function workspaceName(path) {
+  const parts = String(path || '').split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path || '');
+}
+
+function workspaceOf(run) {
+  return (run && (run.workspace || (runtimeCfg && runtimeCfg.workspace_root))) || 'workspace';
+}
+
+function turnCountOf(run) {
+  const n = (run.turns || []).filter((t) => t.prompt).length;
+  return Math.max(n, Number(run.turnCount || 0));
+}
+
+// Groups runs by workspace_root, workspace groups ordered by their newest
+// member so an active session's group sits near the top.
+function groupRunsByWorkspace() {
+  const groups = new Map();
+  runs.forEach((r, idx) => {
+    const ws = workspaceOf(r);
+    if (!groups.has(ws)) groups.set(ws, { ws, name: workspaceName(ws), items: [] });
+    groups.get(ws).items.push({ run: r, idx });
+  });
+  return [...groups.values()].sort((a, b) => Math.min(...a.items.map((x) => x.idx)) - Math.min(...b.items.map((x) => x.idx)));
+}
+
 function renderSidebar() {
   const el = $('runList');
   if (!runs.length) {
     el.innerHTML = '<div class="muted" style="padding:8px 10px">No conversations yet</div>';
     return;
   }
-  el.innerHTML = runs.map((r) => `
-    <button class="run-item ${r.id === activeRunId ? 'active' : ''}" data-run="${esc(r.id)}">
-      <span class="status-dot ${esc(r.status)}"></span>
-      <span class="label">${esc(r.title || r.id)}</span>
-      <span class="time">${esc(r.time || '')}</span>
-    </button>
-  `).join('');
+  el.innerHTML = groupRunsByWorkspace().map((g) => {
+    const collapsed = collapsedWorkspaces.has(g.ws);
+    const items = g.items.map(({ run: r }) => `
+      <button class="run-item ${r.id === activeRunId ? 'active' : ''}" data-run="${esc(r.id)}">
+        <span class="status-dot ${esc(r.status)}"></span>
+        <span class="label">${esc(r.title || r.id)}</span>
+        <span class="turns">${turnCountOf(r)}t</span>
+      </button>`).join('');
+    return `
+      <div class="ws-group ${collapsed ? 'collapsed' : ''}" data-ws="${esc(g.ws)}">
+        <button class="ws-head" title="${esc(g.ws)}">
+          <span class="caret">&#9662;</span>
+          <span class="ws-name">${esc(g.name)}</span>
+          <span class="ws-count">${g.items.length}</span>
+        </button>
+        <div class="ws-items">${items}</div>
+      </div>`;
+  }).join('');
+  el.querySelectorAll('.ws-head').forEach((head) => {
+    head.onclick = () => {
+      const group = head.closest('.ws-group');
+      const ws = group.dataset.ws;
+      if (collapsedWorkspaces.has(ws)) collapsedWorkspaces.delete(ws); else collapsedWorkspaces.add(ws);
+      group.classList.toggle('collapsed');
+    };
+  });
   el.querySelectorAll('.run-item').forEach((btn) => {
     btn.onclick = () => selectRun(btn.dataset.run);
   });
 }
 
+// Topbar breadcrumb: `<workspace_name> / <session_title>`.
+function renderCrumb() {
+  const run = activeRun();
+  $('crumbWorkspace').textContent = run ? workspaceName(workspaceOf(run)) : 'zenforge-rs';
+  $('activeTitle').textContent = run ? (run.title || run.id) : 'Zenforge Console';
+}
+
+// Renders one jump dot per user turn, with the prompt as its hover tooltip.
+function renderTurnRail() {
+  const rail = $('turnRail');
+  const inner = $('turnRailInner');
+  const run = activeRun();
+  const prompts = run ? (run.turns || []).map((t, i) => ({ t, i })).filter(({ t }) => t.prompt) : [];
+  rail.classList.toggle('has-turns', prompts.length > 0);
+  inner.innerHTML = prompts.map(({ t, i }) => `
+    <button class="turn-dot ${i === activeTurnIdx ? 'active' : ''}" data-turn="${i}" aria-label="Jump to turn ${prompts.findIndex((p) => p.i === i) + 1}">
+      <span class="tip">${esc(String(t.prompt).slice(0, 120))}</span>
+    </button>`).join('');
+  inner.querySelectorAll('.turn-dot').forEach((dot) => {
+    dot.onclick = () => jumpToTurn(Number(dot.dataset.turn));
+  });
+}
+
+function jumpToTurn(idx) {
+  const target = $('thread').querySelector(`[data-turn-idx="${idx}"] .msg-user`);
+  if (!target) return;
+  // Land the turn's user message at the top of the scroll container.
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  setActiveTurn(idx);
+}
+
+function setActiveTurn(idx) {
+  if (idx === activeTurnIdx) return;
+  activeTurnIdx = idx;
+  document.querySelectorAll('#turnRail .turn-dot').forEach((dot) => {
+    dot.classList.toggle('active', Number(dot.dataset.turn) === idx);
+  });
+  document.querySelectorAll('#thread .turn').forEach((t) => {
+    t.classList.toggle('current', Number(t.dataset.turnIdx) === idx);
+  });
+}
+
+// Highlights the dot of the turn occupying the top of the viewport.
+function trackActiveTurn() {
+  const wrap = $('threadWrap');
+  const turns = [...$('thread').querySelectorAll('.turn')];
+  if (!turns.length) { setActiveTurn(-1); return; }
+  let current = -1;
+  for (const t of turns) {
+    if (t.offsetTop - wrap.scrollTop <= 72) current = Number(t.dataset.turnIdx);
+  }
+  if (current === -1) current = Number(turns[0].dataset.turnIdx);
+  // At the very bottom, treat the last turn as current even if it cannot
+  // reach the top.
+  if (wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 4) {
+    current = Number(turns[turns.length - 1].dataset.turnIdx);
+  }
+  setActiveTurn(current);
+}
+
 function renderThread() {
   const el = $('thread');
   const run = activeRun();
+  renderCrumb();
+  renderTurnRail();
   if (!run) {
-    $('activeTitle').textContent = 'Zenforge Console';
     $('stopBtn').style.display = 'none';
     el.innerHTML = `
       <div class="empty-state">
@@ -695,7 +862,6 @@ function renderThread() {
     return;
   }
 
-  $('activeTitle').textContent = run.title || run.id;
   $('stopBtn').style.display = run.status === 'running' ? '' : 'none';
 
   const approvalHtml = approvalsCache.map((a) => `
@@ -723,12 +889,14 @@ function renderThread() {
       </details>` : '';
     const bodyContent = turn.content || (turn.error ? `**Error:** ${turn.error}` : (turn.status === 'running' ? '_Thinking..._' : ''));
     return `
-      <div class="msg-user">${esc(turn.prompt)}</div>
-      <div class="msg-assistant">
-        ${traceHtml}
-        ${isLast ? approvalHtml : ''}
-        <div class="md">${renderMarkdown(bodyContent)}</div>
-        ${turn.status !== 'running' ? `<div class="msg-actions"><button data-copy-turn="${idx}">Copy</button><span>${esc(turn.status)}</span>${usageLine(turn.usage)}</div>` : ''}
+      <div class="turn ${idx === activeTurnIdx ? 'current' : ''}" data-turn-idx="${idx}">
+        <div class="msg-user">${esc(turn.prompt)}</div>
+        <div class="msg-assistant">
+          ${traceHtml}
+          ${isLast ? approvalHtml : ''}
+          <div class="md">${renderMarkdown(bodyContent)}</div>
+          ${turn.status !== 'running' ? `<div class="msg-actions"><button data-copy-turn="${idx}">Copy</button><span>${esc(turn.status)}</span>${usageLine(turn.usage)}</div>` : ''}
+        </div>
       </div>`;
   }).join('');
 
@@ -817,6 +985,7 @@ function finishStream() {
 
 function selectRun(id) {
   activeRunId = id;
+  activeTurnIdx = -1;
   renderSidebar();
   const run = activeRun();
   if (!run) { renderThread(); return; }
@@ -843,6 +1012,8 @@ async function restoreHistory(run) {
     run.lastSeq = typeof h.last_seq === 'number' ? h.last_seq : -1;
     run.status = h.status || run.status;
     run.title = h.title || run.title;
+    if (h.workspace) run.workspace = h.workspace;
+    run.turnCount = typeof h.turn_count === 'number' ? h.turn_count : run.turns.length;
     run.needsHistory = false;
     if (activeRunId === run.id) {
       renderSidebar();
@@ -888,6 +1059,7 @@ async function loadRuns() {
         const local = runs.find((x) => x.id === r.run_id);
         local.title = local.title || r.title;
         local.status = r.status;
+        if (r.workspace) local.workspace = r.workspace;
         continue;
       }
       runs.push({
@@ -895,6 +1067,8 @@ async function loadRuns() {
         title: r.title || r.run_id,
         status: r.status || 'completed',
         lastSeq: typeof r.seq === 'number' ? r.seq : -1,
+        workspace: r.workspace || '',
+        turnCount: typeof r.turn_count === 'number' ? r.turn_count : 0,
         turns: [],
         needsHistory: true,
         time: '',
@@ -919,6 +1093,7 @@ async function startRun() {
       const afterSeq = existing.lastSeq >= 0 ? existing.lastSeq : null;
       existing.status = 'running';
       existing.turns.push(newTurn);
+      existing.turnCount = existing.turns.length;
       renderSidebar();
       renderThread();
       await api(`/runs/${encodeURIComponent(existing.id)}/messages`, {
@@ -935,7 +1110,8 @@ async function startRun() {
       });
       const run = {
         id: res.run_id, title: prompt.slice(0, 36),
-        status: 'running', lastSeq: -1, turns: [newTurn],
+        status: 'running', lastSeq: -1, turns: [newTurn], turnCount: 1,
+        workspace: (runtimeCfg && runtimeCfg.workspace_root) || '',
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
       runs.unshift(run);
@@ -1317,7 +1493,10 @@ function openDrawerTab(tab) {
 }
 
 // Wire events
-$('newChat').onclick = () => { activeRunId = null; finishStream(); renderSidebar(); renderThread(); $('prompt').focus(); };
+$('newChat').onclick = () => { activeRunId = null; activeTurnIdx = -1; finishStream(); renderSidebar(); renderThread(); $('prompt').focus(); };
+// Scroll-driven rail highlight; also keeps the bottom turn authoritatively
+// current once the newest user message is docked at the viewport end.
+$('threadWrap').addEventListener('scroll', trackActiveTurn, { passive: true });
 $('sendBtn').onclick = startRun;
 $('stopBtn').onclick = cancelActiveRun;
 const SLASH_COMMANDS = [

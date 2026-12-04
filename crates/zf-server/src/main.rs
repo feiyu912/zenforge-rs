@@ -453,6 +453,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         },
     };
     let runtime_config_manager = RuntimeConfigManager::new(runtime_config, &args.data_dir);
+    let session_meta = zf_server::sessions::SessionMetaStore::open(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("open session meta: {error}")))?;
     let mut tools = if args.no_sandbox {
         ToolRegistry::with_builtins(workspace)
     } else {
@@ -568,6 +570,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_memories(memories)
     .with_model_config(model_config)
     .with_runtime_config(runtime_config_manager)
+    .with_session_meta(session_meta)
     .with_checkpoints(checkpoints))
 }
 

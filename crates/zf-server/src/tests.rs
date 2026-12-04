@@ -1870,3 +1870,195 @@ fn webui_includes_the_settings_and_session_controls() {
         assert!(html.contains(needle), "webui missing `{needle}`");
     }
 }
+
+#[test]
+fn webui_groups_sessions_by_workspace_and_renders_the_turn_rail() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        // Workspace-grouped session sidebar.
+        "class=\"ws-group",
+        "ws-head",
+        "ws-name",
+        "ws-count",
+        "groupRunsByWorkspace",
+        "collapsedWorkspaces",
+        // Clickable turn-rail dots with scroll tracking.
+        "class=\"turn-rail\"",
+        "turnRailInner",
+        "renderTurnRail",
+        "jumpToTurn",
+        "scrollIntoView",
+        "trackActiveTurn",
+        "data-turn-idx",
+        // Breadcrumb workspace name.
+        "crumbWorkspace",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+    // The rail's jump uses scrollIntoView so a dot click lands on that turn.
+    let jump = html
+        .split("function jumpToTurn")
+        .nth(1)
+        .expect("jumpToTurn is defined");
+    assert!(
+        jump.contains("scrollIntoView"),
+        "jumpToTurn must scrollIntoView"
+    );
+}
+
+// ---- workspace binding on sessions --------------------------------------
+
+/// State like [`sqlite_session_state`] whose runs are bound to `workspace`,
+/// with the bindings and runtime config persisted under `dir`.
+fn workspace_session_state(
+    dir: &Path,
+    workspace: &Path,
+) -> (
+    AppState,
+    Arc<SqliteStore>,
+    crate::sessions::SessionMetaStore,
+) {
+    let (state, store) = sqlite_session_state(dir);
+    let runtime = crate::RuntimeConfigManager::new(crate::RuntimeConfig::new(workspace), dir);
+    let meta = crate::sessions::SessionMetaStore::open(dir).unwrap();
+    (
+        state
+            .with_runtime_config(runtime)
+            .with_session_meta(meta.clone()),
+        store,
+        meta,
+    )
+}
+
+#[tokio::test]
+async fn get_runs_reports_the_workspace_each_session_was_created_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("zenforge-rs");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (state, _store, meta) = workspace_session_state(dir.path(), &workspace);
+    let app = build_router(state);
+
+    // A completed run records its binding.
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Move the runtime workspace away; the binding must not follow it.
+    let other = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({ "workspace_root": other.to_string_lossy() }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let origin = workspace.to_string_lossy().into_owned();
+    let listed = wait_for_run_listed(&app, &run_id).await;
+    assert_eq!(listed["workspace"], origin.as_str(), "{listed}");
+    assert_eq!(listed["workspace_name"], "zenforge-rs");
+
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    let history = response_json(response).await;
+    assert_eq!(history["workspace"], origin.as_str());
+    assert_eq!(history["workspace_name"], "zenforge-rs");
+
+    // The binding is durable, not just this process's memory.
+    let reopened = crate::sessions::SessionMetaStore::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.workspace_of(&run_id).as_deref(),
+        Some(origin.as_str())
+    );
+    assert_eq!(meta.workspace_of(&run_id).as_deref(), Some(origin.as_str()));
+}
+
+#[tokio::test]
+async fn continuing_a_session_keeps_one_run_row_and_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("zenforge-rs");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (state, _store, _meta) = workspace_session_state(dir.path(), &workspace);
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "read hello.txt"))
+        .await
+        .unwrap();
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Several follow-up messages land on the same run_id.
+    for prompt in ["first follow up", "second follow up"] {
+        let response = app
+            .clone()
+            .oneshot(run_request(
+                &format!("/runs/{run_id}/messages?wait=true"),
+                prompt,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["run_id"], run_id.as_str());
+    }
+
+    let response = app.clone().oneshot(get_request("/runs")).await.unwrap();
+    let value = response_json(response).await;
+    let rows: Vec<&serde_json::Value> = value["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|run| run["run_id"] == run_id.as_str())
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "continuations must not add sidebar rows: {value}"
+    );
+    assert_eq!(rows[0]["turn_count"], 3);
+    assert_eq!(rows[0]["workspace_name"], "zenforge-rs");
+
+    // An in-memory (never checkpointed) run also keeps one row per session.
+    let live = build_router(workspace_session_state(dir.path(), &workspace).0);
+    let response = live
+        .clone()
+        .oneshot(run_request("/runs", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let live_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = live
+        .clone()
+        .oneshot(run_request(&format!("/runs/{live_id}/messages"), "more"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(response).await["run_id"], live_id.as_str());
+    let response = live.oneshot(get_request("/runs")).await.unwrap();
+    let value = response_json(response).await;
+    let count = value["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|run| run["run_id"] == live_id.as_str())
+        .count();
+    assert_eq!(count, 1, "in-memory session must keep one row: {value}");
+}
