@@ -2579,6 +2579,7 @@ dependencies = [
  "zf-store",
  "zf-subagent",
  "zf-tools",
+ "zf-web",
  "zf-wire",
 ]
 
@@ -2648,6 +2649,23 @@ dependencies = [
  "tokio",
  "zf-core",
  "zf-sandbox",
+]
+
+[[package]]
+name = "zf-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zf-core",
+ "zf-tools",
 ]
 
 [[package]]
