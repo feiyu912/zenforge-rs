@@ -193,8 +193,24 @@ impl ModelConfig {
         self
     }
 
-    /// Builds a live model client from this configuration.
+    /// Builds a live model client from this configuration with default
+    /// (`Auto`) reasoning effort.
     pub fn build_client(&self) -> Result<Arc<dyn ModelClient>, String> {
+        self.build_client_with_effort(ReasoningEffort::Auto)
+    }
+
+    /// Builds a live model client from this configuration with an explicit
+    /// reasoning effort forwarded to the underlying provider.
+    pub fn build_client_with_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> Result<Arc<dyn ModelClient>, String> {
+        let model_effort = match effort {
+            ReasoningEffort::Auto => Some(zf_model::ReasoningEffort::Auto),
+            ReasoningEffort::Low => Some(zf_model::ReasoningEffort::Low),
+            ReasoningEffort::Medium => Some(zf_model::ReasoningEffort::Medium),
+            ReasoningEffort::High => Some(zf_model::ReasoningEffort::High),
+        };
         match self.provider {
             ProviderKind::Fake => Ok(Arc::new(FakeModel::new(vec![
                 zf_model::CompletionResponse::text("(fake provider) no model configured"),
@@ -206,11 +222,14 @@ impl ModelConfig {
                 if self.base_url.trim().is_empty() {
                     return Err("base_url is required for this provider".to_string());
                 }
-                Ok(Arc::new(OpenAiClient::new(
-                    self.api_key.clone(),
-                    self.base_url.clone(),
-                    self.model.clone(),
-                )))
+                Ok(Arc::new(
+                    OpenAiClient::new(
+                        self.api_key.clone(),
+                        self.base_url.clone(),
+                        self.model.clone(),
+                    )
+                    .with_reasoning_effort(model_effort),
+                ))
             }
             ProviderKind::Anthropic => {
                 if self.api_key.is_empty() {
@@ -219,11 +238,14 @@ impl ModelConfig {
                 if self.base_url.trim().is_empty() {
                     return Err("base_url is required for this provider".to_string());
                 }
-                Ok(Arc::new(AnthropicClient::new(
-                    self.api_key.clone(),
-                    self.base_url.clone(),
-                    self.model.clone(),
-                )))
+                Ok(Arc::new(
+                    AnthropicClient::new(
+                        self.api_key.clone(),
+                        self.base_url.clone(),
+                        self.model.clone(),
+                    )
+                    .with_reasoning_effort(model_effort),
+                ))
             }
         }
     }
@@ -593,7 +615,9 @@ impl ModelConfigManager {
         let active = next
             .active()
             .ok_or_else(|| "no model profile configured".to_string())?;
-        let client = active.config.build_client()?;
+        let client = active
+            .config
+            .build_client_with_effort(next.reasoning_effort)?;
 
         self.swappable.swap(client);
         *self.stored.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
@@ -614,7 +638,9 @@ impl ModelConfigManager {
             .find(|profile| profile.id == id)
             .cloned()
             .ok_or_else(|| format!("unknown profile `{id}`"))?;
-        let client = profile.config.build_client()?;
+        let client = profile
+            .config
+            .build_client_with_effort(next.reasoning_effort)?;
         next.active_profile = id.to_string();
         self.swappable.swap(client);
         *self.stored.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
