@@ -26,8 +26,8 @@ use crate::bm25::{Bm25Index, render_hits as render_passages};
 use crate::cache::WebCache;
 use crate::fetch::{FetchOptions, fetch_page, wrap_untrusted};
 use crate::provider::{
-    BraveProvider, DuckDuckGoProvider, ExaProvider, SearchHit, SearchProvider, SearxngProvider,
-    TavilyProvider, WikipediaProvider,
+    BingRssProvider, BraveProvider, DuckDuckGoProvider, ExaProvider, SearchHit, SearchProvider,
+    SearxngProvider, TavilyProvider, WikipediaProvider,
 };
 use crate::router::{FallbackSearchRouter, normalize_url};
 
@@ -160,14 +160,13 @@ impl WebConfig {
     }
 
     /// Builds the router from the configured providers in priority order:
-    /// SearXNG → DuckDuckGo → Wikipedia → Exa → Tavily → Brave.
+    /// SearXNG (if configured) → Exa/Tavily/Brave (if API key configured) →
+    /// Bing RSS (free, global + China direct) → DuckDuckGo (free) → Wikipedia (free).
     pub fn build_router(&self) -> std::result::Result<FallbackSearchRouter, BuildError> {
         let mut providers: Vec<Arc<dyn SearchProvider>> = Vec::new();
         if !self.searxng_url.trim().is_empty() {
             providers.push(Arc::new(SearxngProvider::new(self.searxng_url.trim())?));
         }
-        providers.push(Arc::new(DuckDuckGoProvider::new()?));
-        providers.push(Arc::new(WikipediaProvider::new()?));
         if !self.exa_api_key.is_empty() {
             providers.push(Arc::new(ExaProvider::new(self.exa_api_key.clone())?));
         }
@@ -177,6 +176,9 @@ impl WebConfig {
         if !self.brave_api_key.is_empty() {
             providers.push(Arc::new(BraveProvider::new(self.brave_api_key.clone())?));
         }
+        providers.push(Arc::new(BingRssProvider::new()?));
+        providers.push(Arc::new(DuckDuckGoProvider::new()?));
+        providers.push(Arc::new(WikipediaProvider::new()?));
         Ok(FallbackSearchRouter::new(providers).with_rrf_merge(self.rrf_merge))
     }
 

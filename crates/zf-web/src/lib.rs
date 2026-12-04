@@ -29,9 +29,9 @@ pub use fetch::{
     html_to_markdown, validate_redirect_target, validate_url, wrap_untrusted,
 };
 pub use provider::{
-    BraveProvider, DuckDuckGoProvider, ExaProvider, FetchProvider, FetchedPage, SearchHit,
-    SearchProvider, SearxngProvider, TavilyProvider, WikipediaProvider, parse_brave, parse_exa,
-    parse_searxng, parse_tavily, parse_wikipedia,
+    BingRssProvider, BraveProvider, DuckDuckGoProvider, ExaProvider, FetchProvider, FetchedPage,
+    SearchHit, SearchProvider, SearxngProvider, TavilyProvider, WikipediaProvider, parse_bing_rss,
+    parse_brave, parse_exa, parse_searxng, parse_tavily, parse_wikipedia,
 };
 pub use router::{DEFAULT_COOLDOWN, FallbackSearchRouter, RoutedSearch, normalize_url, rrf_merge};
 pub use tools::{

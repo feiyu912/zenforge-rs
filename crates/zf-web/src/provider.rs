@@ -1,10 +1,10 @@
 //! Model-agnostic search and fetch provider traits plus the built-in
 //! free-first search backends.
 //!
-//! `SearxngProvider` (self-hosted, free), `DuckDuckGoProvider` (key-free HTML)
-//! and `WikipediaProvider` (key-free MediaWiki API) need no API key. The
-//! remaining providers (`Exa`, `Tavily`, `Brave`) activate only when a key is
-//! configured.
+//! `SearxngProvider` (self-hosted, free), `BingRssProvider` (key-free RSS),
+//! `DuckDuckGoProvider` (key-free HTML) and `WikipediaProvider` (key-free
+//! MediaWiki API) need no API key. The remaining providers (`Exa`, `Tavily`,
+//! `Brave`) activate only when a key is configured.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -16,11 +16,14 @@ pub const MAX_RESPONSE_BYTES: usize = 2_000_000;
 /// Upper bound on snippet length in characters.
 pub const MAX_SNIPPET_CHARS: usize = 400;
 /// Per-request timeout for search calls.
-pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// TCP/TLS connect timeout so blocked endpoints fail fast and trip the breaker.
+pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (compatible; zenforge/0.1; +https://github.com/feiyu912/zenforge)";
 
+const BING_RSS_ENDPOINT: &str = "https://cn.bing.com/search";
 const DUCKDUCKGO_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const WIKIPEDIA_API: &str = "https://zh.wikipedia.org/w/api.php";
 const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
@@ -72,6 +75,7 @@ pub struct FetchedPage {
 fn build_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .user_agent(USER_AGENT)
         .build()
         .map_err(|err| ZfError::Tool(format!("WEB_PROVIDER_ERROR: build client: {err}")))
@@ -665,6 +669,112 @@ pub fn parse_brave(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
         .collect())
 }
 
+/// Key-free Bing RSS search provider (`https://cn.bing.com/search?format=rss`).
+///
+/// Works directly without a proxy in both global and China networks and returns
+/// clean RSS 2.0 `<item>` entries with titles, links, and snippets.
+pub struct BingRssProvider {
+    endpoint: String,
+    client: reqwest::Client,
+}
+
+impl BingRssProvider {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            endpoint: BING_RSS_ENDPOINT.to_string(),
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for BingRssProvider {
+    fn name(&self) -> &str {
+        "bing_rss"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let response = self
+            .client
+            .get(&self.endpoint)
+            .header("Accept", "application/rss+xml, application/xml, text/xml")
+            .query(&[("q", query), ("format", "rss")])
+            .send()
+            .await
+            .map_err(|err| provider_err("bing_rss", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "bing_rss",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "bing_rss").await?;
+        let hits = parse_bing_rss(&body, limit);
+        if hits.is_empty() {
+            return Err(provider_err("bing_rss", "no results parsed"));
+        }
+        Ok(hits)
+    }
+}
+
+/// Extracts the inner text of the first `<tag>...</tag>` occurrence in `slice`.
+fn extract_xml_tag<'a>(slice: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = slice.find(&open)? + open.len();
+    let rest = &slice[start..];
+    let end = rest.find(&close)?;
+    let raw = rest[..end].trim();
+    if let Some(inner) = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        Some(inner.trim())
+    } else {
+        Some(raw)
+    }
+}
+
+/// Parses a Bing RSS 2.0 XML response into uniform [`SearchHit`]s.
+pub fn parse_bing_rss(xml: &str, max_results: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = xml;
+    while hits.len() < max_results {
+        let Some(item_start) = rest.find("<item>") else {
+            break;
+        };
+        let after_open = &rest[item_start + "<item>".len()..];
+        let Some(item_end) = after_open.find("</item>") else {
+            break;
+        };
+        let item = &after_open[..item_end];
+        rest = &after_open[item_end + "</item>".len()..];
+
+        let Some(raw_link) = extract_xml_tag(item, "link") else {
+            continue;
+        };
+        let url = html_to_text(raw_link).trim().to_string();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            continue;
+        }
+        let title = extract_xml_tag(item, "title")
+            .map(|t| html_to_text(t).trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| url.clone());
+        let snippet = extract_xml_tag(item, "description")
+            .map(html_to_text)
+            .map(|s| truncate_snippet(&s))
+            .unwrap_or_default();
+
+        hits.push(SearchHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +821,47 @@ mod tests {
     fn percent_decode_handles_plus_and_percent() {
         assert_eq!(percent_decode("a%20b+c%2Fd"), "a b c/d");
         assert_eq!(percent_decode("100%zz"), "100%zz");
+    }
+
+    #[test]
+    fn parses_bing_rss_chinese_and_english_items() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel>
+  <title>Rust tokio</title>
+  <item>
+    <title>Tokio &amp; Rust 异步运行时</title>
+    <link>https://tokio.rs/</link>
+    <description><![CDATA[An asynchronous <b>Rust</b> runtime &amp; ecosystem.]]></description>
+  </item>
+  <item>
+    <title>Skip Relative</title>
+    <link>/relative/path</link>
+    <description>ignored</description>
+  </item>
+  <item>
+    <title>中文文档</title>
+    <link>https://course.rs/async/intro.html</link>
+    <description>Rust 异步编程指南</description>
+  </item>
+</channel></rss>"#;
+        let hits = parse_bing_rss(xml, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Tokio & Rust 异步运行时");
+        assert_eq!(hits[0].url, "https://tokio.rs/");
+        assert_eq!(hits[0].snippet, "An asynchronous Rust runtime & ecosystem.");
+        assert_eq!(hits[1].title, "中文文档");
+        assert_eq!(hits[1].url, "https://course.rs/async/intro.html");
+        assert_eq!(hits[1].snippet, "Rust 异步编程指南");
+    }
+
+    #[test]
+    fn bing_rss_respects_max_results() {
+        let xml = r#"<rss><channel>
+<item><title>A</title><link>https://a.example</link><description>1</description></item>
+<item><title>B</title><link>https://b.example</link><description>2</description></item>
+</channel></rss>"#;
+        let hits = parse_bing_rss(xml, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://a.example");
     }
 }
