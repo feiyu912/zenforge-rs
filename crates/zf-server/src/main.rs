@@ -462,6 +462,14 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     }
     .map_err(|error| std::io::Error::other(format!("failed to build tools: {error}")))?;
 
+    // Web retrieval: `zf-web` tools (cache + multi-provider fallback +
+    // concurrent fetch + BM25 page search) replace the base web tools.
+    let web_config = zf_server::WebConfigManager::load(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("load web config: {error}")))?;
+    for tool in zf_web::build_tools(web_config.tool_context()) {
+        tools.register(tool);
+    }
+
     // Every server-driven run gets the planner's `todo` tool and durable
     // cross-conversation memory tools (`save_memory` / `search_memory`).
     let memories = Arc::new(zf_memory::FileStore::new(args.data_dir.join("memories")));
@@ -570,6 +578,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_memories(memories)
     .with_model_config(model_config)
     .with_runtime_config(runtime_config_manager)
+    .with_web_config(web_config)
     .with_session_meta(session_meta)
     .with_checkpoints(checkpoints))
 }

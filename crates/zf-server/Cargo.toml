@@ -13,6 +13,7 @@ zf-core = { path = "../zf-core" }
 zf-store = { path = "../zf-store" }
 zf-model = { path = "../zf-model" }
 zf-tools = { path = "../zf-tools" }
+zf-web = { path = "../zf-web" }
 zf-runtime = { path = "../zf-runtime" }
 zf-approval = { path = "../zf-approval" }
 zf-policy = { path = "../zf-policy" }

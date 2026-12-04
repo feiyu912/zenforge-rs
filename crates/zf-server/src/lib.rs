@@ -49,6 +49,7 @@ pub mod memory_tools;
 pub mod model_config;
 pub mod runtime_config;
 pub mod sessions;
+pub mod web_config;
 mod webui;
 
 pub use cycling_model::CyclingFakeModel;
@@ -57,6 +58,7 @@ pub use model_config::{
     ReasoningEffort, StoredConfig,
 };
 pub use runtime_config::{ApprovalMode, RuntimeConfig, RuntimeConfigManager, SandboxMode};
+pub use web_config::WebConfigManager;
 
 /// How often the SSE endpoint checks `events.jsonl` for newly appended bytes.
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -115,6 +117,9 @@ pub struct AppState {
     /// Runtime workspace/sandbox/approval configuration backing
     /// `/config/runtime`; `None` answers `404`.
     pub runtime_config: Option<runtime_config::RuntimeConfigManager>,
+    /// Web retrieval configuration backing `/config/web`; `None` answers
+    /// `404`.
+    pub web_config: Option<web_config::WebConfigManager>,
     /// Durable `run_id -> workspace_root` bindings grouping `GET /runs` by
     /// workspace. The default in-memory store keeps `/runs` working
     /// unconfigured.
@@ -159,6 +164,7 @@ impl AppState {
             model_config: None,
             checkpoints: Arc::new(MemoryCheckpointStore::default()),
             runtime_config: None,
+            web_config: None,
             session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -201,6 +207,12 @@ impl AppState {
     /// Wires the runtime model-configuration manager behind `/config/model`.
     pub fn with_model_config(mut self, model_config: ModelConfigManager) -> Self {
         self.model_config = Some(model_config);
+        self
+    }
+
+    /// Wires the web retrieval configuration manager behind `/config/web`.
+    pub fn with_web_config(mut self, web_config: web_config::WebConfigManager) -> Self {
+        self.web_config = Some(web_config);
         self
     }
 
@@ -274,6 +286,11 @@ pub fn build_router(state: AppState) -> Router {
             "/config/runtime",
             get(runtime_config::get_runtime_config).post(runtime_config::set_runtime_config),
         )
+        .route(
+            "/config/web",
+            get(web_config::get_web_config).post(web_config::set_web_config),
+        )
+        .route("/config/web/test", post(web_config::test_web_config))
         .with_state(state)
 }
 
