@@ -9,6 +9,7 @@
 //! * [`jsonrpc`] and [`transport`] are the wire frame types and the stdio /
 //!   in-memory channel transports shared by both halves.
 
+pub mod artifacts;
 pub mod bridge;
 pub mod client;
 pub mod elicit;
@@ -19,6 +20,7 @@ pub mod sampling;
 pub mod server;
 pub mod transport;
 
+pub use artifacts::ArtifactSink;
 pub use elicit::{ElicitRequest, ElicitationAction, ElicitationResult};
 pub use notifications::{NotificationSink, ProgressReporter};
 pub use protocol::{CallToolResult, Capabilities, ContentBlock};

@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 zf-core = { path = "../zf-core" }
+zf-store = { path = "../zf-store" }
 zf-tools = { path = "../zf-tools" }
 
 [dev-dependencies]

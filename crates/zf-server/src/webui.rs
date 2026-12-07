@@ -214,6 +214,11 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   .md h1, .md h2, .md h3 { margin: 14px 0 8px; font-weight: 600; line-height: 1.35; }
   .md h1 { font-size: 18px; } .md h2 { font-size: 16px; } .md h3 { font-size: 14.5px; }
   .md ul, .md ol { margin: 6px 0 10px; padding-left: 22px; }
+  .artifact-link { display: inline-block; vertical-align: middle; margin: 6px 0; }
+  .artifact-img {
+    display: block; max-width: min(100%, 520px); max-height: 360px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--surface-2);
+  }
   .md li { margin: 3px 0; }
   .md code.inline {
     font-family: var(--mono); font-size: 12.5px; padding: 1px 6px; border-radius: 5px;
@@ -842,6 +847,26 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
+// Renders one `[artifact:image id=.. url=/artifacts/.. mime=.. bytes=..]`
+// marker (as emitted by zf-mcp for tool image blocks) as a clickable inline
+// preview. The `?token=` query is appended when a device token is stored, so
+// the image loads under `--require-auth` too.
+function renderArtifactRef(match) {
+  const attrs = {};
+  match.replace(/(\w+)=([^\s\]]+)/g, (_, k, v) => { attrs[k] = v; return ''; });
+  const id = attrs.id || '';
+  const mime = attrs.mime || '';
+  const bytes = attrs.bytes || '';
+  if (mime && !mime.startsWith('image/')) {
+    const href = attrs.url || (`/artifacts/${id}`);
+    return `<a class="artifact-link" href="${esc(href)}" target="_blank" rel="noopener">${esc(id || mime)} (${esc(bytes)} bytes)</a>`;
+  }
+  const base = attrs.url && attrs.url.startsWith('/artifacts/') ? attrs.url : `/artifacts/${id}`;
+  const token = deviceToken();
+  const src = token ? `${base}${base.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}` : base;
+  return `<a class="artifact-link" href="${esc(src)}" target="_blank" rel="noopener"><img class="artifact-img" src="${esc(src)}" alt="${esc(id || 'screenshot')}" loading="lazy"></a>`;
+}
+
 function renderMarkdown(raw) {
   const blocks = [];
   const text = String(raw || '').replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -853,9 +878,19 @@ function renderMarkdown(raw) {
     .replace(/^### (.+)$/gm, '<h3>$1</h3>')
     .replace(/^## (.+)$/gm, '<h2>$1</h2>')
     .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+    .replace(/\[artifact:(image|file)\s+([^\]]*)\]/g, '\u0000ARTIFACT$1 $2\u0000')
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/`([^`\n]+)`/g, '<code class="inline">$1</code>')
     .replace(/^\s*[-*] (.+)$/gm, '<li>$1</li>');
+  html = html.replace(/\u0000ARTIFACT(image|file) ([^\u0000]*)\u0000/g, (_, kind, rest) => renderArtifactRef(`[artifact:${kind} ${rest}]`))
+    .replace(/(?<![="'>/])\/artifacts\/(art_[A-Za-z0-9_-]+)(\.(?:png|jpe?g|gif|webp|svg))?/g, (_, id, ext) => {
+      const token = deviceToken();
+      const src = `/artifacts/${id}${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+      if (ext) {
+        return `<a class="artifact-link" href="${esc(src)}" target="_blank" rel="noopener"><img class="artifact-img" src="${esc(src)}" alt="${esc(id)}" loading="lazy"></a>`;
+      }
+      return `<a class="artifact-link" href="${esc(src)}" target="_blank" rel="noopener">${esc(id)}</a>`;
+    });
   html = html.replace(/(<li>.*<\/li>\n?)+/g, (m) => `<ul>${m}</ul>`);
   html = html.split(/\n{2,}/).map((p) => {
     const t = p.trim();

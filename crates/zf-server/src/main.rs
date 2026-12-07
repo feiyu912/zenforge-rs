@@ -78,6 +78,8 @@ struct Args {
     streaming: bool,
     /// One subprocess MCP server per entry: program followed by its arguments.
     mcp: Vec<Vec<String>>,
+    /// Whether the standard headless Playwright MCP server is appended to `mcp`.
+    browser: bool,
     /// Whether the `task` tool with the default `helper` roster is installed.
     subagents: bool,
     /// Whether every non-exempt request needs a paired device token, even
@@ -105,6 +107,7 @@ impl Args {
         let mut skills = None;
         let mut streaming = true;
         let mut mcp: Vec<Vec<String>> = Vec::new();
+        let mut browser = false;
         let mut subagents = false;
         let mut require_auth = false;
         while let Some(arg) = args.next() {
@@ -151,6 +154,7 @@ impl Args {
                 "--streaming" => streaming = true,
                 "--no-streaming" => streaming = false,
                 "--subagents" => subagents = true,
+                "--browser" => browser = true,
                 "--require-auth" => require_auth = true,
                 "--mcp" => {
                     // The command runs to the next `--` separator (swallowed)
@@ -179,10 +183,13 @@ impl Args {
                     return Err(format!(
                         "unknown argument `{other}`\nusage: zf-server [--addr <host:port>] [--data-dir <path>] \
 [--provider fake|openai|anthropic|opencode] [--policy <file>] [--approve-auto] [--no-sandbox] \
-[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--mcp [--] <cmd> [args...] [-- ...]]"
+[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--browser] [--mcp [--] <cmd> [args...] [-- ...]]"
                     ));
                 }
             }
+        }
+        if browser {
+            mcp.push(playwright_mcp_command());
         }
         Ok(Self {
             addr,
@@ -195,6 +202,7 @@ impl Args {
             skills,
             streaming,
             mcp,
+            browser,
             subagents,
             require_auth,
         })
@@ -221,7 +229,7 @@ async fn main() -> std::io::Result<()> {
     let state = build_state(&workspace, &args).await?;
     println!(
         "zf-server listening on http://{addr} (data dir: {}, provider: {}, sandbox: {}, \
-approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {}, auth: {})",
+approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagents: {}, auth: {})",
         args.data_dir.display(),
         args.provider.label(),
         if args.no_sandbox { "off" } else { "default" },
@@ -235,6 +243,7 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {}, auth: 
             .as_ref()
             .map_or_else(|| "off".to_string(), |dir| dir.display().to_string()),
         args.mcp.len(),
+        if args.browser { "playwright" } else { "off" },
         if args.subagents { "helper" } else { "off" },
         if args.require_auth {
             "required"
@@ -338,6 +347,15 @@ fn spawn_auto_approver(broker: Arc<ApprovalBroker>) {
     });
 }
 
+/// Command for the standard headless Playwright MCP server, enabled by
+/// `--browser`.
+fn playwright_mcp_command() -> Vec<String> {
+    ["npx", "-y", "@playwright/mcp@latest", "--headless"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 /// Names the registry prefix for one MCP command: the program's file name.
 fn server_label(program: &str) -> String {
     Path::new(program)
@@ -355,6 +373,7 @@ fn server_label(program: &str) -> String {
 async fn register_mcp_servers(
     registry: &mut ToolRegistry,
     commands: &[Vec<String>],
+    artifacts: Option<Arc<zf_store::LocalArtifactStore>>,
 ) -> std::io::Result<usize> {
     let mut registered = 0;
     for command in commands {
@@ -363,9 +382,12 @@ async fn register_mcp_servers(
         let transport = StdioTransport::spawn(program, &argv).map_err(|error| {
             std::io::Error::other(format!("spawn mcp server {program}: {error}"))
         })?;
-        let client = McpClient::connect(transport).await.map_err(|error| {
+        let mut client = McpClient::connect(transport).await.map_err(|error| {
             std::io::Error::other(format!("connect mcp server {program}: {error}"))
         })?;
+        if let Some(sink) = &artifacts {
+            client = client.with_artifact_sink(Arc::clone(sink) as Arc<dyn zf_mcp::ArtifactSink>);
+        }
         let count = register_mcp_tools(registry, Arc::new(client), &server_label(program))
             .await
             .map_err(|error| {
@@ -497,7 +519,13 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         Arc::clone(&memories),
     )));
 
-    register_mcp_servers(&mut tools, &args.mcp).await?;
+    // Every MCP server's binary tool output (browser screenshots included)
+    // persists here instead of flooding the model context with base64.
+    let artifacts = Arc::new(
+        zf_store::LocalArtifactStore::open(args.data_dir.join("artifacts"))
+            .map_err(|error| std::io::Error::other(format!("open artifact store: {error}")))?,
+    );
+    register_mcp_servers(&mut tools, &args.mcp, Some(Arc::clone(&artifacts))).await?;
 
     // Every tool call re-reads the live runtime config: deny_all/read_only
     // modes refuse restricted tools and shell runs under the current sandbox.
@@ -580,10 +608,6 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_schedule::File::open(args.data_dir.join("schedules.jsonl"))
             .map_err(|error| std::io::Error::other(format!("open schedule store: {error}")))?,
     ));
-    let artifacts = Arc::new(
-        zf_store::LocalArtifactStore::open(args.data_dir.join("artifacts"))
-            .map_err(|error| std::io::Error::other(format!("open artifact store: {error}")))?,
-    );
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
@@ -620,8 +644,84 @@ mod tests {
         assert!(args.skills.is_none());
         assert!(args.streaming);
         assert!(args.mcp.is_empty());
+        assert!(!args.browser);
         assert!(!args.subagents);
         assert!(!parse(&["--no-streaming"]).unwrap().streaming);
+    }
+
+    #[test]
+    fn browser_flag_appends_the_playwright_mcp_server() {
+        let args = parse(&["--browser"]).unwrap();
+        assert!(args.browser);
+        assert_eq!(
+            args.mcp,
+            vec![vec![
+                "npx".to_string(),
+                "-y".to_string(),
+                "@playwright/mcp@latest".to_string(),
+                "--headless".to_string(),
+            ]]
+        );
+
+        // An explicit --mcp server stays alongside the browser server.
+        let both = parse(&["--mcp", "bun", "server-b", "--", "--browser"]).unwrap();
+        assert_eq!(both.mcp.len(), 2);
+        assert_eq!(both.mcp[0], vec!["bun".to_string(), "server-b".to_string()]);
+        assert_eq!(both.mcp[1], playwright_mcp_command());
+    }
+
+    #[tokio::test]
+    async fn register_mcp_servers_persists_image_content_into_the_artifact_store() {
+        // The fake server answers one tools/call with a base64 image block.
+        const IMAGE_TOOL_SERVER: &str = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '%s
+' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0.0.0"}}}'
+      ;;
+    *'"id":2'*)
+      printf '%s
+' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"screenshot","description":"Shoot","inputSchema":{"type":"object"}}]}}'
+      ;;
+    *'"id":3'*)
+      printf '%s
+' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"shot: "},{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}}'
+      ;;
+  esac
+done
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("image-mcp.sh");
+        std::fs::write(&script, IMAGE_TOOL_SERVER).unwrap();
+        let artifacts =
+            Arc::new(zf_store::LocalArtifactStore::open(dir.path().join("artifacts")).unwrap());
+
+        let mut registry = ToolRegistry::new();
+        let count = register_mcp_servers(
+            &mut registry,
+            &[vec!["/bin/sh".to_string(), script.display().to_string()]],
+            Some(Arc::clone(&artifacts)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+
+        let text = registry
+            .get("sh.screenshot")
+            .unwrap()
+            .call(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(text.contains("shot: "), "{text}");
+        assert!(text.contains("[artifact:image id=art_"), "{text}");
+        assert!(text.contains("mime=image/png bytes=5]"), "{text}");
+        assert!(!text.contains("aGVsbG8="), "{text}");
+
+        let stored = artifacts.list(None).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].mime_type, "image/png");
+        let (_, bytes) = artifacts.read_bytes(&stored[0].id).unwrap().unwrap();
+        assert_eq!(bytes, b"hello");
     }
 
     #[test]
@@ -702,6 +802,7 @@ done
         let count = register_mcp_servers(
             &mut registry,
             &[vec!["/bin/sh".to_string(), script.display().to_string()]],
+            None,
         )
         .await
         .unwrap();
