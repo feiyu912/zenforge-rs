@@ -80,6 +80,9 @@ struct Args {
     mcp: Vec<Vec<String>>,
     /// Whether the `task` tool with the default `helper` roster is installed.
     subagents: bool,
+    /// Whether every non-exempt request needs a paired device token, even
+    /// from loopback.
+    require_auth: bool,
 }
 
 impl Args {
@@ -103,6 +106,7 @@ impl Args {
         let mut streaming = true;
         let mut mcp: Vec<Vec<String>> = Vec::new();
         let mut subagents = false;
+        let mut require_auth = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--addr" => {
@@ -147,6 +151,7 @@ impl Args {
                 "--streaming" => streaming = true,
                 "--no-streaming" => streaming = false,
                 "--subagents" => subagents = true,
+                "--require-auth" => require_auth = true,
                 "--mcp" => {
                     // The command runs to the next `--` separator (swallowed)
                     // or the end of the arguments; a leading `--` after
@@ -174,7 +179,7 @@ impl Args {
                     return Err(format!(
                         "unknown argument `{other}`\nusage: zf-server [--addr <host:port>] [--data-dir <path>] \
 [--provider fake|openai|anthropic|opencode] [--policy <file>] [--approve-auto] [--no-sandbox] \
-[--skills <dir>] [--streaming] [--subagents] [--mcp [--] <cmd> [args...] [-- ...]]"
+[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--mcp [--] <cmd> [args...] [-- ...]]"
                     ));
                 }
             }
@@ -191,6 +196,7 @@ impl Args {
             streaming,
             mcp,
             subagents,
+            require_auth,
         })
     }
 }
@@ -215,7 +221,7 @@ async fn main() -> std::io::Result<()> {
     let state = build_state(&workspace, &args).await?;
     println!(
         "zf-server listening on http://{addr} (data dir: {}, provider: {}, sandbox: {}, \
-approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {})",
+approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {}, auth: {})",
         args.data_dir.display(),
         args.provider.label(),
         if args.no_sandbox { "off" } else { "default" },
@@ -230,6 +236,11 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {})",
             .map_or_else(|| "off".to_string(), |dir| dir.display().to_string()),
         args.mcp.len(),
         if args.subagents { "helper" } else { "off" },
+        if args.require_auth {
+            "required"
+        } else {
+            "loopback-open"
+        },
     );
     serve(state, addr).await
 }
@@ -455,6 +466,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     let runtime_config_manager = RuntimeConfigManager::new(runtime_config, &args.data_dir);
     let session_meta = zf_server::sessions::SessionMetaStore::open(&args.data_dir)
         .map_err(|error| std::io::Error::other(format!("open session meta: {error}")))?;
+    let devices = zf_server::DeviceStore::open(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("open device store: {error}")))?;
     let mut tools = if args.no_sandbox {
         ToolRegistry::with_builtins(workspace)
     } else {
@@ -580,6 +593,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_runtime_config(runtime_config_manager)
     .with_web_config(web_config)
     .with_session_meta(session_meta)
+    .with_devices(devices)
+    .with_auth(args.require_auth)
     .with_checkpoints(checkpoints))
 }
 

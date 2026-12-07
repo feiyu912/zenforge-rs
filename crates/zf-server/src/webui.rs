@@ -13,6 +13,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="theme-color" content="#0d0e11" />
 <title>Zenforge Console</title>
 <style>
   :root {
@@ -420,15 +423,117 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   .hint { font-size: 11.5px; color: var(--text-3); line-height: 1.5; }
   .muted { color: var(--text-3); font-size: 12px; }
 
+  /* Top-of-thread live approval summary (visible even with no active run). */
+  .approval-summary {
+    max-width: 780px; margin: 0 auto 16px;
+    background: rgba(229, 181, 76, 0.1); border: 1px solid rgba(229, 181, 76, 0.45);
+    border-radius: 12px; padding: 12px 14px; display: flex; align-items: center;
+    justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .approval-summary .info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .approval-summary .title { font-weight: 600; color: var(--warn); font-size: 13px; }
+  .approval-summary .summary { font-family: var(--mono); font-size: 12px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 460px; }
+
+  /* Mobile topbar hamburger + slide-over sidebar drawer + backdrop. */
+  .menu-btn { display: none; }
+  .sidebar-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
+    z-index: 24; -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+  }
+  .sidebar-backdrop.open { display: block; }
+
+  /* Devices pairing pane. */
+  .pair-code {
+    font-family: var(--mono); font-size: 30px; font-weight: 700; letter-spacing: 8px;
+    color: var(--text); padding: 10px 14px; border-radius: 10px; text-align: center;
+    background: var(--surface-2); border: 1px solid var(--border-strong);
+  }
+  .pair-url { font-family: var(--mono); font-size: 12px; color: var(--accent); word-break: break-all; }
+  .device-card {
+    border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px;
+    background: var(--surface); display: flex; align-items: center;
+    justify-content: space-between; gap: 8px;
+  }
+  .device-card .who { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .device-card .name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .device-card .meta { font-size: 11px; color: var(--text-3); }
+
+  /* Pairing confirmation toast. */
+  .pair-toast {
+    position: fixed; left: 50%; top: 14px; transform: translateX(-50%);
+    z-index: 60; padding: 9px 16px; border-radius: 10px; font-size: 13px;
+    background: rgba(62, 207, 142, 0.16); border: 1px solid rgba(62, 207, 142, 0.5);
+    color: var(--ok); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); display: none;
+  }
+  .pair-toast.show { display: block; }
+  .pair-toast.err { background: rgba(241, 96, 110, 0.16); border-color: rgba(241, 96, 110, 0.5); color: var(--err); }
+
   @media (max-width: 900px) {
     aside.sidebar { width: 210px; }
     aside.drawer { position: fixed; right: 0; top: 46px; bottom: 0; z-index: 20; }
   }
+
+  @media (max-width: 768px) {
+    /* Slide-over sidebar drawer instead of a permanently visible column. */
+    aside.sidebar {
+      position: fixed; left: 0; top: 0; bottom: 0; width: min(280px, 82vw);
+      z-index: 25; transform: translateX(-100%); transition: transform .22s ease;
+      box-shadow: 0 0 40px rgba(0, 0, 0, 0.6);
+    }
+    aside.sidebar.open { transform: translateX(0); }
+    .menu-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 40px; height: 40px; border-radius: 9px; color: var(--text-2);
+      font-size: 20px;
+    }
+    .menu-btn:hover, .menu-btn:active { background: var(--hover); color: var(--text); }
+
+    /* Touch-friendly controls. */
+    button, .nav-item, .run-item, .btn, .tab-btn, .modal-tab, .chip, .slash-item {
+      min-height: 44px;
+    }
+    .icon-btn { width: 40px; height: 40px; }
+    .new-btn { padding: 11px 12px; font-size: 14px; }
+    .nav-item, .run-item { font-size: 14px; padding: 9px 10px; }
+    .btn { padding: 10px 14px; font-size: 13.5px; }
+    .tab-btn, .modal-tab { padding: 10px 12px; }
+    .field, input, select, textarea {
+      min-height: 44px; font-size: 16px; /* 16px avoids iOS focus zoom */
+    }
+    .composer textarea { font-size: 16px; min-height: 44px; }
+    .send-btn { width: 42px; height: 42px; }
+    .select-pill { min-height: 40px; padding: 6px 10px; }
+    .select-pill select { font-size: 16px; min-height: 38px; }
+
+    /* Narrow-screen padding and full-width composer. */
+    header.topbar { padding: 0 10px; gap: 6px; }
+    .topbar-right { gap: 6px; }
+    .topbar-right .ws-pill, .topbar-right .token-pill { display: none; }
+    .thread-wrap { padding: 16px 12px 12px; }
+    .composer-wrap { padding: 6px 10px 12px; }
+    .composer { max-width: none; width: 100%; border-radius: 14px; padding: 10px; }
+    .slash-menu { width: calc(100% - 20px); }
+    .msg-user { max-width: 92%; }
+    .approval-summary { flex-direction: column; align-items: stretch; }
+    .approval-summary .summary { max-width: 100%; }
+    .approval-summary .btn-row { width: 100%; }
+    .approval-summary .btn-row .btn { flex: 1; }
+    .turn-rail { display: none; }
+    aside.drawer { width: 100%; left: 0; top: 46px; }
+    .modal-tabs { overflow-x: auto; }
+    .modal-body { padding: 14px 12px; max-height: 64vh; }
+    .modal-foot { padding: 12px; }
+    .profile-grid { grid-template-columns: 1fr; }
+    .pair-code { font-size: 26px; letter-spacing: 6px; }
+  }
 </style>
 </head>
 <body>
+<div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+<div class="pair-toast" id="pairToast"></div>
 <div class="app">
-  <aside class="sidebar">
+  <aside class="sidebar" id="sidebar">
     <button class="new-btn" id="newChat">+ New Conversation</button>
     <div class="nav-group">
       <button class="nav-item" data-drawer="approvals">
@@ -456,6 +561,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 
   <section class="stage">
     <header class="topbar">
+      <button class="menu-btn" id="menuBtn" aria-label="Open menu" title="Menu">&#9776;</button>
       <div class="crumb">
         <span id="crumbWorkspace">zenforge-rs</span>
         <span>/</span>
@@ -480,6 +586,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <div class="turn-rail-inner" id="turnRailInner"></div>
       </nav>
       <div class="thread-wrap" id="threadWrap">
+        <div class="approval-summary" id="approvalSummary" style="display:none"></div>
         <div class="thread" id="thread"></div>
       </div>
     </div>
@@ -538,6 +645,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     <button class="modal-tab active" data-mtab="models">Models</button>
     <button class="modal-tab" data-mtab="workspace">Workspace &amp; Sandbox</button>
     <button class="modal-tab" data-mtab="web">Web Search</button>
+    <button class="modal-tab" data-mtab="devices">Devices</button>
   </div>
   <div class="modal-body">
     <div class="tab-pane active" id="pane-models">
@@ -625,6 +733,22 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <button class="btn" id="wsTest">Test Search</button>
       </div>
       <div class="muted" id="wsTestResult"></div>
+    </div>
+    <div class="tab-pane" id="pane-devices">
+      <div class="btn-row">
+        <button class="btn primary" id="pairStart">Pair Mobile Device</button>
+      </div>
+      <div id="pairResult" style="display:none" class="stack">
+        <div class="pair-code" id="pairCode">------</div>
+        <div class="muted" id="pairExpiry"></div>
+        <div class="hint">Open this link on your phone (or scan it into the mobile browser) to finish pairing:</div>
+        <div class="stack" style="flex-direction:row;align-items:center;gap:8px">
+          <span class="pair-url" id="pairUrl"></span>
+          <button class="btn" id="pairCopy">Copy</button>
+        </div>
+      </div>
+      <div class="section-label" style="padding:6px 0 2px">Paired devices</div>
+      <div id="deviceList" class="stack"></div>
     </div>
   </div>
   <div class="modal-foot">
@@ -742,8 +866,23 @@ function renderMarkdown(raw) {
   return html;
 }
 
+const TOKEN_KEY = 'zf_device_token';
+function deviceToken() {
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
+}
+function setDeviceToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {}
+}
+
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  opts = opts || {};
+  const headers = Object.assign({}, opts.headers || {});
+  const token = deviceToken();
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
   const txt = await r.text();
   let data = null;
   try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
@@ -982,6 +1121,41 @@ function approvalsUpdated() {
   const b = $('approvalCount');
   b.textContent = String(approvalsCache.length);
   b.style.display = approvalsCache.length ? '' : 'none';
+  renderApprovalSummary();
+}
+
+// Top-of-thread live approval banner, visible regardless of the active run so
+// a mobile user sees prompts pushed over /ws and can approve/deny immediately.
+function renderApprovalSummary() {
+  const el = $('approvalSummary');
+  if (!el) return;
+  if (!approvalsCache.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const first = approvalsCache[0];
+  const more = approvalsCache.length > 1 ? ` (+${approvalsCache.length - 1} more)` : '';
+  el.style.display = '';
+  el.innerHTML = `
+    <div class="info">
+      <div class="title">&#9888; ${approvalsCache.length} pending approval(s)</div>
+      <div class="summary">${esc(first.kind || '')} · ${esc(first.summary || first.id || '')}${more}</div>
+    </div>
+    <div class="btn-row">
+      <button class="btn ok" data-quick-approve="${esc(first.id)}">Approve</button>
+      <button class="btn err" data-quick-deny="${esc(first.id)}">Deny</button>
+    </div>`;
+  el.querySelectorAll('[data-quick-approve]').forEach((b) => {
+    b.onclick = () => resolveApproval(b.dataset.quickApprove, 'approved');
+  });
+  el.querySelectorAll('[data-quick-deny]').forEach((b) => {
+    b.onclick = () => resolveApproval(b.dataset.quickDeny, 'denied');
+  });
+}
+
+// Appends a device token as `?token=` / `&token=` to a URL path. The token is
+// always placed after any existing query string so `?after_seq=..` is intact.
+function withToken(path) {
+  const token = deviceToken();
+  if (!token) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
 }
 
 // Applies one run event record to the transcript; shared by the WS `sub-run`
@@ -1020,7 +1194,7 @@ function handleRunEventRecord(run, turn, rec) {
 function startSse(run, turn, afterSeq) {
   if (sse) { sse.close(); sse = null; }
   const query = afterSeq !== null && afterSeq !== undefined ? `?after_seq=${encodeURIComponent(afterSeq)}` : '';
-  sse = new EventSource(`/runs/${encodeURIComponent(run.id)}/events${query}`);
+  sse = new EventSource(withToken(`/runs/${encodeURIComponent(run.id)}/events${query}`));
   const onEvent = (ev) => {
     try { handleRunEventRecord(run, turn, JSON.parse(ev.data)); } catch {}
   };
@@ -1114,7 +1288,7 @@ function connectWs() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   let socket;
-  try { socket = new WebSocket(`${proto}${location.host}/ws`); } catch { scheduleReconnect(); return; }
+  try { socket = new WebSocket(withToken(`${proto}${location.host}/ws`)); } catch { scheduleReconnect(); return; }
   ws = socket;
   socket.onopen = () => { wsBackoff = 1000; };
   socket.onmessage = (ev) => {
@@ -1816,6 +1990,94 @@ function showModalTab(tab) {
   $('pane-models').classList.toggle('active', tab === 'models');
   $('pane-workspace').classList.toggle('active', tab === 'workspace');
   $('pane-web').classList.toggle('active', tab === 'web');
+  $('pane-devices').classList.toggle('active', tab === 'devices');
+  if (tab === 'devices') loadDevices();
+}
+
+// ---- Devices: pairing + revoke ------------------------------------------
+async function loadDevices() {
+  const list = $('deviceList');
+  if (!list) return;
+  try {
+    const data = await api('/devices');
+    const devices = data.devices || [];
+    list.innerHTML = devices.length ? devices.map((d) => `
+      <div class="device-card">
+        <div class="who">
+          <span class="name">${esc(d.name || 'Unnamed device')}</span>
+          <span class="meta">${esc(d.id ? d.id.slice(0, 8) : '')}${d.created_at ? ' · ' + esc(d.created_at) : ''}${d.last_seen_at ? ' · seen ' + esc(d.last_seen_at) : ''}</span>
+        </div>
+        <button class="btn err" data-revoke="${esc(d.id)}">Revoke</button>
+      </div>`).join('') : '<div class="muted">No paired devices yet</div>';
+    list.querySelectorAll('[data-revoke]').forEach((b) => {
+      b.onclick = () => revokeDevice(b.dataset.revoke);
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+  }
+}
+
+async function revokeDevice(id) {
+  $('cfgStatus').textContent = 'Revoking device...';
+  try {
+    await api('/devices/' + encodeURIComponent(id), { method: 'DELETE' });
+    $('cfgStatus').textContent = 'Device revoked';
+    loadDevices();
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function startPairing() {
+  $('cfgStatus').textContent = 'Starting pairing...';
+  try {
+    const res = await api('/pairing/start', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    const url = location.origin + (res.pair_path || `/#pair=${res.code}`);
+    $('pairResult').style.display = '';
+    $('pairCode').textContent = res.code || '------';
+    $('pairUrl').textContent = url;
+    if (res.expires_at) {
+      const when = new Date(res.expires_at);
+      $('pairExpiry').textContent = `Expires at ${isNaN(when.getTime()) ? res.expires_at : when.toLocaleTimeString()}`;
+    } else {
+      $('pairExpiry').textContent = '';
+    }
+    $('cfgStatus').textContent = 'Pairing code ready — open the link on your phone';
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+function showPairToast(msg, isErr) {
+  const el = $('pairToast');
+  el.textContent = msg;
+  el.classList.toggle('err', !!isErr);
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+// Completes a `#pair=123456` link opened on a mobile browser: exchanges the
+// code for a device token, saves it, clears the hash, reconnects and reloads.
+async function completePairFromHash() {
+  const m = location.hash.match(/^#pair=(\d{6})$/);
+  if (!m) return;
+  const code = m[1];
+  const deviceName = (navigator.userAgent || '').slice(0, 48) || 'Mobile Browser';
+  try {
+    const res = await api('/pairing/complete', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, device_name: deviceName }),
+    });
+    if (!res.token) throw new Error('no token returned');
+    setDeviceToken(res.token);
+    history.replaceState(null, '', location.pathname + location.search);
+    showPairToast('Device paired — connected', false);
+  } catch (e) {
+    history.replaceState(null, '', location.pathname + location.search);
+    showPairToast(`Pairing failed: ${e.message}`, true);
+  }
 }
 
 const openModal = () => {
@@ -1823,8 +2085,31 @@ const openModal = () => {
   loadRuntimeConfig();
   loadWebConfig();
   showModalTab(modalTab);
+  if (modalTab === 'devices') loadDevices();
   $('settingsModal').showModal();
 };
+$('pairStart').onclick = startPairing;
+$('pairCopy').onclick = () => {
+  const url = $('pairUrl').textContent || '';
+  navigator.clipboard?.writeText(url);
+  $('pairCopy').textContent = 'Copied';
+  setTimeout(() => { $('pairCopy').textContent = 'Copy'; }, 1200);
+};
+
+// Mobile drawer: hamburger opens the sidebar, backdrop closes it.
+function closeSidebar() {
+  $('sidebar').classList.remove('open');
+  $('sidebarBackdrop').classList.remove('open');
+}
+$('menuBtn').onclick = () => {
+  $('sidebar').classList.toggle('open');
+  $('sidebarBackdrop').classList.toggle('open');
+};
+$('sidebarBackdrop').onclick = closeSidebar;
+// Tapping a conversation/action in the drawer closes it on mobile.
+$('sidebar').addEventListener('click', (e) => {
+  if (e.target.closest('.run-item, .nav-item, .new-btn')) closeSidebar();
+});
 $('openSettings').onclick = openModal;
 $('closeSettings').onclick = () => $('settingsModal').close();
 $('cancelSettings').onclick = () => $('settingsModal').close();
@@ -1856,15 +2141,19 @@ $('reasoningSelect').onchange = async () => {
   } catch (e) { $('cfgStatus').textContent = `Error: ${e.message}`; }
 };
 
-loadModelConfig();
-loadRuntimeConfig();
-loadWebConfig();
-loadRuns();
-refreshApprovals();
-renderTokenMeter();
-renderSidebar();
-renderThread();
-connectWs();
+// Complete a pairing link first (mobile arrives with `#pair=123456`), then
+// load the console with the newly stored device token.
+completePairFromHash().finally(() => {
+  loadModelConfig();
+  loadRuntimeConfig();
+  loadWebConfig();
+  loadRuns();
+  refreshApprovals();
+  renderTokenMeter();
+  renderSidebar();
+  renderThread();
+  connectWs();
+});
 // HTTP polling only kicks in when the WS mux is down; while it is open the
 // `sub-approvals` snapshot stream is the source of truth.
 setInterval(() => { if (!wsOpen()) refreshApprovals(); }, 4000);
