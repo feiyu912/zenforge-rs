@@ -1,0 +1,418 @@
+import Foundation
+import Observation
+
+/// Connected client for one `zf-server` instance: REST calls plus a
+/// self-healing multiplexed `/ws` stream.
+@MainActor
+@Observable
+public final class ZenForgeClient {
+    public let baseURL: URL
+    public let tokenStore: any TokenStore
+
+    public private(set) var wsConnected = false
+    public private(set) var isPaired = false
+    public var runs: [RunSummary] = []
+    public var approvals: [ApprovalRequest] = []
+    public private(set) var jobs: [JobRecord] = []
+    public var bots: [BotDefinition] = []
+    public var devices: [DeviceRecord] = []
+    public private(set) var liveStreams: [String: LiveRun] = [:]
+
+    @ObservationIgnored private var session: URLSession
+    @ObservationIgnored private var wsTask: URLSessionWebSocketTask?
+    @ObservationIgnored private var receiveTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private var subscribedRuns: [String: UInt64] = [:]
+    @ObservationIgnored private static let backoff: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(10)]
+
+    public struct LiveRun: Sendable, Equatable {
+        public var runId: String
+        public var events: [EventRecord] = []
+        public var assistantText: String = ""
+        public var images: [ArtifactImageRef] = []
+        public var isEOF: Bool = false
+    }
+
+    public init(baseURL: URL, tokenStore: any TokenStore, session: URLSession = .shared) {
+        self.baseURL = baseURL
+        self.tokenStore = tokenStore
+        self.session = session
+        self.isPaired = tokenStore.loadToken() != nil
+    }
+
+    public convenience init?(baseURLString: String, tokenStore: any TokenStore) {
+        guard let url = URL(string: baseURLString) else { return nil }
+        self.init(baseURL: url, tokenStore: tokenStore)
+    }
+
+    // MARK: - URLs
+
+    /// `ws://host/ws?token=...` (`wss://` for `https://`).
+    public func wsURL() -> URL? {
+        makeURL(path: "/ws", queryToken: true, webSocket: true)
+    }
+
+    /// `/artifacts/<id>` plus `?token=` when paired.
+    public func artifactURL(id: String) -> URL? {
+        makeURL(path: "/artifacts/{}", pathParam: id, queryToken: true)
+    }
+
+    private func makeURL(path: String, pathParam: String? = nil, queryToken: Bool = false, webSocket: Bool = false) -> URL? {
+        let resolvedPath = path.replacingOccurrences(of: "{}", with: pathParam ?? "")
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        var basePath = components.path
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        components.path = basePath + resolvedPath
+        if webSocket {
+            components.scheme = components.scheme == "https" ? "wss" : "ws"
+        }
+        components.queryItems = queryToken ? tokenQueryItems() : nil
+        return components.url
+    }
+
+    private func tokenQueryItems() -> [URLQueryItem]? {
+        guard let token = tokenStore.loadToken(), !token.isEmpty else { return nil }
+        return [URLQueryItem(name: "token", value: token)]
+    }
+
+    private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: (some Encodable)? = Optional<Never>.none) throws -> URLRequest {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw ZenForgeError.invalidURL(baseURL.absoluteString)
+        }
+        var basePath = components.path
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        components.path = basePath + path
+        components.queryItems = query.isEmpty ? nil : query
+        guard let url = components.url else { throw ZenForgeError.invalidURL(path) }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        if let token = tokenStore.loadToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(body)
+        }
+        return request
+    }
+
+    private func send<T: Decodable>(_ request: URLRequest, as type: T.Type) async throws -> T {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw ZenForgeError.transport(error.localizedDescription)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw ZenForgeError.httpStatus(status, text)
+        }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw ZenForgeError.decoding("\(T.self): \(error)")
+        }
+    }
+
+    /// For endpoints that answer `{"ok": true}` or similar — only the status matters.
+    private func sendOK(_ request: URLRequest) async throws {
+        _ = try await send(request, as: JSONValue.self)
+    }
+
+    private static func decodeID(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    // MARK: - Runs
+
+    public func listRuns() async throws -> [RunSummary] {
+        struct Wrapper: Decodable { let runs: [RunSummary] }
+        let wrapper = try await send(try request("GET", "/runs"), as: Wrapper.self)
+        runs = wrapper.runs
+        return wrapper.runs
+    }
+
+    public func createRun(prompt: String) async throws -> CreateRunResponse {
+        struct Body: Encodable { let prompt: String }
+        return try await send(try request("POST", "/runs", body: Body(prompt: prompt)), as: CreateRunResponse.self)
+    }
+
+    public func continueRun(runId: String, prompt: String) async throws -> CreateRunResponse {
+        struct Body: Encodable { let prompt: String }
+        return try await send(try request("POST", "/runs/\(Self.decodeID(runId))/messages", body: Body(prompt: prompt)), as: CreateRunResponse.self)
+    }
+
+    public func runHistory(runId: String) async throws -> RunHistory {
+        try await send(try request("GET", "/runs/\(Self.decodeID(runId))/history"), as: RunHistory.self)
+    }
+
+    public func cancelRun(runId: String) async throws {
+        try await sendOK(try request("POST", "/runs/\(Self.decodeID(runId))/cancel"))
+    }
+
+    // MARK: - Approvals
+
+    public func listApprovals() async throws -> [ApprovalRequest] {
+        struct Wrapper: Decodable { let approvals: [ApprovalRequest] }
+        let wrapper = try await send(try request("GET", "/approvals"), as: Wrapper.self)
+        approvals = wrapper.approvals
+        return wrapper.approvals
+    }
+
+    public func resolveApproval(id: String, decision: RunDecision, reason: String? = nil) async throws {
+        struct Body: Encodable {
+            let decision: String
+            let reason: String?
+        }
+        try await sendOK(try request("POST", "/approvals/\(Self.decodeID(id))", body: Body(decision: decision.rawValue, reason: reason)))
+        approvals.removeAll { $0.id == id }
+    }
+
+    // MARK: - Bots
+
+    public func listBots() async throws -> [BotDefinition] {
+        struct Wrapper: Decodable { let bots: [BotDefinition] }
+        let wrapper = try await send(try request("GET", "/bots"), as: Wrapper.self)
+        bots = wrapper.bots
+        return wrapper.bots
+    }
+
+    public func createBot(_ bot: CreateBotRequest) async throws -> BotDefinition {
+        let created = try await send(try request("POST", "/bots", body: bot), as: BotDefinition.self)
+        bots.removeAll { $0.id == created.id }
+        bots.append(created)
+        return created
+    }
+
+    public func toggleBot(id: String, enabled: Bool? = nil) async throws -> BotDefinition {
+        struct Body: Encodable { let enabled: Bool? }
+        let updated = try await send(try request("POST", "/bots/\(Self.decodeID(id))/toggle", body: Body(enabled: enabled)), as: BotDefinition.self)
+        if let index = bots.firstIndex(where: { $0.id == id }) { bots[index] = updated } else { bots.append(updated) }
+        return updated
+    }
+
+    public func triggerBot(id: String, prompt: String? = nil) async throws -> BotTriggerResponse {
+        struct Body: Encodable { let prompt: String? }
+        return try await send(try request("POST", "/bots/\(Self.decodeID(id))/trigger", body: Body(prompt: prompt)), as: BotTriggerResponse.self)
+    }
+
+    public func botActivity(id: String) async throws -> [BotActivity] {
+        struct Wrapper: Decodable { let activity: [BotActivity] }
+        return try await send(try request("GET", "/bots/\(Self.decodeID(id))/activity"), as: Wrapper.self).activity
+    }
+
+    // MARK: - Devices & Pairing
+
+    public func startPairing() async throws -> PairingStartResponse {
+        struct Empty: Encodable {}
+        return try await send(try request("POST", "/pairing/start", body: Empty()), as: PairingStartResponse.self)
+    }
+
+    public func completePairing(code: String, deviceName: String) async throws -> PairingCompleteResponse {
+        struct Body: Encodable {
+            let code: String
+            let device_name: String
+        }
+        let response = try await send(
+            try request("POST", "/pairing/complete", body: Body(code: code, device_name: deviceName)),
+            as: PairingCompleteResponse.self
+        )
+        try tokenStore.saveToken(response.token)
+        isPaired = true
+        return response
+    }
+
+    public func listDevices() async throws -> [DeviceRecord] {
+        struct Wrapper: Decodable { let devices: [DeviceRecord] }
+        let wrapper = try await send(try request("GET", "/devices"), as: Wrapper.self)
+        devices = wrapper.devices
+        return wrapper.devices
+    }
+
+    public func revokeDevice(id: String) async throws {
+        try await sendOK(try request("DELETE", "/devices/\(Self.decodeID(id))"))
+        devices.removeAll { $0.id == id }
+    }
+
+    public func signOut() throws {
+        try tokenStore.deleteToken()
+        isPaired = false
+        disconnect()
+    }
+
+    // MARK: - Config
+
+    public func modelConfig() async throws -> ModelConfigView {
+        try await send(try request("GET", "/config/model"), as: ModelConfigView.self)
+    }
+
+    public func webConfig() async throws -> WebConfigView {
+        try await send(try request("GET", "/config/web"), as: WebConfigView.self)
+    }
+
+    public func testWebSearch(query: String? = nil) async throws -> WebProbeResult {
+        struct Body: Encodable { let query: String? }
+        return try await send(try request("POST", "/config/web/test", body: Body(query: query)), as: WebProbeResult.self)
+    }
+
+    // MARK: - Live stream helpers
+
+    public func liveRun(_ runId: String) -> LiveRun? {
+        liveStreams["sub-run-\(runId)"]
+    }
+
+    /// True while the run has a live subscription and has not reached EOF.
+    public func isStreaming(_ runId: String) -> Bool {
+        guard let live = liveRun(runId) else { return false }
+        return !live.isEOF
+    }
+
+    /// Subscribes to `runId` and returns the persisted history in one call.
+    @discardableResult
+    public func openRun(_ runId: String) async throws -> RunHistory {
+        let history = try await runHistory(runId: runId)
+        subscribeRun(runId: runId, afterSeq: liveRun(runId)?.events.last?.seq)
+        return history
+    }
+
+    // MARK: - WebSocket
+
+    /// Opens the multiplexed socket, resubscribes known runs, and arrives at
+    /// `sub-approvals`/`sub-jobs`, reconnecting with 1s→2s→4s→10s backoff.
+    public func connect() {
+        guard reconnectTask == nil, wsTask == nil, let url = wsURL() else { return }
+        let task = session.webSocketTask(with: url)
+        wsTask = task
+        task.resume()
+        wsConnected = true
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop(task)
+        }
+    }
+
+    public func disconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        wsConnected = false
+        reconnectAttempt = 0
+    }
+
+    /// Subscribes to one run's event stream (deduped by subscription id).
+    public func subscribeRun(runId: String, afterSeq: UInt64? = nil) {
+        let id = "sub-run-\(runId)"
+        subscribedRuns[runId] = afterSeq ?? subscribedRuns[runId] ?? 0
+        liveStreams[id] = LiveRun(runId: runId)
+        sendFrame(.subscribe(id: id, stream: "run", runId: runId, afterSeq: afterSeq))
+    }
+
+    public func unsubscribeRun(runId: String) {
+        let id = "sub-run-\(runId)"
+        subscribedRuns.removeValue(forKey: runId)
+        liveStreams.removeValue(forKey: id)
+        sendFrame(.unsubscribe(id: id))
+    }
+
+    private func receiveLoop(_ task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let message = try await task.receive()
+                guard wsTask === task else { return }
+                switch message {
+                case .string(let text):
+                    await handleFrame(text)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) { await handleFrame(text) }
+                @unknown default:
+                    break
+                }
+            } catch {
+                guard wsTask === task else { return }
+                wsTask = nil
+                wsConnected = false
+                scheduleReconnect()
+                return
+            }
+        }
+    }
+
+    private func handleFrame(_ text: String) async {
+        guard let frame = try? WsServerFrame(jsonString: text) else { return }
+        switch frame {
+        case .ready(_, let streams):
+            wsConnected = true
+            reconnectAttempt = 0
+            if streams.contains("approvals") {
+                sendFrame(.subscribe(id: "sub-approvals", stream: "approvals"))
+            }
+            if streams.contains("jobs") {
+                sendFrame(.subscribe(id: "sub-jobs", stream: "jobs"))
+            }
+            for (runId, seq) in subscribedRuns {
+                sendFrame(.subscribe(id: "sub-run-\(runId)", stream: "run", runId: runId, afterSeq: seq))
+            }
+        case .event(let id, _, _, let record):
+            guard var live = liveStreams[id] else { return }
+            if !live.events.contains(where: { $0.seq == record.seq }) {
+                live.events.append(record)
+                if record.type == "model_delta" || record.type == "model_response" {
+                    if let chunk = record.raw["content"]?.stringValue, !chunk.isEmpty {
+                        live.assistantText += chunk
+                        live.images = parseArtifactImages(from: live.assistantText)
+                    }
+                }
+                if let output = record.raw["output"]?.stringValue, !output.isEmpty {
+                    for ref in parseArtifactImages(from: output) where !live.images.contains(ref) {
+                        live.images.append(ref)
+                    }
+                }
+            }
+            liveStreams[id] = live
+        case .snapshot(_, let stream, let data):
+            switch stream {
+            case "approvals":
+                if let decoded = try? data.decodeJSON([ApprovalRequest].self) { approvals = decoded }
+            case "jobs":
+                if let decoded = try? data.decodeJSON([JobRecord].self) { jobs = decoded }
+            default:
+                break
+            }
+        case .eof(let id, _):
+            if var live = liveStreams[id] {
+                live.isEOF = true
+                liveStreams[id] = live
+                subscribedRuns.removeValue(forKey: live.runId)
+            }
+            sendFrame(.unsubscribe(id: id))
+        case .ack, .pong, .error, .unknown:
+            break
+        }
+    }
+
+    private func sendFrame(_ frame: WsClientFrame) {
+        guard let wsTask, wsConnected else { return }
+        guard let data = try? JSONEncoder().encode(frame),
+              let text = String(data: data, encoding: .utf8) else { return }
+        wsTask.send(.string(text)) { _ in }
+    }
+
+    private func scheduleReconnect() {
+        guard reconnectTask == nil else { return }
+        let delay = Self.backoff[min(reconnectAttempt, Self.backoff.count - 1)]
+        reconnectAttempt += 1
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.reconnectTask = nil
+            self.connect()
+        }
+    }
+}

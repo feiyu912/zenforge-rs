@@ -1,0 +1,919 @@
+import Foundation
+
+// MARK: - Runs
+
+public struct RunSummary: Codable, Hashable, Sendable, Identifiable {
+    public let runId: String
+    public let title: String
+    public let status: String
+    public let seq: UInt64
+    public let turnCount: Int
+    public let workspace: String?
+    public let workspaceName: String?
+
+    public var id: String { runId }
+
+    public init(
+        runId: String,
+        title: String,
+        status: String,
+        seq: UInt64,
+        turnCount: Int,
+        workspace: String? = nil,
+        workspaceName: String? = nil
+    ) {
+        self.runId = runId
+        self.title = title
+        self.status = status
+        self.seq = seq
+        self.turnCount = turnCount
+        self.workspace = workspace
+        self.workspaceName = workspaceName
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case title
+        case status
+        case seq
+        case turnCount = "turn_count"
+        case workspace
+        case workspaceName = "workspace_name"
+    }
+}
+
+public struct HistoryMessage: Codable, Hashable, Sendable {
+    public let role: String
+    public let content: String
+
+    public init(role: String, content: String) {
+        self.role = role
+        self.content = content
+    }
+}
+
+public struct RunHistory: Codable, Hashable, Sendable {
+    public let runId: String
+    public let title: String
+    public let status: String
+    public let lastSeq: UInt64
+    public let turnCount: Int
+    public let workspace: String?
+    public let workspaceName: String?
+    public let messages: [HistoryMessage]
+
+    public init(
+        runId: String,
+        title: String,
+        status: String,
+        lastSeq: UInt64,
+        turnCount: Int,
+        workspace: String? = nil,
+        workspaceName: String? = nil,
+        messages: [HistoryMessage]
+    ) {
+        self.runId = runId
+        self.title = title
+        self.status = status
+        self.lastSeq = lastSeq
+        self.turnCount = turnCount
+        self.workspace = workspace
+        self.workspaceName = workspaceName
+        self.messages = messages
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case title
+        case status
+        case lastSeq = "last_seq"
+        case turnCount = "turn_count"
+        case workspace
+        case workspaceName = "workspace_name"
+        case messages
+    }
+}
+
+public struct CreateRunResponse: Codable, Hashable, Sendable {
+    public let runId: String
+    public let content: String?
+    public let jobId: String?
+
+    public init(runId: String, content: String? = nil, jobId: String? = nil) {
+        self.runId = runId
+        self.content = content
+        self.jobId = jobId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case content
+        case jobId = "job_id"
+    }
+}
+
+public enum RunDecision: String, Codable, Sendable {
+    case approved
+    case approvedForSession = "approved_for_session"
+    case denied
+}
+
+// MARK: - Events
+
+/// Flat event record as emitted by `zf-server` (`{seq, ts, type, ...}`).
+/// Typed payload accessors mirror the `zf_core::Event` variants.
+public struct EventRecord: Codable, Hashable, Sendable {
+    public let seq: UInt64
+    public let ts: String
+    public let type: String
+    public let raw: JSONValue
+
+    public init(seq: UInt64, ts: String, type: String, raw: JSONValue) {
+        self.seq = seq
+        self.ts = ts
+        self.type = type
+        self.raw = raw
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try container.decode(UInt64.self, forKey: .seq)
+        ts = try container.decode(String.self, forKey: .ts)
+        type = try container.decode(String.self, forKey: .type)
+        raw = try JSONValue(from: decoder)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(seq, forKey: .seq)
+        try container.encode(ts, forKey: .ts)
+        try container.encode(type, forKey: .type)
+        try raw.encode(to: encoder)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case seq, ts, type
+    }
+
+    public var content: String? { raw["content"]?.stringValue }
+    public var delta: String? { raw["content"]?.stringValue }
+    public var output: String? { raw["output"]?.stringValue }
+    public var error: String? { raw["error"]?.stringValue }
+    public var toolName: String? { raw["name"]?.stringValue }
+    public var callId: String? { raw["call_id"]?.stringValue }
+    public var isError: Bool { raw["is_error"]?.boolValue ?? false }
+
+    public var isTerminal: Bool {
+        type == "run_completed" || type == "run_failed" || type == "run_cancelled"
+    }
+}
+
+// MARK: - Approvals
+
+public struct ApprovalRequest: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let runId: String
+    public let kind: JSONValue
+    public let reason: String
+    public let createdAt: String
+
+    public init(id: String, runId: String, kind: JSONValue, reason: String, createdAt: String) {
+        self.id = id
+        self.runId = runId
+        self.kind = kind
+        self.reason = reason
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case runId = "run_id"
+        case kind
+        case reason
+        case createdAt = "created_at"
+    }
+
+    public var kindType: String { kind["type"]?.stringValue ?? "" }
+}
+
+// MARK: - Bots
+
+public struct BotDefinition: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let instructions: String
+    public let memoryNamespace: String
+    public let workspace: String?
+    public let scheduleSpec: String?
+    public let timezone: String
+    public let maxTokens: UInt64?
+    public let maxToolCalls: Int?
+    public let maxWallTimeSecs: UInt64?
+    public let allowOverlap: Bool
+    public let enabled: Bool
+    public let createdAt: String
+    public let updatedAt: String
+
+    public init(
+        id: String,
+        name: String,
+        description: String = "",
+        instructions: String = "",
+        memoryNamespace: String = "",
+        workspace: String? = nil,
+        scheduleSpec: String? = nil,
+        timezone: String = "UTC",
+        maxTokens: UInt64? = nil,
+        maxToolCalls: Int? = nil,
+        maxWallTimeSecs: UInt64? = nil,
+        allowOverlap: Bool = false,
+        enabled: Bool = true,
+        createdAt: String = "",
+        updatedAt: String = ""
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.instructions = instructions
+        self.memoryNamespace = memoryNamespace
+        self.workspace = workspace
+        self.scheduleSpec = scheduleSpec
+        self.timezone = timezone
+        self.maxTokens = maxTokens
+        self.maxToolCalls = maxToolCalls
+        self.maxWallTimeSecs = maxWallTimeSecs
+        self.allowOverlap = allowOverlap
+        self.enabled = enabled
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, instructions
+        case memoryNamespace = "memory_namespace"
+        case workspace
+        case scheduleSpec = "schedule_spec"
+        case timezone
+        case maxTokens = "max_tokens"
+        case maxToolCalls = "max_tool_calls"
+        case maxWallTimeSecs = "max_wall_time_secs"
+        case allowOverlap = "allow_overlap"
+        case enabled
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+        memoryNamespace = try c.decodeIfPresent(String.self, forKey: .memoryNamespace) ?? id
+        workspace = try c.decodeIfPresent(String.self, forKey: .workspace)
+        scheduleSpec = try c.decodeIfPresent(String.self, forKey: .scheduleSpec)
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? "UTC"
+        maxTokens = try c.decodeIfPresent(UInt64.self, forKey: .maxTokens)
+        maxToolCalls = try c.decodeIfPresent(Int.self, forKey: .maxToolCalls)
+        maxWallTimeSecs = try c.decodeIfPresent(UInt64.self, forKey: .maxWallTimeSecs)
+        allowOverlap = try c.decodeIfPresent(Bool.self, forKey: .allowOverlap) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+    }
+}
+
+public struct CreateBotRequest: Codable, Hashable, Sendable {
+    public var name: String
+    public var description: String
+    public var instructions: String
+    public var memoryNamespace: String?
+    public var workspace: String?
+    public var scheduleSpec: String?
+    public var timezone: String?
+    public var enabled: Bool?
+
+    public init(
+        name: String,
+        description: String = "",
+        instructions: String = "",
+        memoryNamespace: String? = nil,
+        workspace: String? = nil,
+        scheduleSpec: String? = nil,
+        timezone: String? = nil,
+        enabled: Bool? = nil
+    ) {
+        self.name = name
+        self.description = description
+        self.instructions = instructions
+        self.memoryNamespace = memoryNamespace
+        self.workspace = workspace
+        self.scheduleSpec = scheduleSpec
+        self.timezone = timezone
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, instructions
+        case memoryNamespace = "memory_namespace"
+        case workspace
+        case scheduleSpec = "schedule_spec"
+        case timezone
+        case enabled
+    }
+}
+
+public struct BotActivity: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let botId: String
+    public let runId: String?
+    public let trigger: String
+    public let status: String
+    public let startedAt: String
+    public let finishedAt: String?
+    public let summary: String?
+    public let error: String?
+
+    public init(
+        id: String,
+        botId: String,
+        runId: String? = nil,
+        trigger: String,
+        status: String,
+        startedAt: String,
+        finishedAt: String? = nil,
+        summary: String? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.botId = botId
+        self.runId = runId
+        self.trigger = trigger
+        self.status = status
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.summary = summary
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case botId = "bot_id"
+        case runId = "run_id"
+        case trigger, status
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case summary, error
+    }
+}
+
+public struct BotTriggerResponse: Codable, Hashable, Sendable {
+    public let runId: String?
+    public let activity: BotActivity?
+
+    public init(runId: String? = nil, activity: BotActivity? = nil) {
+        self.runId = runId
+        self.activity = activity
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case activity
+    }
+}
+
+// MARK: - Artifacts
+
+public struct ArtifactMeta: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let sha256: String
+    public let mimeType: String
+    public let filename: String
+    public let sizeBytes: UInt64
+    public let runId: String?
+    public let createdAt: String
+
+    public init(
+        id: String,
+        sha256: String,
+        mimeType: String,
+        filename: String,
+        sizeBytes: UInt64,
+        runId: String? = nil,
+        createdAt: String
+    ) {
+        self.id = id
+        self.sha256 = sha256
+        self.mimeType = mimeType
+        self.filename = filename
+        self.sizeBytes = sizeBytes
+        self.runId = runId
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, sha256
+        case mimeType = "mime_type"
+        case filename
+        case sizeBytes = "size_bytes"
+        case runId = "run_id"
+        case createdAt = "created_at"
+    }
+}
+
+/// Inline reference parsed from a tool result: `[artifact:image id=... url=/artifacts/<id> mime=... bytes=...]`.
+public struct ArtifactImageRef: Hashable, Sendable, Identifiable {
+    public let id: String
+    public let url: String
+    public let mime: String
+    public let bytes: UInt64
+
+    public init(id: String, url: String, mime: String, bytes: UInt64) {
+        self.id = id
+        self.url = url
+        self.mime = mime
+        self.bytes = bytes
+    }
+}
+
+/// Extracts every `[artifact:image ...]` marker from free text (tool output, streamed deltas).
+public func parseArtifactImages(from text: String) -> [ArtifactImageRef] {
+    parseArtifactImageRefs(text)
+}
+
+private func parseArtifactImageRefs(_ text: String) -> [ArtifactImageRef] {
+    let pattern = #"\[artifact:image\s+([^\]]*)\]"#
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+    let ns = text as NSString
+    var refs: [ArtifactImageRef] = []
+    for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+        guard match.numberOfRanges > 1 else { continue }
+        let attrs = ns.substring(with: match.range(at: 1))
+        guard let id = artifactAttr(attrs, "id") else { continue }
+        let url = artifactAttr(attrs, "url") ?? "/artifacts/\(id)"
+        let mime = artifactAttr(attrs, "mime") ?? "image/*"
+        let bytes = artifactAttr(attrs, "bytes").flatMap(UInt64.init) ?? 0
+        refs.append(ArtifactImageRef(id: id, url: url, mime: mime, bytes: bytes))
+    }
+    return refs
+}
+
+public extension String {
+    func parseArtifactImages() -> [ArtifactImageRef] {
+        parseArtifactImageRefs(self)
+    }
+}
+
+private func artifactAttr(_ attrs: String, _ key: String) -> String? {
+    guard let regex = try? NSRegularExpression(pattern: "\(key)=([^\\s\\]]+)") else { return nil }
+    let ns = attrs as NSString
+    guard let match = regex.firstMatch(in: attrs, range: NSRange(location: 0, length: ns.length)),
+          match.numberOfRanges > 1 else { return nil }
+    return ns.substring(with: match.range(at: 1))
+}
+
+// MARK: - Devices & Pairing
+
+public struct DeviceRecord: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let createdAt: String
+
+    public init(id: String, name: String, createdAt: String) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case createdAt = "created_at"
+    }
+}
+
+public struct PairingStartResponse: Codable, Hashable, Sendable {
+    public let code: String
+    public let expiresAt: String
+    public let pairPath: String
+
+    public init(code: String, expiresAt: String, pairPath: String) {
+        self.code = code
+        self.expiresAt = expiresAt
+        self.pairPath = pairPath
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case expiresAt = "expires_at"
+        case pairPath = "pair_path"
+    }
+}
+
+public struct PairingCompleteResponse: Codable, Hashable, Sendable {
+    public let device: DeviceRecord
+    public let token: String
+
+    public init(device: DeviceRecord, token: String) {
+        self.device = device
+        self.token = token
+    }
+}
+
+// MARK: - Config
+
+public struct ModelConfigView: Codable, Hashable, Sendable {
+    public let provider: String
+    public let baseUrl: String
+    public let model: String
+    public let apiKeySet: Bool
+    public let activeProfile: String
+    public let reasoningEffort: String
+
+    public init(
+        provider: String,
+        baseUrl: String,
+        model: String,
+        apiKeySet: Bool,
+        activeProfile: String = "",
+        reasoningEffort: String = ""
+    ) {
+        self.provider = provider
+        self.baseUrl = baseUrl
+        self.model = model
+        self.apiKeySet = apiKeySet
+        self.activeProfile = activeProfile
+        self.reasoningEffort = reasoningEffort
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case baseUrl = "base_url"
+        case model
+        case apiKeySet = "api_key_set"
+        case activeProfile = "active_profile"
+        case reasoningEffort = "reasoning_effort"
+    }
+}
+
+public struct WebConfigView: Codable, Hashable, Sendable {
+    public let searxngUrl: String
+    public let jinaFallback: Bool
+    public let rrfMerge: Bool
+    public let exaApiKeySet: Bool
+    public let tavilyApiKeySet: Bool
+    public let braveApiKeySet: Bool
+
+    public init(
+        searxngUrl: String,
+        jinaFallback: Bool,
+        rrfMerge: Bool,
+        exaApiKeySet: Bool,
+        tavilyApiKeySet: Bool,
+        braveApiKeySet: Bool
+    ) {
+        self.searxngUrl = searxngUrl
+        self.jinaFallback = jinaFallback
+        self.rrfMerge = rrfMerge
+        self.exaApiKeySet = exaApiKeySet
+        self.tavilyApiKeySet = tavilyApiKeySet
+        self.braveApiKeySet = braveApiKeySet
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case searxngUrl = "searxng_url"
+        case jinaFallback = "jina_fallback"
+        case rrfMerge = "rrf_merge"
+        case exaApiKeySet = "exa_api_key_set"
+        case tavilyApiKeySet = "tavily_api_key_set"
+        case braveApiKeySet = "brave_api_key_set"
+    }
+}
+
+public struct WebProbeResult: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let hits: Int
+    public let provider: String
+    public let providers: [String]
+    public let cached: Bool
+    public let latencyMs: UInt64
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        hits: Int = 0,
+        provider: String = "",
+        providers: [String] = [],
+        cached: Bool = false,
+        latencyMs: UInt64 = 0,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.hits = hits
+        self.provider = provider
+        self.providers = providers
+        self.cached = cached
+        self.latencyMs = latencyMs
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, hits, provider, providers, cached
+        case latencyMs = "latency_ms"
+        case error
+    }
+}
+
+public struct JobRecord: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let status: JSONValue
+    public let createdAt: String
+    public let startedAt: String?
+    public let finishedAt: String?
+    public let output: String?
+    public let error: String?
+
+    public init(
+        id: String,
+        name: String,
+        status: JSONValue,
+        createdAt: String,
+        startedAt: String? = nil,
+        finishedAt: String? = nil,
+        output: String? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.status = status
+        self.createdAt = createdAt
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.output = output
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, status
+        case createdAt = "created_at"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case output, error
+    }
+}
+
+// MARK: - WebSocket frames
+
+/// Server-to-client frames on `/ws` (`zenforge-ws-mux/1`).
+public enum WsServerFrame: Hashable, Sendable {
+    case ready(protocolVersion: String, streams: [String])
+    /// One streamed event record (`stream == "run"`).
+    case event(id: String, stream: String, runId: String?, record: EventRecord)
+    /// Latest snapshot of `approvals` or `jobs`.
+    case snapshot(id: String, stream: String, data: JSONValue)
+    /// End of a run stream once the run reached a terminal event.
+    case eof(id: String, stream: String)
+    /// Command acknowledgment (`resolve_approval`, `cancel_run`).
+    case ack(action: String, ok: Bool, error: String?)
+    case pong
+    case error(id: String?, message: String)
+    case unknown(op: String)
+
+    public init(jsonData: Data) throws {
+        let value = try JSONDecoder().decode(JSONValue.self, from: jsonData)
+        self = try Self.decode(fromValue: value)
+    }
+
+    public init(jsonString: String) throws {
+        guard let data = jsonString.data(using: .utf8) else { throw ZenForgeError.invalidURL(jsonString) }
+        try self.init(jsonData: data)
+    }
+
+    public static func decode(fromValue value: JSONValue) throws -> WsServerFrame {
+        let op = value["op"]?.stringValue ?? ""
+        switch op {
+        case "ready":
+            let streamValues = value["streams"]?.arrayValue ?? []
+            return .ready(
+                protocolVersion: value["protocol"]?.stringValue ?? "",
+                streams: streamValues.compactMap(\.stringValue)
+            )
+        case "event":
+            let data = value["data"] ?? .null
+            let record = try data.decodeJSON(EventRecord.self)
+            return .event(
+                id: value["id"]?.stringValue ?? "",
+                stream: value["stream"]?.stringValue ?? "run",
+                runId: value["run_id"]?.stringValue,
+                record: record
+            )
+        case "snapshot":
+            return .snapshot(
+                id: value["id"]?.stringValue ?? "",
+                stream: value["stream"]?.stringValue ?? "",
+                data: value["data"] ?? .null
+            )
+        case "eof":
+            return .eof(
+                id: value["id"]?.stringValue ?? "",
+                stream: value["stream"]?.stringValue ?? "run"
+            )
+        case "ack":
+            return .ack(
+                action: value["action"]?.stringValue ?? "",
+                ok: value["ok"]?.boolValue ?? false,
+                error: value["error"]?.stringValue
+            )
+        case "pong":
+            return .pong
+        case "error":
+            return .error(
+                id: value["id"]?.stringValue,
+                message: value["message"]?.stringValue ?? ""
+            )
+        default:
+            return .unknown(op: op)
+        }
+    }
+}
+
+/// Client-to-server frames on `/ws`.
+public struct WsClientFrame: Codable, Hashable, Sendable {
+    public var op: String
+    public var id: String?
+    public var stream: String?
+    public var runId: String?
+    public var approvalId: String?
+    public var decision: String?
+    public var reason: String?
+    public var afterSeq: UInt64?
+
+    public init(
+        op: String,
+        id: String? = nil,
+        stream: String? = nil,
+        runId: String? = nil,
+        approvalId: String? = nil,
+        decision: String? = nil,
+        reason: String? = nil,
+        afterSeq: UInt64? = nil
+    ) {
+        self.op = op
+        self.id = id
+        self.stream = stream
+        self.runId = runId
+        self.approvalId = approvalId
+        self.decision = decision
+        self.reason = reason
+        self.afterSeq = afterSeq
+    }
+
+    public static func subscribe(id: String, stream: String, runId: String? = nil, afterSeq: UInt64? = nil) -> WsClientFrame {
+        WsClientFrame(op: "subscribe", id: id, stream: stream, runId: runId, afterSeq: afterSeq)
+    }
+
+    public static func unsubscribe(id: String) -> WsClientFrame {
+        WsClientFrame(op: "unsubscribe", id: id)
+    }
+
+    public static func cancelRun(runId: String) -> WsClientFrame {
+        WsClientFrame(op: "cancel_run", runId: runId)
+    }
+
+    public static func resolveApproval(approvalId: String, decision: RunDecision, reason: String? = nil) -> WsClientFrame {
+        WsClientFrame(op: "resolve_approval", approvalId: approvalId, decision: decision.rawValue, reason: reason)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case op, id, stream
+        case runId = "run_id"
+        case approvalId = "approval_id"
+        case decision, reason
+        case afterSeq = "after_seq"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(op, forKey: .op)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encodeIfPresent(stream, forKey: .stream)
+        try c.encodeIfPresent(runId, forKey: .runId)
+        try c.encodeIfPresent(approvalId, forKey: .approvalId)
+        try c.encodeIfPresent(decision, forKey: .decision)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(afterSeq, forKey: .afterSeq)
+    }
+}
+
+// MARK: - Errors
+
+public enum ZenForgeError: Error, LocalizedError, Sendable {
+    case invalidURL(String)
+    case httpStatus(Int, String)
+    case decoding(String)
+    case transport(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let s): return "Invalid URL: \(s)"
+        case .httpStatus(let code, let body): return "HTTP \(code): \(body)"
+        case .decoding(let message): return "Decode error: \(message)"
+        case .transport(let message): return "Transport error: \(message)"
+        }
+    }
+}
+
+// MARK: - JSONValue
+
+/// Minimal heterogeneous JSON value so DTOs can keep unknown/typed payloads
+/// (`kind`, `status`, `data`) while remaining `Codable`, `Hashable`, `Sendable`.
+public enum JSONValue: Codable, Hashable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int64.self) {
+            self = .int(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([JSONValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: JSONValue].self) {
+            self = .object(value)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "unsupported JSON value")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null: try container.encodeNil()
+        case .bool(let value): try container.encode(value)
+        case .int(let value): try container.encode(value)
+        case .double(let value): try container.encode(value)
+        case .string(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .object(let value): try container.encode(value)
+        }
+    }
+
+    public subscript(key: String) -> JSONValue? {
+        guard case .object(let object) = self else { return nil }
+        return object[key]
+    }
+
+    public var stringValue: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let value) = self { return value }
+        return nil
+    }
+
+    public var intValue: Int64? {
+        switch self {
+        case .int(let value): return value
+        case .double(let value): return Int64(value)
+        default: return nil
+        }
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case .double(let value): return value
+        case .int(let value): return Double(value)
+        default: return nil
+        }
+    }
+
+    public var arrayValue: [JSONValue]? {
+        if case .array(let value) = self { return value }
+        return nil
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let value) = self { return value }
+        return nil
+    }
+
+    public func decodeJSON<T: Decodable>(_ type: T.Type) throws -> T {
+        let data = try JSONEncoder().encode(self)
+        return try JSONDecoder().decode(type, from: data)
+    }
+}
