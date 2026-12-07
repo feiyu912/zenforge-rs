@@ -41,9 +41,10 @@ use zf_memory::FileStore as MemoryFileStore;
 use zf_memory::Store as MemoryStoreTrait;
 use zf_runtime::Runner;
 use zf_schedule::File as ScheduleFile;
-use zf_store::{CheckpointStore, JsonlEventLog, MemoryCheckpointStore};
+use zf_store::{CheckpointStore, JsonlEventLog, LocalArtifactStore, MemoryCheckpointStore};
 use zf_wire::StreamCursor;
 
+pub mod artifacts;
 pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
@@ -121,6 +122,8 @@ pub struct AppState {
     /// Web retrieval configuration backing `/config/web`; `None` answers
     /// `404`.
     pub web_config: Option<web_config::WebConfigManager>,
+    /// Local artifact store backing `/artifacts`; `None` answers `404`.
+    pub artifacts: Option<Arc<LocalArtifactStore>>,
     /// Durable `run_id -> workspace_root` bindings grouping `GET /runs` by
     /// workspace. The default in-memory store keeps `/runs` working
     /// unconfigured.
@@ -166,6 +169,7 @@ impl AppState {
             checkpoints: Arc::new(MemoryCheckpointStore::default()),
             runtime_config: None,
             web_config: None,
+            artifacts: None,
             session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -214,6 +218,12 @@ impl AppState {
     /// Wires the web retrieval configuration manager behind `/config/web`.
     pub fn with_web_config(mut self, web_config: web_config::WebConfigManager) -> Self {
         self.web_config = Some(web_config);
+        self
+    }
+
+    /// Wires the local artifact store behind `/artifacts`.
+    pub fn with_artifacts(mut self, artifacts: Arc<LocalArtifactStore>) -> Self {
+        self.artifacts = Some(artifacts);
         self
     }
 
@@ -292,6 +302,16 @@ pub fn build_router(state: AppState) -> Router {
             get(web_config::get_web_config).post(web_config::set_web_config),
         )
         .route("/config/web/test", post(web_config::test_web_config))
+        .route(
+            "/artifacts",
+            post(artifacts::upload_artifact)
+                .get(artifacts::list_artifacts)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    artifacts::UPLOAD_BODY_LIMIT,
+                )),
+        )
+        .route("/artifacts/{id}", get(artifacts::get_artifact))
+        .route("/artifacts/{id}/meta", get(artifacts::get_artifact_meta))
         .route("/ws", get(ws_mux::handle))
         .route("/api/remote.mux", get(ws_mux::handle))
         .with_state(state)

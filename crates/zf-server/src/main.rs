@@ -567,6 +567,10 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_schedule::File::open(args.data_dir.join("schedules.jsonl"))
             .map_err(|error| std::io::Error::other(format!("open schedule store: {error}")))?,
     ));
+    let artifacts = Arc::new(
+        zf_store::LocalArtifactStore::open(args.data_dir.join("artifacts"))
+            .map_err(|error| std::io::Error::other(format!("open artifact store: {error}")))?,
+    );
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
@@ -579,6 +583,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_model_config(model_config)
     .with_runtime_config(runtime_config_manager)
     .with_web_config(web_config)
+    .with_artifacts(artifacts)
     .with_session_meta(session_meta)
     .with_checkpoints(checkpoints))
 }
