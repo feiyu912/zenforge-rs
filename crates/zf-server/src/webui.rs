@@ -126,6 +126,14 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2);
     padding: 3px 9px; border-radius: 99px; background: var(--surface); border: 1px solid var(--border);
   }
+  .cu-pill {
+    display: none; align-items: center; gap: 6px; font-size: 11px; color: #fff; cursor: pointer;
+    padding: 3px 10px; border-radius: 99px; border: 1px solid var(--err);
+    background: rgba(239, 68, 68, 0.18); transition: background .12s;
+  }
+  .cu-pill:hover { background: rgba(239, 68, 68, 0.32); }
+  .cu-pill.resume { border-color: var(--ok); background: rgba(34, 197, 94, 0.16); }
+  .cu-pill.resume:hover { background: rgba(34, 197, 94, 0.3); }
   .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); }
   .live-dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
   .icon-btn {
@@ -586,6 +594,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           <span class="ctx-bar" id="ctxBar"><span id="ctxFill"></span></span>
         </span>
         <span class="live-pill"><span class="live-dot" id="liveDot"></span><span id="liveLabel">Idle</span></span>
+        <button class="cu-pill" id="cuPill" title="Desktop computer-use kill switch">Stop Desktop</button>
         <button class="icon-btn" id="toggleDrawer" title="Toggle Inspector">&#9783;</button>
       </div>
     </header>
@@ -2289,12 +2298,44 @@ $('reasoningSelect').onchange = async () => {
   } catch (e) { $('cfgStatus').textContent = `Error: ${e.message}`; }
 };
 
+// Desktop computer-use kill switch: shown only when the server enables it.
+let computerUseState = { enabled: false, killed: false };
+function renderComputerUsePill() {
+  const pill = $('cuPill');
+  if (!pill) return;
+  if (!computerUseState.enabled) { pill.style.display = 'none'; return; }
+  pill.style.display = 'inline-flex';
+  const stopped = !!computerUseState.killed;
+  pill.textContent = stopped ? 'Resume Desktop' : 'Stop Desktop';
+  pill.classList.toggle('resume', stopped);
+  pill.title = stopped
+    ? 'Desktop computer-use is stopped — click to resume'
+    : 'Click to stop all desktop computer-use tools immediately';
+}
+async function loadComputerUseStatus() {
+  try {
+    const d = await api('/computer/status');
+    computerUseState = { enabled: !!d.enabled, killed: !!d.killed };
+  } catch { computerUseState = { enabled: false, killed: false }; }
+  renderComputerUsePill();
+}
+async function toggleComputerUse() {
+  const target = computerUseState.killed ? '/computer/resume' : '/computer/kill';
+  try {
+    const d = await api(target, { method: 'POST' });
+    computerUseState = { enabled: d.enabled !== undefined ? !!d.enabled : computerUseState.enabled, killed: !!d.killed };
+  } catch (e) { console.error('computer-use toggle failed', e); }
+  renderComputerUsePill();
+}
+$('cuPill').onclick = toggleComputerUse;
+
 // Complete a pairing link first (mobile arrives with `#pair=123456`), then
 // load the console with the newly stored device token.
 completePairFromHash().finally(() => {
   loadModelConfig();
   loadRuntimeConfig();
   loadWebConfig();
+  loadComputerUseStatus();
   loadRuns();
   refreshApprovals();
   renderTokenMeter();

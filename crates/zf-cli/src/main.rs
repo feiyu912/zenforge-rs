@@ -276,6 +276,37 @@ enum Commands {
         #[arg(long)]
         no_sandbox: bool,
     },
+    /// Serve the Agent Client Protocol (newline-delimited JSON-RPC 2.0) on
+    /// stdio so an editor client can drive zenforge-rs as an ACP agent
+    Acp {
+        /// Data directory (sessions under <data-dir>/sessions, checkpoints in <data-dir>/zenforge.db)
+        #[arg(long, default_value = ".zenforge-rs")]
+        data_dir: PathBuf,
+        /// Maximum loop steps per prompt
+        #[arg(long, default_value_t = 16)]
+        max_steps: u32,
+        /// Model provider to call (real providers read their *_API_KEY and
+        /// *_MODEL environment variables)
+        #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
+        provider: ProviderName,
+        /// Policy rule file consulted before every tool call
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Approve every approval request automatically
+        #[arg(long)]
+        approve_auto: bool,
+        /// Run shell commands without a sandbox backend (debugging only)
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Skills directory; the rendered SKILL.md block joins the system
+        /// message of each prompt this server drives
+        #[arg(long)]
+        skills: Option<PathBuf>,
+        /// Drive every model call through the streamed path, recording one
+        /// `model_delta` event per chunk
+        #[arg(long)]
+        streaming: bool,
+    },
 }
 
 #[tokio::main]
@@ -559,6 +590,27 @@ async fn main() -> anyhow::Result<()> {
             let outcome = zf_cli::rewind_run(&runner, &store, &run_id, seq).await?;
             println!("source: {run_id}@{seq}");
             print_outcome(&outcome, &event_log).await?;
+        }
+        Commands::Acp {
+            data_dir,
+            max_steps,
+            provider,
+            policy,
+            approve_auto,
+            no_sandbox,
+            skills,
+            streaming,
+        } => {
+            let workspace = std::env::current_dir()?;
+            let model = build_model(provider)?;
+            let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let context = build_context(&data_dir, &workspace, max_steps)?;
+            let tools = builtin_registry_at(&workspace, !no_sandbox)?;
+            let (runner, _event_log) =
+                assemble_runner(model, tools, context, gates, skills.as_deref(), streaming)?;
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdout = tokio::io::stdout();
+            zf_cli::acp::serve(Arc::new(runner), stdin, stdout).await?;
         }
     }
     Ok(())
