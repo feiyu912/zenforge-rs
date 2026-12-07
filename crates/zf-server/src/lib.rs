@@ -45,6 +45,7 @@ use zf_store::{CheckpointStore, JsonlEventLog, LocalArtifactStore, MemoryCheckpo
 use zf_wire::StreamCursor;
 
 pub mod artifacts;
+pub mod auth;
 pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
@@ -54,6 +55,7 @@ pub mod web_config;
 mod webui;
 pub mod ws_mux;
 
+pub use auth::DeviceStore;
 pub use cycling_model::CyclingFakeModel;
 pub use model_config::{
     ModelConfig, ModelConfigManager, ModelProfile, OPENCODE_BASE_URL, OPENCODE_MODEL, ProviderKind,
@@ -104,6 +106,12 @@ pub struct AppState {
     /// Background runs are handed to this manager when it is present, which
     /// makes them observable through `GET /jobs`.
     pub jobs: Option<Arc<JobManager>>,
+    /// Paired devices and pairing codes backing the auth gate and
+    /// `/pairing/*` + `/devices` routes.
+    pub devices: DeviceStore,
+    /// When `true`, every non-exempt request needs a valid device token even
+    /// from loopback; `--require-auth` turns this on.
+    pub require_auth: bool,
     /// Backing store for the goal endpoints; `None` answers `404`.
     pub goals: Option<Arc<dyn GoalStore>>,
     /// Durable schedules backing `/schedules`; `None` answers `404`.
@@ -162,6 +170,8 @@ impl AppState {
             event_log,
             approvals,
             jobs,
+            devices: DeviceStore::in_memory(),
+            require_auth: false,
             goals,
             schedules: None,
             memories: None,
@@ -179,6 +189,20 @@ impl AppState {
     /// `/runs/{id}/history`.
     pub fn with_checkpoints(mut self, checkpoints: Arc<dyn CheckpointStore>) -> Self {
         self.checkpoints = checkpoints;
+        self
+    }
+
+    /// Wires the durable device/pairing store behind the auth gate and the
+    /// `/pairing/*` + `/devices` routes.
+    pub fn with_devices(mut self, devices: DeviceStore) -> Self {
+        self.devices = devices;
+        self
+    }
+
+    /// Requires a valid device token on every non-exempt request, including
+    /// loopback ones.
+    pub fn with_auth(mut self, require_auth: bool) -> Self {
+        self.require_auth = require_auth;
         self
     }
 
@@ -271,7 +295,7 @@ impl AppState {
 
 /// Builds the axum router for the given state.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(webui::index))
         .route("/health", get(health))
         .route("/runs", post(create_run).get(sessions::list))
@@ -313,14 +337,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/artifacts/{id}", get(artifacts::get_artifact))
         .route("/artifacts/{id}/meta", get(artifacts::get_artifact_meta))
         .route("/ws", get(ws_mux::handle))
-        .route("/api/remote.mux", get(ws_mux::handle))
-        .with_state(state)
+        .route("/api/remote.mux", get(ws_mux::handle));
+    auth::layer(state.clone(), router).with_state(state)
 }
 
 /// Serves the HTTP API on `addr` until the process is stopped.
 pub async fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, build_router(state)).await
+    axum::serve(
+        listener,
+        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 async fn health() -> Json<serde_json::Value> {
