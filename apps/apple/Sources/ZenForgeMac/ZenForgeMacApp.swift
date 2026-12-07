@@ -1,0 +1,34 @@
+import SwiftUI
+import ZenForgeKit
+import ZenForgeKitUI
+
+let sharedTokenStore = KeychainTokenStore()
+
+@MainActor
+private func makeInitialClient() -> ZenForgeClient {
+    ServerSettings.makeClient(ServerSettings.resolvedURLString(), tokenStore: sharedTokenStore)
+        ?? ZenForgeClient(baseURL: URL(string: ServerSettings.defaultURL)!, tokenStore: sharedTokenStore)
+}
+
+@main
+struct ZenForgeMacApp: App {
+    @State private var client = makeInitialClient()
+
+    var body: some Scene {
+        WindowGroup("ZenForge") {
+            MacRootView(client: client)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 980, minHeight: 640)
+                .task { await initialConnect() }
+        }
+        .windowToolbarStyle(.unifiedCompact)
+    }
+
+    private func initialConnect() async {
+        client.connect()
+        _ = try? await client.listApprovals()
+        _ = try? await client.listRuns()
+        _ = try? await client.listBots()
+        _ = try? await client.listDevices()
+    }
+}
