@@ -47,6 +47,7 @@ use zf_wire::StreamCursor;
 pub mod artifacts;
 pub mod auth;
 pub mod bots;
+pub mod computer_use;
 pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
@@ -135,6 +136,9 @@ pub struct AppState {
     pub artifacts: Option<Arc<LocalArtifactStore>>,
     /// Bot/personal-agent supervisor backing `/bots`; `None` answers `404`.
     pub bots: Option<Arc<bots::BotSupervisor>>,
+    /// Desktop computer-use kill switch backing `/computer/*` and the
+    /// `desktop_screenshot` / `desktop_action` tools; defaults to disabled.
+    pub computer_use: Arc<computer_use::ComputerUseController>,
     /// Durable `run_id -> workspace_root` bindings grouping `GET /runs` by
     /// workspace. The default in-memory store keeps `/runs` working
     /// unconfigured.
@@ -184,6 +188,7 @@ impl AppState {
             web_config: None,
             artifacts: None,
             bots: None,
+            computer_use: Arc::new(computer_use::ComputerUseController::new(false)),
             session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -258,6 +263,16 @@ impl AppState {
     /// Wires the bot/personal-agent supervisor behind `/bots`.
     pub fn with_bots(mut self, bots: Arc<bots::BotSupervisor>) -> Self {
         self.bots = Some(bots);
+        self
+    }
+
+    /// Wires the desktop computer-use kill switch behind `/computer/*` and
+    /// the `desktop_screenshot` / `desktop_action` tools.
+    pub fn with_computer_use(
+        mut self,
+        computer_use: Arc<computer_use::ComputerUseController>,
+    ) -> Self {
+        self.computer_use = computer_use;
         self
     }
 
@@ -346,6 +361,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/artifacts/{id}", get(artifacts::get_artifact))
         .route("/artifacts/{id}/meta", get(artifacts::get_artifact_meta))
+        .route("/computer/status", get(computer_use::status))
+        .route("/computer/kill", post(computer_use::kill))
+        .route("/computer/resume", post(computer_use::resume))
         .route("/ws", get(ws_mux::handle))
         .route("/api/remote.mux", get(ws_mux::handle))
         .merge(bots::router());

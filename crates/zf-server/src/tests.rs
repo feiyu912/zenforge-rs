@@ -25,7 +25,7 @@ const POLL_STEP: Duration = Duration::from_millis(20);
 
 /// Builds state backed by a temp workspace and a cycling demo script: read
 /// `hello.txt`, then answer with plain text, restarting for every run.
-fn demo_state(dir: &Path) -> AppState {
+pub(crate) fn demo_state(dir: &Path) -> AppState {
     std::fs::write(dir.join("hello.txt"), "hello from disk\n").unwrap();
     let script = vec![
         CompletionResponse::with_tool_calls(
@@ -50,6 +50,13 @@ fn demo_state(dir: &Path) -> AppState {
         },
     );
     AppState::new(Arc::new(runner), event_log)
+}
+
+/// `demo_state` with the desktop computer-use controller wired to `enabled`.
+pub(crate) fn demo_state_with_computer_use(dir: &Path, enabled: bool) -> AppState {
+    demo_state(dir).with_computer_use(Arc::new(crate::computer_use::ComputerUseController::new(
+        enabled,
+    )))
 }
 
 fn run_request(uri: &str, prompt: &str) -> Request<Body> {
