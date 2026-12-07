@@ -23,6 +23,7 @@ pub mod board;
 mod orchestrator;
 mod task_tool;
 pub mod team;
+mod team_tool;
 mod types;
 pub mod worktree;
 
@@ -33,5 +34,6 @@ pub use team::{
     TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec, TaskStatus, TeamOrchestrator,
     TeamOutcome,
 };
+pub use team_tool::{TEAM_RUN_TOOL_NAME, TeamRunTool};
 pub use types::{SubagentResult, SubagentSpec, SubagentTask};
 pub use worktree::{WorktreeLease, WorktreeManager};

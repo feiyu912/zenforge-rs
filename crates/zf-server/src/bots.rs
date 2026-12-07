@@ -34,6 +34,9 @@ pub const MAX_ACTIVITY: usize = 200;
 const TRIGGER_MANUAL: &str = "manual";
 const TRIGGER_SCHEDULE: &str = "schedule";
 
+/// How often the background scheduler wakes to look for due bots.
+const SCHEDULER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 const STATUS_RUNNING: &str = "running";
 const STATUS_COMPLETED: &str = "completed";
 const STATUS_FAILED: &str = "failed";
@@ -70,6 +73,11 @@ pub struct BotDefinition {
     pub allow_overlap: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Last time the background scheduler fired this bot's schedule. The
+    /// scheduler measures the next fire from here (falling back to
+    /// `created_at` when it has never fired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scheduled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -245,6 +253,7 @@ impl BotSupervisor {
             max_wall_time_secs: request.max_wall_time_secs,
             allow_overlap: request.allow_overlap,
             enabled: request.enabled.unwrap_or(true),
+            last_scheduled_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -294,6 +303,74 @@ impl BotSupervisor {
         };
         let _ = self.persist_bots(&snapshot);
         Some(removed)
+    }
+
+    /// Fires every enabled bot whose schedule is due at `now` and returns the
+    /// ids that were triggered.
+    ///
+    /// A bot is due when its `schedule_spec` parses and the next fire after
+    /// `last_scheduled_at.unwrap_or(created_at)` is at or before `now`. Each
+    /// fired bot's `last_scheduled_at` is advanced to `now` atomically under
+    /// the bots write lock, so a second `tick_due` at the same instant does
+    /// not fire it again. Triggering goes through [`trigger`] with the
+    /// `schedule` kind, which enforces `allow_overlap` (a still-running bot is
+    /// recorded as `skipped_overlap` rather than started twice).
+    pub fn tick_due(state: &AppState, now: DateTime<Utc>) -> Vec<String> {
+        let Some(supervisor) = state.bots.clone() else {
+            return Vec::new();
+        };
+        let mut triggered = Vec::new();
+        let snapshot = {
+            let mut bots = supervisor
+                .inner
+                .bots
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for bot in bots.values_mut() {
+                if !bot.enabled {
+                    continue;
+                }
+                let Some(spec_text) = bot.schedule_spec.as_deref() else {
+                    continue;
+                };
+                let spec_text = spec_text.trim();
+                if spec_text.is_empty() {
+                    continue;
+                }
+                let Ok(spec) = zf_schedule::Spec::parse(spec_text) else {
+                    continue;
+                };
+                let anchor = bot.last_scheduled_at.unwrap_or(bot.created_at);
+                let due = spec.next(anchor).is_some_and(|next| next <= now);
+                if !due {
+                    continue;
+                }
+                bot.last_scheduled_at = Some(now);
+                bot.updated_at = now;
+                triggered.push(bot.id.clone());
+            }
+            bots.clone()
+        };
+        if triggered.is_empty() {
+            return triggered;
+        }
+        let _ = supervisor.persist_bots(&snapshot);
+        for bot_id in &triggered {
+            let _ = trigger(state, bot_id, TRIGGER_SCHEDULE, None);
+        }
+        triggered
+    }
+
+    /// Spawns the background scheduler loop: every 30 seconds it calls
+    /// [`Self::tick_due`] with the current time.
+    pub fn spawn_scheduler(self: Arc<Self>, state: AppState) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SCHEDULER_INTERVAL);
+            loop {
+                ticker.tick().await;
+                Self::tick_due(&state, Utc::now());
+            }
+        })
     }
 
     /// Latest activity entries, newest first, optionally filtered by bot.
@@ -941,6 +1018,104 @@ mod tests {
                 .iter()
                 .any(|entry| entry.status == "skipped_overlap")
         );
+    }
+
+    #[tokio::test]
+    async fn tick_due_fires_a_due_bot_once_and_advances_last_scheduled_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BotSupervisor::open(dir.path()).unwrap();
+        let created = supervisor
+            .create(CreateBotRequest {
+                name: "Every Hour".to_string(),
+                instructions: "ping".to_string(),
+                schedule_spec: Some("every 1h".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(created.last_scheduled_at.is_none());
+        let base = created.created_at;
+        let app_state = state(dir.path(), supervisor.clone());
+
+        // One second after creation the hourly window has not opened yet.
+        assert!(
+            BotSupervisor::tick_due(&app_state, base + chrono::TimeDelta::seconds(1)).is_empty()
+        );
+        assert!(
+            supervisor
+                .get(&created.id)
+                .unwrap()
+                .last_scheduled_at
+                .is_none()
+        );
+
+        // An hour on, the bot is due: it fires once and the watermark moves.
+        let due_at = base + chrono::TimeDelta::hours(1);
+        let fired = BotSupervisor::tick_due(&app_state, due_at);
+        assert_eq!(fired, vec![created.id.clone()]);
+        assert_eq!(
+            supervisor.get(&created.id).unwrap().last_scheduled_at,
+            Some(due_at)
+        );
+        // A second tick at the same instant must not fire the bot again.
+        assert!(BotSupervisor::tick_due(&app_state, due_at).is_empty());
+        let activity = supervisor.activity(Some(&created.id));
+        assert_eq!(
+            activity.len(),
+            1,
+            "exactly one schedule trigger: {activity:?}"
+        );
+        assert_eq!(activity[0].trigger, "schedule");
+    }
+
+    #[tokio::test]
+    async fn tick_due_skips_disabled_and_unscheduled_bots() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BotSupervisor::open(dir.path()).unwrap();
+        let disabled = supervisor
+            .create(CreateBotRequest {
+                name: "Disabled".to_string(),
+                schedule_spec: Some("every 1m".to_string()),
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        let unscheduled = supervisor
+            .create(CreateBotRequest {
+                name: "No schedule".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let enabled = supervisor
+            .create(CreateBotRequest {
+                name: "Enabled".to_string(),
+                schedule_spec: Some("every 1m".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let app_state = state(dir.path(), supervisor.clone());
+        let now = enabled.created_at + chrono::TimeDelta::minutes(5);
+
+        let fired = BotSupervisor::tick_due(&app_state, now);
+        assert_eq!(fired, vec![enabled.id.clone()]);
+        assert!(
+            supervisor
+                .get(&disabled.id)
+                .unwrap()
+                .last_scheduled_at
+                .is_none()
+        );
+        assert!(
+            supervisor
+                .get(&unscheduled.id)
+                .unwrap()
+                .last_scheduled_at
+                .is_none()
+        );
+        assert_eq!(
+            supervisor.get(&enabled.id).unwrap().last_scheduled_at,
+            Some(now)
+        );
+        assert!(supervisor.activity(Some(&disabled.id)).is_empty());
     }
 
     #[tokio::test]
