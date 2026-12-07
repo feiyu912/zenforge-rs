@@ -2728,6 +2728,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "http-body-util",
@@ -2773,11 +2774,14 @@ name = "zf-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "uuid",
  "zf-core",
 ]
 
