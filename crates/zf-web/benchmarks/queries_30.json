@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "description": "Benchmark query set for zf-web search providers: 30 realistic Chinese+English queries across 6 categories (5 each).",
+  "queries": [
+    {"id": "factual-01", "category": "factual", "query": "法国大革命爆发于哪一年", "expect_hits": true},
+    {"id": "factual-02", "category": "factual", "query": "what is the boiling point of water at sea level in Celsius", "expect_hits": true},
+    {"id": "factual-03", "category": "factual", "query": "地球到月球的距离是多少公里", "expect_hits": true},
+    {"id": "factual-04", "category": "factual", "query": "HTTP status code 429 meaning", "expect_hits": true},
+    {"id": "factual-05", "category": "factual", "query": "中国最长的河流是哪条", "expect_hits": true},
+
+    {"id": "rust_tech_docs-01", "category": "rust_tech_docs", "query": "Rust tokio select! macro usage examples", "expect_hits": true},
+    {"id": "rust_tech_docs-02", "category": "rust_tech_docs", "query": "Rust 生命周期标注 'static 用法", "expect_hits": true},
+    {"id": "rust_tech_docs-03", "category": "rust_tech_docs", "query": "reqwest 0.12 resolve_to_addrs DNS pinning", "expect_hits": true},
+    {"id": "rust_tech_docs-04", "category": "rust_tech_docs", "query": "Rust serde_json Deserialize untagged enum 示例", "expect_hits": true},
+    {"id": "rust_tech_docs-05", "category": "rust_tech_docs", "query": "sqlx sqlite WAL mode connection options", "expect_hits": true},
+
+    {"id": "recent_news-01", "category": "recent_news", "query": "2026 年 12 月 科技新闻 每周要闻", "expect_hits": true},
+    {"id": "recent_news-02", "category": "recent_news", "query": "latest Rust compiler release notes 2026", "expect_hits": true},
+    {"id": "recent_news-03", "category": "recent_news", "query": "AI 模型发布会 本月最新", "expect_hits": true},
+    {"id": "recent_news-04", "category": "recent_news", "query": "NVIDIA earnings this week news", "expect_hits": true},
+    {"id": "recent_news-05", "category": "recent_news", "query": "本周 新能源汽车 销量 新闻", "expect_hits": true},
+
+    {"id": "chinese_long_tail-01", "category": "chinese_long_tail", "query": "Rust 异步运行时 tokio 和 async-std 在 io 密集型场景下如何选择", "expect_hits": true},
+    {"id": "chinese_long_tail-02", "category": "chinese_long_tail", "query": "家里墙上瓷砖缝隙发霉了用美缝剂还是防霉玻璃胶怎么处理", "expect_hits": true},
+    {"id": "chinese_long_tail-03", "category": "chinese_long_tail", "query": "2026 年 深圳 灵活就业人员 社保 缴费档次 怎么选", "expect_hits": true},
+    {"id": "chinese_long_tail-04", "category": "chinese_long_tail", "query": "儿童近视 防控 每日 户外活动 时长 医生建议", "expect_hits": true},
+    {"id": "chinese_long_tail-05", "category": "chinese_long_tail", "query": "电动自行车 锂电池 冬天 续航衰减 怎么保养", "expect_hits": true},
+
+    {"id": "site_scoped-01", "category": "site_scoped", "query": "site:github.com rust-lang rust RFC async fn in traits", "expect_hits": true},
+    {"id": "site_scoped-02", "category": "site_scoped", "query": "site:docs.rs tokio::time::interval missed tick behavior", "expect_hits": true},
+    {"id": "site_scoped-03", "category": "site_scoped", "query": "site:zhihu.com Rust 所有权 借用 面试题", "expect_hits": true},
+    {"id": "site_scoped-04", "category": "site_scoped", "query": "site:developer.mozilla.org fetch abort signal", "expect_hits": true},
+    {"id": "site_scoped-05", "category": "site_scoped", "query": "site:gov.cn 个人所得税 专项附加扣除 政策", "expect_hits": true},
+
+    {"id": "adversarial_empty-01", "category": "adversarial_empty", "query": "qwxzjkplmnbv8743htyuiopասdfgh", "expect_hits": false},
+    {"id": "adversarial_empty-02", "category": "adversarial_empty", "query": "zxqvbnm12345不存在的中文词组关键词组合98765", "expect_hits": false},
+    {"id": "adversarial_empty-03", "category": "adversarial_empty", "query": "the the the the the the the the the the", "expect_hits": false},
+    {"id": "adversarial_empty-04", "category": "adversarial_empty", "query": "\"\"", "expect_hits": false},
+    {"id": "adversarial_empty-05", "category": "adversarial_empty", "query": "!!!???***###@@@///\\\\\\", "expect_hits": false}
+  ]
+}

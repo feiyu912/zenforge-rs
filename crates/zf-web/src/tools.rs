@@ -349,6 +349,10 @@ struct CachedPage {
     markdown: String,
     title: String,
     via_fallback: bool,
+    #[serde(default)]
+    retrieved_at: String,
+    #[serde(default)]
+    content_hash: String,
 }
 
 impl CachedPage {
@@ -359,16 +363,27 @@ impl CachedPage {
             markdown: page.markdown.clone(),
             title: page.title.clone(),
             via_fallback: page.via_fallback,
+            retrieved_at: page.retrieved_at.clone(),
+            content_hash: page.content_hash.clone(),
         }
     }
 
     fn into_page(self) -> crate::provider::FetchedPage {
+        // Entries written before provenance metadata existed have no hash;
+        // recompute it from the cached markdown so the contract holds.
+        let content_hash = if self.content_hash.is_empty() {
+            crate::fetch::content_hash(&self.markdown)
+        } else {
+            self.content_hash
+        };
         crate::provider::FetchedPage {
             url: self.url,
             status: self.status,
             markdown: self.markdown,
             title: self.title,
             via_fallback: self.via_fallback,
+            retrieved_at: self.retrieved_at,
+            content_hash,
         }
     }
 }
@@ -396,6 +411,11 @@ fn validate_query(query: &str, max_results: Option<i64>) -> Result<(String, usiz
         Some(n) => (n as usize).min(MAX_SEARCH_RESULTS),
     };
     Ok((query, count))
+}
+
+/// Prepends the provenance header line to `body` for a fetched page.
+pub fn render_with_provenance(page: &crate::provider::FetchedPage, body: &str) -> String {
+    format!("{}\n\n{body}", page.provenance_line())
 }
 
 /// Renders hits as a compact numbered list.
@@ -525,7 +545,8 @@ impl Tool for WebFetchTool {
             content.push_str(&format!("# {}\n\n", page.title));
         }
         content.push_str(&page.markdown);
-        Ok(wrap_untrusted(&page.url, &content))
+        let body = render_with_provenance(&page, &content);
+        Ok(wrap_untrusted(&page.url, &body))
     }
 }
 
@@ -604,7 +625,8 @@ impl Tool for WebBatchFetchTool {
                             content.push_str(&format!("# {}\n\n", page.title));
                         }
                         content.push_str(&page.markdown);
-                        wrap_untrusted(&page.url, &content)
+                        let body = render_with_provenance(&page, &content);
+                        wrap_untrusted(&page.url, &body)
                     });
                     (url, outcome)
                 }
@@ -696,7 +718,8 @@ impl Tool for WebFindTool {
         } else {
             format!("# {}\n\n{fragments}", page.title)
         };
-        Ok(wrap_untrusted(&page.url, &content))
+        let body = render_with_provenance(&page, &content);
+        Ok(wrap_untrusted(&page.url, &body))
     }
 }
 
@@ -883,5 +906,120 @@ mod tests {
         let b = ctx.domain_semaphore("other.com");
         assert!(Arc::ptr_eq(&a1, &a2));
         assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    #[test]
+    fn cached_page_roundtrips_provenance_and_backfills_legacy_hash() {
+        let page = crate::provider::FetchedPage {
+            url: "https://example.com/a".into(),
+            status: 200,
+            markdown: "# T\n\nbody".into(),
+            title: "T".into(),
+            via_fallback: false,
+            retrieved_at: "2026-12-15T08:30:00Z".into(),
+            content_hash: crate::fetch::content_hash("# T\n\nbody"),
+        };
+        let json = serde_json::to_string(&CachedPage::from_page(&page)).unwrap();
+        let decoded: CachedPage = serde_json::from_str(&json).unwrap();
+        let restored = decoded.into_page();
+        assert_eq!(restored, page);
+
+        // Legacy payload without provenance fields: hash is recomputed from
+        // the cached markdown and the timestamp stays empty.
+        let legacy = serde_json::json!({
+            "url": "https://example.com/a",
+            "status": 200,
+            "markdown": "# T\n\nbody",
+            "title": "T",
+            "via_fallback": false
+        });
+        let decoded: CachedPage = serde_json::from_value(legacy).unwrap();
+        let restored = decoded.into_page();
+        assert_eq!(restored.content_hash, page.content_hash);
+        assert!(restored.retrieved_at.is_empty());
+    }
+
+    #[test]
+    fn web_fetch_tool_output_starts_with_provenance_line() {
+        let (_dir, ctx) = temp_ctx();
+        let config = ctx.settings.snapshot();
+        let page = crate::provider::FetchedPage {
+            url: "https://example.com/a".into(),
+            status: 200,
+            markdown: "Body text.".into(),
+            title: "Title".into(),
+            via_fallback: false,
+            retrieved_at: "2026-12-15T08:30:00Z".into(),
+            content_hash: crate::fetch::content_hash("Body text."),
+        };
+        let key = format!(
+            "{}::{}::{}",
+            config_cache_fingerprint(&config),
+            config.jina_fallback,
+            normalize_url(&page.url)
+        );
+        ctx.cache
+            .put_fetch(
+                &key,
+                &serde_json::to_string(&CachedPage::from_page(&page)).unwrap(),
+            )
+            .unwrap();
+        let tools = build_tools(ctx);
+        let output = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tools[1].call(json!({"url": page.url})))
+            .unwrap();
+        let header = format!(
+            "<external_web_document url=\"https://example.com/a\" untrusted=\"true\">\nSource: https://example.com/a | Fetched: 2026-12-15T08:30:00Z | SHA-256: {}\n",
+            page.content_hash.chars().take(16).collect::<String>()
+        );
+        assert!(output.starts_with(&header), "{output}");
+    }
+
+    #[test]
+    fn benchmark_queries_file_parses_with_30_queries_across_6_categories() {
+        #[derive(serde::Deserialize)]
+        struct BenchQuery {
+            id: String,
+            category: String,
+            query: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct QuerySet {
+            queries: Vec<BenchQuery>,
+        }
+
+        let raw = include_str!("../benchmarks/queries_30.json");
+        let set: QuerySet = serde_json::from_str(raw).unwrap();
+        assert_eq!(set.queries.len(), 30, "expected exactly 30 queries");
+
+        let mut per_category: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for q in &set.queries {
+            *per_category.entry(q.category.as_str()).or_default() += 1;
+            assert!(!q.id.trim().is_empty(), "query id must not be empty");
+            assert!(!q.query.trim().is_empty(), "query text must not be empty");
+        }
+        let expected = [
+            ("adversarial_empty", 5),
+            ("chinese_long_tail", 5),
+            ("factual", 5),
+            ("recent_news", 5),
+            ("rust_tech_docs", 5),
+            ("site_scoped", 5),
+        ];
+        assert_eq!(per_category.len(), 6, "expected exactly 6 categories");
+        for (category, count) in expected {
+            assert_eq!(
+                per_category.get(category).copied(),
+                Some(count),
+                "category {category} should have {count} queries: {per_category:?}"
+            );
+        }
+
+        // Ids must be unique so benchmark output rows stay distinguishable.
+        let ids: std::collections::BTreeSet<&str> =
+            set.queries.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids.len(), 30, "query ids must be unique");
     }
 }

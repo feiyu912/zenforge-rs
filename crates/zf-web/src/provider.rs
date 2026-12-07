@@ -70,6 +70,22 @@ pub struct FetchedPage {
     pub title: String,
     /// True when the page came from the L2 reader fallback.
     pub via_fallback: bool,
+    /// UTC RFC 3339 timestamp when the page was retrieved.
+    pub retrieved_at: String,
+    /// Lowercase hex SHA-256 of the extracted `markdown`.
+    pub content_hash: String,
+}
+
+impl FetchedPage {
+    /// Builds a provenance header line for tool output, e.g.
+    /// `Source: <url> | Fetched: <retrieved_at> | SHA-256: <first 16 hex>`.
+    pub fn provenance_line(&self) -> String {
+        let short_hash: String = self.content_hash.chars().take(16).collect();
+        format!(
+            "Source: {} | Fetched: {} | SHA-256: {}",
+            self.url, self.retrieved_at, short_hash
+        )
+    }
 }
 
 fn build_client(timeout: std::time::Duration) -> Result<reqwest::Client> {

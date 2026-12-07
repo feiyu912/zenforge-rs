@@ -5,13 +5,16 @@
 //!
 //! * The initial URL is validated (http/https only, no embedded credentials,
 //!   bounded length) before any network access.
-//! * Every DNS answer must be public unicast — a custom [`Resolve`] pins
-//!   connections to validated addresses, so DNS rebinding cannot steer a
-//!   request into a private service.
+//! * Every DNS answer must be public unicast. Before each hop the host is
+//!   resolved once, every answer is checked, and the validated [`SocketAddr`]
+//!   set is pinned into that hop's reqwest client via `resolve_to_addrs`. The
+//!   connection therefore goes only to the IPs that were validated — a
+//!   second DNS answer cannot steer the socket into a private service (DNS
+//!   rebinding / TOCTOU).
 //! * Automatic redirect following is disabled. Each 301/302/307/308 hop is
-//!   re-validated (scheme, credentials, non-public/hostile target) before it
-//!   is followed, and loopback / private / link-local / `169.254.169.254`
-//!   targets are rejected at every hop.
+//!   re-validated (scheme, credentials, non-public/hostile target) and
+//!   re-resolved/re-pinned before it is followed, and loopback / private /
+//!   link-local / `169.254.169.254` targets are rejected at every hop.
 //! * The L2 Jina Reader fallback (`https://r.jina.ai/<url>`) is only used when
 //!   the L1 body is a short JS shell; a 401/403 from either L1 or L2 is
 //!   surfaced as a refusal and never bypassed.
@@ -150,6 +153,75 @@ pub fn validate_url(raw: &str) -> Result<reqwest::Url> {
     Ok(parsed)
 }
 
+/// Validated URL plus the exact address set that may be connected to.
+#[derive(Debug, Clone)]
+pub struct ValidatedTarget {
+    pub url: reqwest::Url,
+    /// Lowercase host name (or IP literal) that [`Self::addrs`] pins.
+    pub host: String,
+    /// Socket addresses checked to be public unicast. Connect targets are
+    /// taken only from this set, so a later DNS answer cannot rebind.
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// Checks that `addrs` is non-empty and contains only public unicast
+/// addresses. This is the single gate between "resolved" and "pinnable": a
+/// mixed public+private answer set is rejected wholesale (fail-closed).
+pub fn validate_pinned_addrs(addrs: &[SocketAddr]) -> Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(ZfError::Tool(
+            "WEB_BLOCKED_URL: hostname resolved to no addresses".into(),
+        ));
+    }
+    if let Some(bad) = addrs.iter().find(|addr| !is_public_ip(addr.ip())) {
+        return Err(ZfError::Tool(format!(
+            "WEB_BLOCKED_URL: {} is a non-public address",
+            bad.ip()
+        )));
+    }
+    Ok(addrs.to_vec())
+}
+
+/// Resolves `url`'s host, validates every answer, and returns the host plus
+/// the pinned public addresses. Literal IP hosts are validated directly and
+/// need no DNS lookup.
+pub async fn resolve_validated_target(url: &reqwest::Url) -> Result<ValidatedTarget> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ZfError::Tool(format!("WEB_INVALID_URL: URL has no host: {url}")))?
+        .to_ascii_lowercase();
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        let addrs = validate_pinned_addrs(&[SocketAddr::new(ip, 0)])?;
+        return Ok(ValidatedTarget {
+            url: url.clone(),
+            host,
+            addrs,
+        });
+    }
+    let port = url.port_or_known_default().unwrap_or(0);
+    let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(found) => found.collect(),
+        Err(err) => {
+            return Err(ZfError::Tool(format!(
+                "WEB_PROVIDER_ERROR: resolve {host} failed: {err}"
+            )));
+        }
+    };
+    let addrs = validate_pinned_addrs(&resolved)?;
+    Ok(ValidatedTarget {
+        url: url.clone(),
+        host,
+        addrs,
+    })
+}
+
+/// Network-independent checks + DNS resolution + public-address validation.
+/// The returned address list must be pinned into the request client.
+pub async fn validate_and_resolve_url(raw: &str) -> Result<ValidatedTarget> {
+    let url = validate_url(raw)?;
+    resolve_validated_target(&url).await
+}
+
 /// Rejects a redirect target that fails scheme/credential/host checks.
 pub fn validate_redirect_target(current: &reqwest::Url, location: &str) -> Result<reqwest::Url> {
     let target = current.join(location).map_err(|_| {
@@ -164,6 +236,16 @@ pub fn validate_redirect_target(current: &reqwest::Url, location: &str) -> Resul
         )));
     }
     Ok(target)
+}
+
+/// Same as [`validate_redirect_target`], additionally resolving and pinning
+/// the redirect host's public addresses before the hop is followed.
+pub async fn validate_redirect_target_resolved(
+    current: &reqwest::Url,
+    location: &str,
+) -> Result<ValidatedTarget> {
+    let target = validate_redirect_target(current, location)?;
+    resolve_validated_target(&target).await
 }
 
 /// A resolver that only yields public addresses, and rejects the whole host
@@ -202,6 +284,19 @@ pub fn build_client(timeout: Duration) -> Result<reqwest::Client> {
         .map_err(|err| ZfError::Tool(format!("WEB_PROVIDER_ERROR: build client: {err}")))
 }
 
+/// Builds a client for exactly one hop whose host resolution is pinned to
+/// the already-validated addresses.
+pub fn build_pinned_client(timeout: Duration, target: &ValidatedTarget) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(PublicOnlyResolver))
+        .resolve_to_addrs(&target.host, &target.addrs)
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|err| ZfError::Tool(format!("WEB_PROVIDER_ERROR: build client: {err}")))
+}
+
 /// Minimal raw fetch result before Markdown conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFetch {
@@ -212,11 +307,16 @@ pub struct RawFetch {
 }
 
 /// Fetches `raw_url` with per-hop SSRF validation and no auto-redirects.
+///
+/// Each hop resolves the host once, validates every answer, and connects
+/// through a client pinned to that exact address set (`resolve_to_addrs`), so
+/// a DNS rebinding between check and connect cannot reach a private service.
 pub async fn fetch_raw(raw_url: &str) -> Result<RawFetch> {
-    let client = build_client(DEFAULT_TIMEOUT)?;
-    let mut current = validate_url(raw_url)?;
+    let mut target = validate_and_resolve_url(raw_url).await?;
     let mut followed = 0usize;
     loop {
+        let client = build_pinned_client(DEFAULT_TIMEOUT, &target)?;
+        let current = target.url.clone();
         let response = client
             .get(current.clone())
             .header("Accept", ACCEPT_HEADER)
@@ -243,7 +343,7 @@ pub async fn fetch_raw(raw_url: &str) -> Result<RawFetch> {
                     "WEB_REDIRECT_BLOCKED: exceeded the maximum of {MAX_REDIRECTS} redirects"
                 )));
             }
-            current = validate_redirect_target(&current, &location)?;
+            target = validate_redirect_target_resolved(&current, &location).await?;
             followed += 1;
             continue;
         }
@@ -608,16 +708,46 @@ pub fn wrap_untrusted(url: &str, content: &str) -> String {
     )
 }
 
-/// Optional L2 Jina Reader fetcher.
+/// Computes the lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Current UTC time as an RFC 3339 timestamp (e.g. `2026-12-15T08:30:00Z`).
+pub fn utc_rfc3339_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Lowercase hex SHA-256 of the page's extracted Markdown/text content.
+pub fn content_hash(markdown: &str) -> String {
+    sha256_hex(markdown.as_bytes())
+}
+
+/// Optional L2 Jina Reader fetcher. Resolves and pins the reader host exactly
+/// like the L1 path, so no hop can be steered into a private address.
 pub struct JinaReaderFetcher {
-    client: reqwest::Client,
+    target: ValidatedTarget,
 }
 
 impl JinaReaderFetcher {
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            client: build_client(DEFAULT_TIMEOUT)?,
-        })
+    /// Resolves and pins the reader endpoint. Must be awaited inside an async
+    /// context because resolution uses the tokio runtime.
+    pub async fn new() -> Result<Self> {
+        Self::for_prefix(JINA_READER_PREFIX).await
+    }
+
+    async fn for_prefix(prefix: &str) -> Result<Self> {
+        let url = reqwest::Url::parse(prefix)
+            .map_err(|_| ZfError::Tool(format!("WEB_PROVIDER_ERROR: invalid URL: {prefix}")))?;
+        let target = resolve_validated_target(&url).await?;
+        Ok(Self { target })
     }
 }
 
@@ -628,8 +758,9 @@ impl FetchProvider for JinaReaderFetcher {
     }
 
     async fn fetch(&self, url: &str) -> Result<FetchedPage> {
-        let target = format!("{JINA_READER_PREFIX}{url}");
-        let response = self.client.get(&target).send().await.map_err(|err| {
+        let request_url = format!("{JINA_READER_PREFIX}{url}");
+        let client = build_pinned_client(DEFAULT_TIMEOUT, &self.target)?;
+        let response = client.get(&request_url).send().await.map_err(|err| {
             ZfError::Tool(format!("WEB_PROVIDER_ERROR: jina request failed: {err}"))
         })?;
         let status = response.status();
@@ -650,12 +781,16 @@ impl FetchProvider for JinaReaderFetcher {
             .await
             .map_err(|err| ZfError::Tool(format!("WEB_PROVIDER_ERROR: read L2 body: {err}")))?;
         let truncated: String = text.chars().take(MAX_BODY_CHARS).collect();
+        let retrieved_at = utc_rfc3339_now();
+        let hash = content_hash(&truncated);
         Ok(FetchedPage {
             url: url.to_string(),
             status: status.as_u16(),
             markdown: truncated,
             title: String::new(),
             via_fallback: true,
+            retrieved_at,
+            content_hash: hash,
         })
     }
 }
@@ -670,8 +805,9 @@ pub struct FetchOptions {
 /// Fetches `url` via L1, converting HTML to Markdown and applying the
 /// optional L2 fallback for JS-shell pages.
 pub async fn fetch_page(url: &str, options: &FetchOptions) -> Result<FetchedPage> {
-    // Validate the original URL before any network access (including L2,
-    // which would otherwise forward arbitrary URLs to Jina).
+    // Validate the original URL before any network access; `fetch_raw` then
+    // resolves and pins the host before connecting (including for the L2
+    // path, which would otherwise forward arbitrary URLs to Jina).
     validate_url(url)?;
     let raw = fetch_raw(url).await?;
     let Some(kind) = classify_content_type(&raw.content_type) else {
@@ -691,7 +827,7 @@ pub async fn fetch_page(url: &str, options: &FetchOptions) -> Result<FetchedPage
 
     let is_short_shell = markdown.trim().chars().count() < L2_MIN_CHARS;
     if options.jina_fallback && is_short_shell {
-        let jina = JinaReaderFetcher::new()?;
+        let jina = JinaReaderFetcher::new().await?;
         return match jina.fetch(url).await {
             Ok(mut page) => {
                 if page.title.is_empty() {
@@ -704,12 +840,16 @@ pub async fn fetch_page(url: &str, options: &FetchOptions) -> Result<FetchedPage
         };
     }
 
+    let retrieved_at = utc_rfc3339_now();
+    let hash = content_hash(&markdown);
     Ok(FetchedPage {
         url: raw.url,
         status: raw.status,
         markdown,
         title,
         via_fallback: false,
+        retrieved_at,
+        content_hash: hash,
     })
 }
 
@@ -868,5 +1008,111 @@ mod tests {
             decode_entities("a &amp; b &lt;c&gt; &#65; &#x42;"),
             "a & b <c> A B"
         );
+    }
+
+    #[test]
+    fn pinned_helper_accepts_only_public_sets() {
+        let public = [
+            SocketAddr::new(ip("93.184.216.34"), 443),
+            SocketAddr::new(ip("2606:2800:220:1:248:1893:25c8:1946"), 443),
+        ];
+        assert_eq!(validate_pinned_addrs(&public).unwrap(), public.to_vec());
+    }
+
+    #[test]
+    fn pinned_helper_rejects_empty_mixed_and_private_sets() {
+        let empty: [SocketAddr; 0] = [];
+        let err = validate_pinned_addrs(&empty).unwrap_err();
+        assert!(err.to_string().contains("WEB_BLOCKED_URL"), "{err}");
+
+        // A rebinding answer that mixes a public IP with a private/metadata IP
+        // must be rejected wholesale, never partially trusted.
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.5",
+            "192.168.1.10",
+            "::1",
+            "::ffff:169.254.169.254",
+        ] {
+            let mixed = [
+                SocketAddr::new(ip("93.184.216.34"), 443),
+                SocketAddr::new(ip(bad), 443),
+            ];
+            let err = validate_pinned_addrs(&mixed).unwrap_err();
+            assert!(err.to_string().contains("WEB_BLOCKED_URL"), "{bad}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_pins_literal_public_ip_without_dns() {
+        let target = validate_and_resolve_url("https://93.184.216.34/")
+            .await
+            .unwrap();
+        assert_eq!(target.host, "93.184.216.34");
+        assert_eq!(target.addrs, vec![SocketAddr::new(ip("93.184.216.34"), 0)]);
+
+        let err = validate_and_resolve_url("https://10.0.0.1/")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("WEB_BLOCKED_URL"), "{err}");
+    }
+
+    #[test]
+    fn pinned_client_builds_with_validated_addrs() {
+        let target = ValidatedTarget {
+            url: reqwest::Url::parse("https://public.example/a").unwrap(),
+            host: "public.example".into(),
+            addrs: vec![SocketAddr::new(ip("93.184.216.34"), 443)],
+        };
+        assert!(build_pinned_client(DEFAULT_TIMEOUT, &target).is_ok());
+    }
+
+    #[test]
+    fn content_hash_is_deterministic_sha256_hex() {
+        let a = content_hash("# Title\n\nHello world.");
+        let b = content_hash("# Title\n\nHello world.");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64, "sha256 hex is 64 chars");
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        // Known vector: SHA-256 of the empty input.
+        assert_eq!(
+            content_hash(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Changing one byte changes the digest.
+        assert_ne!(content_hash("abc"), content_hash("abd"));
+    }
+
+    #[test]
+    fn provenance_line_formats_url_timestamp_and_short_hash() {
+        let page = FetchedPage {
+            url: "https://example.com/a".into(),
+            status: 200,
+            markdown: "body".into(),
+            title: "T".into(),
+            via_fallback: false,
+            retrieved_at: "2026-12-15T08:30:00Z".into(),
+            content_hash: "0123456789abcdefdeadbeef".into(),
+        };
+        let line = page.provenance_line();
+        assert_eq!(
+            line,
+            "Source: https://example.com/a | Fetched: 2026-12-15T08:30:00Z | SHA-256: 0123456789abcdef"
+        );
+        let rendered = crate::tools::render_with_provenance(&page, "# T\n\nbody");
+        assert!(rendered.starts_with(&line));
+        assert!(rendered.ends_with("# T\n\nbody"));
+    }
+
+    #[test]
+    fn utc_rfc3339_now_is_zulu_utc() {
+        let now = utc_rfc3339_now();
+        assert!(now.ends_with('Z'), "{now}");
+        assert!(now.len() == 20, "expected YYYY-MM-DDTHH:MM:SSZ, got {now}");
+        assert!(chrono::DateTime::parse_from_rfc3339(&now).is_ok(), "{now}");
     }
 }
