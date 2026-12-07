@@ -51,6 +51,7 @@ pub mod runtime_config;
 pub mod sessions;
 pub mod web_config;
 mod webui;
+pub mod ws_mux;
 
 pub use cycling_model::CyclingFakeModel;
 pub use model_config::{
@@ -291,6 +292,8 @@ pub fn build_router(state: AppState) -> Router {
             get(web_config::get_web_config).post(web_config::set_web_config),
         )
         .route("/config/web/test", post(web_config::test_web_config))
+        .route("/ws", get(ws_mux::handle))
+        .route("/api/remote.mux", get(ws_mux::handle))
         .with_state(state)
 }
 
@@ -676,7 +679,7 @@ fn event_stream(
 /// A missing file is reported as an error; the caller treats it as "nothing
 /// written yet" and keeps polling, because the run may not have started
 /// writing when the subscriber connects.
-async fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) async fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(SeekFrom::Start(offset)).await?;
     let mut bytes = Vec::new();

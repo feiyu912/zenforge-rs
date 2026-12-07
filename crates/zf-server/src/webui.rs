@@ -654,6 +654,14 @@ let activeTab = 'approvals';
 let modalTab = 'models';
 let sse = null;
 let approvalsCache = [];
+let jobsCache = [];
+// Persistent console WebSocket to /ws (multiplexed streams: run, approvals,
+// jobs). `activeWsRunSub` tracks which run/turn the `sub-run` stream feeds so
+// a mid-run drop can hand off to SSE without losing events.
+let ws = null;
+let wsBackoff = 1000;
+let wsReady = false;
+let activeWsRunSub = null;
 let modelDoc = null;
 let runtimeCfg = null;
 let webCfg = null;
@@ -963,42 +971,58 @@ function summarizeEvent(rec) {
   }
 }
 
-function subscribeRun(run, turn, afterSeq) {
+function wsOpen() { return !!ws && ws.readyState === WebSocket.OPEN; }
+
+function wsSend(frame) {
+  if (!wsOpen()) return false;
+  try { ws.send(JSON.stringify(frame)); return true; } catch { return false; }
+}
+
+function approvalsUpdated() {
+  const b = $('approvalCount');
+  b.textContent = String(approvalsCache.length);
+  b.style.display = approvalsCache.length ? '' : 'none';
+}
+
+// Applies one run event record to the transcript; shared by the WS `sub-run`
+// stream and the SSE fallback so both transport paths stay in lockstep.
+function handleRunEventRecord(run, turn, rec) {
+  if (!rec || typeof rec !== 'object') return;
+  if (typeof rec.seq === 'number' && rec.seq > run.lastSeq) run.lastSeq = rec.seq;
+  if (rec.type === 'model_delta' && typeof rec.content === 'string') {
+    turn.content = (turn.content || '') + rec.content;
+    if (activeRunId === run.id) renderThread();
+    return;
+  }
+  if (!turn.events.some((e) => e.seq === rec.seq)) {
+    turn.events.push({ seq: rec.seq, type: rec.type, summary: summarizeEvent(rec) });
+  }
+  if (rec.type === 'model_response' && rec.usage) {
+    turn.usage = rec.usage;
+    addUsage(rec.usage);
+  }
+  if (rec.type === 'run_completed') {
+    turn.status = 'completed';
+    run.status = 'completed';
+    turn.content = rec.content || turn.content;
+    finishStream();
+  } else if (rec.type === 'run_failed' || rec.type === 'run_cancelled') {
+    turn.status = 'failed';
+    run.status = 'failed';
+    turn.error = rec.error || rec.type;
+    finishStream();
+  }
+  renderSidebar();
+  if (activeRunId === run.id) renderThread();
+}
+
+// Baseline-SSE fallback: EventSource tail of `/runs/{id}/events`.
+function startSse(run, turn, afterSeq) {
   if (sse) { sse.close(); sse = null; }
-  $('liveDot').classList.add('on');
-  $('liveLabel').textContent = 'Streaming';
   const query = afterSeq !== null && afterSeq !== undefined ? `?after_seq=${encodeURIComponent(afterSeq)}` : '';
   sse = new EventSource(`/runs/${encodeURIComponent(run.id)}/events${query}`);
   const onEvent = (ev) => {
-    try {
-      const rec = JSON.parse(ev.data);
-      if (typeof rec.seq === 'number' && rec.seq > run.lastSeq) run.lastSeq = rec.seq;
-      if (rec.type === 'model_delta' && typeof rec.content === 'string') {
-        turn.content = (turn.content || '') + rec.content;
-        renderThread();
-        return;
-      }
-      if (!turn.events.some((e) => e.seq === rec.seq)) {
-        turn.events.push({ seq: rec.seq, type: rec.type, summary: summarizeEvent(rec) });
-      }
-      if (rec.type === 'model_response' && rec.usage) {
-        turn.usage = rec.usage;
-        addUsage(rec.usage);
-      }
-      if (rec.type === 'run_completed') {
-        turn.status = 'completed';
-        run.status = 'completed';
-        turn.content = rec.content || turn.content;
-        finishStream();
-      } else if (rec.type === 'run_failed' || rec.type === 'run_cancelled') {
-        turn.status = 'failed';
-        run.status = 'failed';
-        turn.error = rec.error || rec.type;
-        finishStream();
-      }
-      renderSidebar();
-      renderThread();
-    } catch {}
+    try { handleRunEventRecord(run, turn, JSON.parse(ev.data)); } catch {}
   };
   ['run_started','run_resumed','run_forked','model_request','model_delta','model_response','tool_call','tool_result','context_compacted','run_completed','run_failed','run_cancelled']
     .forEach((t) => sse.addEventListener(t, onEvent));
@@ -1007,11 +1031,120 @@ function subscribeRun(run, turn, afterSeq) {
   };
 }
 
+function subscribeRun(run, turn, afterSeq) {
+  if (sse) { sse.close(); sse = null; }
+  $('liveDot').classList.add('on');
+  if (wsOpen()) {
+    activeWsRunSub = { run, turn };
+    wsSend({
+      op: 'subscribe', id: 'sub-run', stream: 'run',
+      run_id: run.id, after_seq: afterSeq !== null && afterSeq !== undefined ? afterSeq : null,
+    });
+    $('liveLabel').textContent = 'WS · Streaming';
+    return;
+  }
+  activeWsRunSub = null;
+  $('liveLabel').textContent = 'Streaming';
+  startSse(run, turn, afterSeq);
+}
+
 function finishStream() {
+  if (wsOpen()) wsSend({ op: 'unsubscribe', id: 'sub-run' });
+  activeWsRunSub = null;
   if (sse) { sse.close(); sse = null; }
   $('liveDot').classList.remove('on');
-  $('liveLabel').textContent = 'Idle';
+  $('liveLabel').textContent = wsOpen() ? 'WS · Connected' : 'Idle';
   refreshDrawer();
+}
+
+function handleWsFrame(frame) {
+  if (!frame || typeof frame !== 'object') return;
+  if (frame.op === 'ready') {
+    wsReady = true;
+    wsBackoff = 1000;
+    $('liveDot').classList.add('on');
+    $('liveLabel').textContent = 'WS · Connected';
+    // Refresh the stream subscriptions the server may have dropped with the
+    // previous socket: approvals and jobs snapshots plus any active run tail.
+    wsSend({ op: 'subscribe', id: 'sub-approvals', stream: 'approvals' });
+    wsSend({ op: 'subscribe', id: 'sub-jobs', stream: 'jobs' });
+    if (activeWsRunSub && activeWsRunSub.turn.status === 'running') {
+      const r = activeWsRunSub.run;
+      wsSend({
+        op: 'subscribe', id: 'sub-run', stream: 'run', run_id: r.id,
+        after_seq: r.lastSeq >= 0 ? r.lastSeq : null,
+      });
+      $('liveLabel').textContent = 'WS · Streaming';
+    }
+    return;
+  }
+  if (frame.op === 'snapshot') {
+    if (frame.stream === 'approvals') {
+      approvalsCache = Array.isArray(frame.data) ? frame.data : [];
+      approvalsUpdated();
+      if (activeRun() && activeRun().status === 'running') renderThread();
+      if (activeTab === 'approvals' && $('drawer').classList.contains('open')) renderDrawer();
+    } else if (frame.stream === 'jobs') {
+      jobsCache = Array.isArray(frame.data) ? frame.data : [];
+      if (activeTab === 'jobs' && $('drawer').classList.contains('open')) renderDrawer();
+    }
+    return;
+  }
+  if (frame.op === 'event' && frame.id === 'sub-run' && frame.stream === 'run') {
+    const sub = activeWsRunSub;
+    if (sub && frame.run_id === sub.run.id) {
+      handleRunEventRecord(sub.run, sub.turn, frame.data);
+    }
+    return;
+  }
+  if (frame.op === 'eof' && frame.id === 'sub-run') {
+    finishStream();
+    return;
+  }
+  if (frame.op === 'ack') {
+    if (frame.action === 'resolve_approval' && frame.ok === false) {
+      refreshApprovals().then(renderThread);
+    }
+    return;
+  }
+}
+
+// Opens (and keeps re-opening with exponential backoff) the persistent /ws mux.
+function connectWs() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  let socket;
+  try { socket = new WebSocket(`${proto}${location.host}/ws`); } catch { scheduleReconnect(); return; }
+  ws = socket;
+  socket.onopen = () => { wsBackoff = 1000; };
+  socket.onmessage = (ev) => {
+    let frame = null;
+    try { frame = JSON.parse(ev.data); } catch { return; }
+    handleWsFrame(frame);
+  };
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    ws = null;
+    wsReady = false;
+    $('liveDot').classList.remove('on');
+    $('liveLabel').textContent = activeWsRunSub ? 'Streaming' : 'Idle';
+    // A dropped socket mid-run must not stall streaming: hand the active run
+    // to the SSE tail from our last acknowledged sequence.
+    if (activeWsRunSub && activeWsRunSub.turn.status === 'running') {
+      const { run, turn } = activeWsRunSub;
+      activeWsRunSub = null;
+      $('liveLabel').textContent = 'Streaming';
+      startSse(run, turn, run.lastSeq >= 0 ? run.lastSeq : null);
+    }
+    scheduleReconnect();
+  };
+  socket.onerror = () => { try { socket.close(); } catch {} };
+}
+
+function scheduleReconnect() {
+  const delay = wsBackoff;
+  wsBackoff = Math.min(wsBackoff * 2, 10000);
+  setTimeout(connectWs, delay);
 }
 
 function selectRun(id) {
@@ -1164,14 +1297,17 @@ async function startRun() {
 async function cancelActiveRun() {
   const run = activeRun();
   if (!run) return;
+  if (wsSend({ op: 'cancel_run', run_id: run.id })) return;
   try { await api(`/runs/${encodeURIComponent(run.id)}/cancel`, { method: 'POST' }); } catch {}
 }
 
 async function resolveApproval(id, decision) {
   const body = decision === 'denied' ? { decision: 'denied', reason: 'operator denied in console' } : { decision };
-  await api(`/approvals/${encodeURIComponent(id)}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-  });
+  if (!wsSend({ op: 'resolve_approval', approval_id: id, decision: body.decision, reason: body.reason })) {
+    await api(`/approvals/${encodeURIComponent(id)}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+  }
   await refreshApprovals();
   renderThread();
   if (activeTab === 'approvals') renderDrawer();
@@ -1181,9 +1317,7 @@ async function refreshApprovals() {
   try {
     const data = await api('/approvals');
     approvalsCache = data.approvals || [];
-    const b = $('approvalCount');
-    b.textContent = String(approvalsCache.length);
-    b.style.display = approvalsCache.length ? '' : 'none';
+    approvalsUpdated();
   } catch {}
 }
 
@@ -1519,8 +1653,13 @@ async function renderDrawer() {
         </div>`).join('') : '<div class="muted">No pending approvals</div>';
       body.querySelectorAll('[data-a]').forEach((b) => { b.onclick = () => resolveApproval(b.dataset.a, b.dataset.d); });
     } else if (activeTab === 'jobs') {
-      const d = await api('/jobs');
-      const list = d.jobs || [];
+      // Prefer the live WS `sub-jobs` snapshot; fall back to one HTTP read
+      // until the first snapshot lands.
+      if (!wsReady) {
+        const d = await api('/jobs');
+        jobsCache = d.jobs || [];
+      }
+      const list = jobsCache;
       body.innerHTML = list.length ? list.map((j) => `<div class="card"><div class="title">${esc(j.id)}</div><div class="sub">${esc(j.status)}</div></div>`).join('') : '<div class="muted">No background jobs</div>';
     } else if (activeTab === 'goals') {
       const d = await api('/goals');
@@ -1725,7 +1864,10 @@ refreshApprovals();
 renderTokenMeter();
 renderSidebar();
 renderThread();
-setInterval(refreshApprovals, 4000);
+connectWs();
+// HTTP polling only kicks in when the WS mux is down; while it is open the
+// `sub-approvals` snapshot stream is the source of truth.
+setInterval(() => { if (!wsOpen()) refreshApprovals(); }, 4000);
 </script>
 </body>
 </html>

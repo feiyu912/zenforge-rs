@@ -2210,3 +2210,35 @@ fn webui_includes_the_web_search_settings_tab() {
         assert!(html.contains(needle), "webui missing `{needle}`");
     }
 }
+
+#[test]
+fn webui_includes_the_websocket_mux_wiring() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "/ws",
+        "sub-approvals",
+        "sub-jobs",
+        "sub-run",
+        "handleRunEventRecord",
+        "resolve_approval",
+        "cancel_run",
+        "WS · Connected",
+        "WS · Streaming",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}
+
+#[test]
+fn webui_includes_the_websocket_mux_reconnect_and_fallback() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "scheduleReconnect",
+        "wsBackoff",
+        "10000",
+        "startSse",
+        "wsOpen()",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}
