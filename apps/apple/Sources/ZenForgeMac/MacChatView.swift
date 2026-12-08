@@ -10,10 +10,13 @@ struct MacChatView: View {
     var workspaceName: String = "Workspace"
     var onOpenSettings: () -> Void = {}
     var onSelectWorkspace: () -> Void = {}
+    var onNewConversation: () -> Void = {}
 
     @State private var thread = ChatThread()
     @State private var modelLabel = "—"
     @State private var errorMessage: String?
+    @State private var showModelPopover = false
+    @State private var modelConfig: ModelConfigView?
     @FocusState private var composerFocused: Bool
 
     private var isStreaming: Bool {
@@ -29,6 +32,21 @@ struct MacChatView: View {
     /// Indices of `thread.messages` that are user turns, used for the jump rail.
     private var userTurnIndices: [Int] {
         thread.messages.indices.filter { thread.messages[$0].role == "user" }
+    }
+
+    /// Matches the composer draft against the `/` slash command palette.
+    private var slashQuery: String? {
+        let trimmed = chatModel.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), !trimmed.dropFirst().contains(" ") else { return nil }
+        return String(trimmed.dropFirst()).lowercased()
+    }
+
+    private var slashMatches: [SlashCommand] {
+        guard let query = slashQuery else { return [] }
+        if query.isEmpty { return SlashCommand.all }
+        return SlashCommand.all.filter {
+            $0.name.lowercased().contains(query) || $0.keywords.contains(query)
+        }
     }
 
     var body: some View {
@@ -189,6 +207,14 @@ struct MacChatView: View {
 
     private var composer: some View {
         VStack(spacing: 0) {
+            if !slashMatches.isEmpty {
+                slashPalette
+                    .frame(maxWidth: 740)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 8)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
             ComposerAmbientBackdrop(isStreaming: isStreaming)
                 .frame(height: 220)
                 .padding(.bottom, -220)
@@ -270,7 +296,10 @@ struct MacChatView: View {
             .help("Add workspace")
 
             Button {
-                onOpenSettings()
+                Task { await refreshModelConfig() }
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                    showModelPopover.toggle()
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "sparkle")
@@ -278,6 +307,9 @@ struct MacChatView: View {
                     Text(modelLabel)
                         .font(.system(size: 12))
                         .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .opacity(0.7)
                 }
                 .foregroundStyle(Theme.textSecondary)
                 .padding(.horizontal, 9)
@@ -286,7 +318,13 @@ struct MacChatView: View {
                 .hairline(Theme.border, radius: 13)
             }
             .buttonStyle(.plain)
-            .help("Model settings")
+            .help("Model & reasoning")
+            .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
+                ModelQuickPopover(client: client, modelConfig: modelConfig) {
+                    await refreshModelConfig()
+                }
+                .preferredColorScheme(.dark)
+            }
 
             Spacer(minLength: 0)
 
@@ -348,7 +386,7 @@ struct MacChatView: View {
     // MARK: - Actions
 
     private func load() async {
-        modelLabel = (try? await client.modelConfig().model) ?? modelLabel
+        await refreshModelConfig()
         guard let runId else {
             thread = ChatThread()
             return
@@ -364,6 +402,62 @@ struct MacChatView: View {
             thread = ChatThread(messages: messages, live: client.liveRun(runId), liveIndices: liveIndices)
         } catch {
             errorMessage = "Could not load run: \(error.localizedDescription)"
+        }
+    }
+
+    private func refreshModelConfig() async {
+        guard let config = try? await client.modelConfig() else { return }
+        modelConfig = config
+        updateModelLabel(from: config)
+    }
+
+    private func updateModelLabel(from config: ModelConfigView) {
+        let active = config.profiles.first(where: { $0.active || $0.id == config.activeProfile })
+        let effort = config.reasoningEffort.isEmpty ? "auto" : config.reasoningEffort
+        if let active {
+            let name = active.model.isEmpty ? active.provider : active.model
+            modelLabel = "\(name) · \(effort)"
+        } else {
+            modelLabel = "\(config.model.isEmpty ? config.provider : config.model) · \(effort)"
+        }
+    }
+
+    // MARK: - Slash commands
+
+    private var slashPalette: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(slashMatches) { command in
+                SlashCommandRow(command: command) {
+                    execute(command)
+                }
+            }
+        }
+        .padding(6)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .hairline(Theme.border, radius: 14)
+        .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+        .animation(.easeOut(duration: 0.14), value: slashQuery)
+    }
+
+    private func execute(_ command: SlashCommand) {
+        chatModel.draft = ""
+        switch command.id {
+        case "new":
+            onNewConversation()
+        case "bots":
+            NotificationCenter.default.post(name: .zenforgeOpenBots, object: nil)
+        case "team":
+            NotificationCenter.default.post(name: .zenforgeOpenInspector, object: "teams")
+        case "artifacts":
+            NotificationCenter.default.post(name: .zenforgeOpenInspector, object: "artifacts")
+        case "desktop":
+            NotificationCenter.default.post(name: .zenforgeOpenInspector, object: "desktop")
+        case "settings":
+            onOpenSettings()
+        case "cancel":
+            if isStreaming { Task { await cancel() } }
+        default:
+            break
         }
     }
 
@@ -630,5 +724,200 @@ struct ThemeSecondaryButton: ButtonStyle {
             )
             .hairline(Theme.border, radius: 7)
             .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Slash commands
+
+extension Notification.Name {
+    static let zenforgeOpenBots = Notification.Name("zenforge.openBots")
+    static let zenforgeOpenInspector = Notification.Name("zenforge.openInspector")
+}
+
+struct SlashCommand: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let title: String
+    let detail: String
+    let systemImage: String
+    let keywords: String
+
+    static let all: [SlashCommand] = [
+        SlashCommand(id: "new", name: "/new", title: "New conversation", detail: "Start a fresh thread", systemImage: "plus", keywords: "create fresh chat"),
+        SlashCommand(id: "bots", name: "/bots", title: "Automations", detail: "Open scheduled bots", systemImage: "cpu", keywords: "bot automation schedule"),
+        SlashCommand(id: "team", name: "/team", title: "Teams", detail: "Open multi-agent teams", systemImage: "person.3", keywords: "team agents"),
+        SlashCommand(id: "artifacts", name: "/artifacts", title: "Artifacts", detail: "Browse generated files", systemImage: "photo.on.rectangle", keywords: "files images"),
+        SlashCommand(id: "desktop", name: "/desktop", title: "Desktop control", detail: "Computer use status", systemImage: "desktopcomputer", keywords: "computer screenshot"),
+        SlashCommand(id: "settings", name: "/settings", title: "Settings", detail: "Models, web search, devices", systemImage: "gearshape", keywords: "config preferences"),
+        SlashCommand(id: "cancel", name: "/cancel", title: "Cancel run", detail: "Stop the streaming run", systemImage: "square.fill", keywords: "stop abort"),
+    ]
+}
+
+private struct SlashCommandRow: View {
+    let command: SlashCommand
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: command.systemImage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(hovering ? Theme.textPrimary : Theme.textSecondary)
+                    .frame(width: 22, height: 22)
+                    .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 6))
+                Text(command.name)
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                Text(command.title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(command.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textMuted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 32)
+            .background(hovering ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+// MARK: - Quick model & reasoning popover
+
+struct ModelQuickPopover: View {
+    let client: ZenForgeClient
+    let modelConfig: ModelConfigView?
+    let onChanged: () async -> Void
+
+    @State private var config: ModelConfigView?
+    @State private var errorMessage: String?
+    @State private var busy = false
+
+    private let reasoningOptions = ["auto", "low", "medium", "high"]
+
+    private var current: ModelConfigView? { config ?? modelConfig }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            section("Model Profile") {
+                if let profiles = current?.profiles, !profiles.isEmpty {
+                    VStack(spacing: 4) {
+                        ForEach(profiles) { profile in
+                            profileRow(profile)
+                        }
+                    }
+                } else {
+                    Text("No profiles")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textMuted)
+                }
+            }
+
+            section("Reasoning Effort") {
+                HStack(spacing: 4) {
+                    ForEach(reasoningOptions, id: \.self) { option in
+                        let active = (current?.reasoningEffort ?? "auto") == option
+                        Button {
+                            Task { await setReasoning(option) }
+                        } label: {
+                            Text(option.capitalized)
+                                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 26)
+                                .background(active ? Theme.surfaceHover : Theme.surface, in: RoundedRectangle(cornerRadius: 7))
+                                .hairline(active ? Theme.accentBlue : Theme.border, radius: 7)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(hex: 0xFF453A))
+                    .lineLimit(2)
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
+        .background(Theme.surface)
+        .task {
+            if let fetched = try? await client.modelConfig() { config = fetched }
+        }
+    }
+
+    private func profileRow(_ profile: ModelProfileView) -> some View {
+        let active = profile.active || profile.id == current?.activeProfile
+        return Button {
+            if !active { Task { await activate(profile) } }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(active ? Theme.accentBlue : Theme.textMuted)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(profile.name)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text("\(profile.provider) · \(profile.model.isEmpty ? "default" : profile.model)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 36)
+            .background(active ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(active || busy)
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .textCase(.uppercase)
+                .tracking(0.4)
+                .foregroundStyle(Theme.textMuted)
+            content()
+        }
+    }
+
+    private func activate(_ profile: ModelProfileView) async {
+        errorMessage = nil
+        busy = true
+        defer { busy = false }
+        do {
+            config = try await client.activateModelProfile(id: profile.id)
+            await onChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func setReasoning(_ effort: String) async {
+        errorMessage = nil
+        busy = true
+        defer { busy = false }
+        do {
+            config = try await client.setReasoningEffort(effort)
+            await onChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }

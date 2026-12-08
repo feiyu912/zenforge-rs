@@ -7,6 +7,8 @@ struct MacBotsView: View {
     @Binding var showCreateBot: Bool
 
     @State private var selectedBot: BotDefinition?
+    @State private var editingBot: BotDefinition?
+    @State private var memoriesBot: BotDefinition?
     @State private var errorMessage: String?
 
     var body: some View {
@@ -19,7 +21,13 @@ struct MacBotsView: View {
                 } else {
                     VStack(spacing: 10) {
                         ForEach(client.bots) { bot in
-                            BotRow(bot: bot, client: client, onActivity: { selectedBot = bot })
+                            BotRow(
+                                bot: bot,
+                                client: client,
+                                onActivity: { selectedBot = bot },
+                                onEdit: { editingBot = bot },
+                                onMemories: { memoriesBot = bot }
+                            )
                         }
                     }
                 }
@@ -32,6 +40,14 @@ struct MacBotsView: View {
         .background(Theme.canvas)
         .sheet(item: $selectedBot) { bot in
             BotActivitySheet(bot: bot, client: client)
+                .environment(\.zenforge, client)
+        }
+        .sheet(item: $editingBot) { bot in
+            EditBotSheet(bot: bot, client: client)
+                .environment(\.zenforge, client)
+        }
+        .sheet(item: $memoriesBot) { bot in
+            BotMemoriesSheet(bot: bot, client: client)
                 .environment(\.zenforge, client)
         }
         .task {
@@ -92,6 +108,8 @@ private struct BotRow: View {
     let bot: BotDefinition
     let client: ZenForgeClient
     let onActivity: () -> Void
+    let onEdit: () -> Void
+    let onMemories: () -> Void
 
     @State private var busy = false
 
@@ -144,6 +162,12 @@ private struct BotRow: View {
             }
             .buttonStyle(ThemeSecondaryButton())
             .disabled(busy)
+
+            Button("Edit", action: onEdit)
+                .buttonStyle(ThemeSecondaryButton())
+
+            Button("Memories", action: onMemories)
+                .buttonStyle(ThemeSecondaryButton())
 
             Button("Activity", action: onActivity)
                 .buttonStyle(ThemeSecondaryButton())
@@ -340,3 +364,247 @@ private struct BotActivitySheet: View {
         }
     }
 }
+
+// MARK: - Edit Bot
+
+private struct EditBotSheet: View {
+    let bot: BotDefinition
+    let client: ZenForgeClient
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var description: String
+    @State private var instructions: String
+    @State private var scheduleSpec: String
+    @State private var allowOverlap: Bool
+    @State private var errorMessage: String?
+    @State private var saving = false
+
+    init(bot: BotDefinition, client: ZenForgeClient) {
+        self.bot = bot
+        self.client = client
+        _name = State(initialValue: bot.name)
+        _description = State(initialValue: bot.description)
+        _instructions = State(initialValue: bot.instructions)
+        _scheduleSpec = State(initialValue: bot.scheduleSpec ?? "")
+        _allowOverlap = State(initialValue: bot.allowOverlap)
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Edit Bot")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+
+            VStack(alignment: .leading, spacing: 10) {
+                field("Name", text: $name)
+                field("Description", text: $description)
+                field("Schedule (cron, optional)", text: $scheduleSpec)
+                Toggle(isOn: $allowOverlap) {
+                    Text("Allow overlapping runs")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                .toggleStyle(.switch)
+                .tint(Theme.accentBlue)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Instructions")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.textMuted)
+                    TextEditor(text: $instructions)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Theme.textPrimary)
+                        .scrollContentBackground(.hidden)
+                        .frame(minHeight: 120)
+                        .padding(8)
+                        .background(Theme.codeBg, in: RoundedRectangle(cornerRadius: 8))
+                        .hairline(Theme.border, radius: 8)
+                }
+            }
+
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(hex: 0xFF453A))
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .buttonStyle(ThemeSecondaryButton())
+                    .keyboardShortcut(.cancelAction)
+                Button(saving ? "Saving…" : "Save") { Task { await save() } }
+                    .buttonStyle(ThemePrimaryButton())
+                    .disabled(!canSave || saving)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .background(Theme.sidebar)
+        .preferredColorScheme(.dark)
+    }
+
+    private func field(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+            .hairline(Theme.border, radius: 8)
+    }
+
+    private func save() async {
+        errorMessage = nil
+        saving = true
+        defer { saving = false }
+        do {
+            let trimmedSpec = scheduleSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = try await client.updateBot(
+                id: bot.id,
+                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                instructions: instructions,
+                scheduleSpec: trimmedSpec.isEmpty ? "" : trimmedSpec,
+                allowOverlap: allowOverlap
+            )
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Bot Memories
+
+private struct BotMemoriesSheet: View {
+    let bot: BotDefinition
+    let client: ZenForgeClient
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var memories: [MemoryEntry] = []
+    @State private var errorMessage: String?
+    @State private var loading = true
+
+    private var namespace: String {
+        bot.memoryNamespace.isEmpty ? bot.id : bot.memoryNamespace
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bot.name)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Memories · \(namespace)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                Spacer()
+                Button {
+                    Task { await load() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ThemeSecondaryButton())
+                Button("Done") { dismiss() }
+                    .buttonStyle(ThemeSecondaryButton())
+                    .keyboardShortcut(.defaultAction)
+            }
+
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(hex: 0xFF453A))
+            }
+
+            if loading && memories.isEmpty {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, minHeight: 180)
+            } else if memories.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "brain")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Theme.textMuted)
+                    Text("No Memories")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text("Learnings this bot stores for its namespace will appear here.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textMuted)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 220)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(memories) { entry in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(entry.text)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                HStack(spacing: 6) {
+                                    if !entry.scope.isEmpty {
+                                        badge(entry.scope)
+                                    }
+                                    if let project = entry.project, !project.isEmpty {
+                                        badge(project)
+                                    }
+                                    ForEach(entry.tags, id: \.self) { tag in
+                                        badge("#\(tag)")
+                                    }
+                                    Spacer(minLength: 0)
+                                    if !entry.createdAt.isEmpty {
+                                        Text(entry.createdAt)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(Theme.textMuted)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+                            .hairline(Theme.border, radius: 10)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 540, height: 480)
+        .background(Theme.sidebar)
+        .preferredColorScheme(.dark)
+        .task { await load() }
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    private func load() async {
+        loading = true
+        errorMessage = nil
+        defer { loading = false }
+        do {
+            memories = try await client.listBotMemories(namespace: namespace)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+

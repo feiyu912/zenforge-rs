@@ -20,6 +20,8 @@ public final class ZenForgeClient {
     public var artifacts: [ArtifactMeta] = []
     public var computerStatus: ComputerStatus? = nil
     public private(set) var runtimeConfig: RuntimeConfigView? = nil
+    public private(set) var modelConfigView: ModelConfigView? = nil
+    public private(set) var webConfigView: WebConfigView? = nil
     /// Active workspace root reported by `GET /config/runtime` (or set locally).
     public var currentWorkspace: String = ""
     public private(set) var liveStreams: [String: LiveRun] = [:]
@@ -212,6 +214,47 @@ public final class ZenForgeClient {
         return try await send(try request("GET", "/bots/\(Self.decodeID(id))/activity"), as: Wrapper.self).activity
     }
 
+    /// Updates the editable fields of one bot (`POST /bots/{id}`).
+    @discardableResult
+    public func updateBot(
+        id: String,
+        name: String,
+        description: String,
+        instructions: String,
+        scheduleSpec: String?,
+        allowOverlap: Bool
+    ) async throws -> BotDefinition {
+        struct Body: Encodable {
+            let name: String
+            let description: String
+            let instructions: String
+            let schedule_spec: String?
+            let allow_overlap: Bool
+        }
+        let trimmedSpec = scheduleSpec?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = Body(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            description: description,
+            instructions: instructions,
+            schedule_spec: (trimmedSpec?.isEmpty ?? true) ? "" : trimmedSpec,
+            allow_overlap: allowOverlap
+        )
+        let updated = try await send(try request("POST", "/bots/\(Self.decodeID(id))", body: body), as: BotDefinition.self)
+        if let index = bots.firstIndex(where: { $0.id == id }) { bots[index] = updated } else { bots.append(updated) }
+        return updated
+    }
+
+    /// Lists the memory entries visible in one project scope
+    /// (`GET /memories?scope=project&project=<namespace>`).
+    public func listBotMemories(namespace: String) async throws -> [MemoryEntry] {
+        struct Wrapper: Decodable { let memories: [MemoryEntry] }
+        let query = [
+            URLQueryItem(name: "scope", value: "project"),
+            URLQueryItem(name: "project", value: namespace),
+        ]
+        return try await send(try request("GET", "/memories", query: query), as: Wrapper.self).memories
+    }
+
     // MARK: - Devices & Pairing
 
     public func startPairing() async throws -> PairingStartResponse {
@@ -254,16 +297,168 @@ public final class ZenForgeClient {
     // MARK: - Config
 
     public func modelConfig() async throws -> ModelConfigView {
-        try await send(try request("GET", "/config/model"), as: ModelConfigView.self)
+        let view = try await send(try request("GET", "/config/model"), as: ModelConfigView.self)
+        modelConfigView = view
+        return view
     }
 
     public func webConfig() async throws -> WebConfigView {
-        try await send(try request("GET", "/config/web"), as: WebConfigView.self)
+        let view = try await send(try request("GET", "/config/web"), as: WebConfigView.self)
+        webConfigView = view
+        return view
     }
 
     public func testWebSearch(query: String? = nil) async throws -> WebProbeResult {
         struct Body: Encodable { let query: String? }
         return try await send(try request("POST", "/config/web/test", body: Body(query: query)), as: WebProbeResult.self)
+    }
+
+    /// Switches the active model profile (`POST /config/model` `{active_profile}`).
+    @discardableResult
+    public func activateModelProfile(id: String) async throws -> ModelConfigView {
+        struct Body: Encodable { let active_profile: String }
+        let view = try await send(try request("POST", "/config/model", body: Body(active_profile: id)), as: ModelConfigView.self)
+        modelConfigView = view
+        return view
+    }
+
+    /// Adds or updates one profile while keeping every other stored profile
+    /// intact, then activates it (`POST /config/model` with the full
+    /// `profiles` array). A blank `apiKey` keeps the stored key.
+    @discardableResult
+    public func saveModelProfile(
+        id: String? = nil,
+        name: String,
+        provider: String,
+        baseUrl: String,
+        model: String,
+        apiKey: String = ""
+    ) async throws -> ModelConfigView {
+        let current = (try? await modelConfig()) ?? modelConfigView ?? ModelConfigView(
+            provider: "fake", baseUrl: "", model: "", apiKeySet: false
+        )
+        let profileID = (id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? id! : nil)
+            ?? Self.makeProfileID(name: name, model: model)
+        struct ProfileBody: Encodable {
+            let id: String
+            let name: String
+            let provider: String
+            let base_url: String
+            let model: String
+            let api_key: String?
+        }
+        struct Body: Encodable {
+            let profiles: [ProfileBody]
+            let active_profile: String
+        }
+        var profiles: [ProfileBody] = current.profiles.map { existing in
+            if existing.id == profileID {
+                return ProfileBody(
+                    id: profileID,
+                    name: name.isEmpty ? existing.name : name,
+                    provider: provider.isEmpty ? existing.provider : provider,
+                    base_url: baseUrl,
+                    model: model.isEmpty ? existing.model : model,
+                    api_key: apiKey.isEmpty ? nil : apiKey
+                )
+            }
+            return ProfileBody(
+                id: existing.id,
+                name: existing.name,
+                provider: existing.provider,
+                base_url: existing.baseUrl,
+                model: existing.model,
+                api_key: nil
+            )
+        }
+        if !profiles.contains(where: { $0.id == profileID }) {
+            profiles.append(ProfileBody(
+                id: profileID,
+                name: name.isEmpty ? profileID : name,
+                provider: provider,
+                base_url: baseUrl,
+                model: model,
+                api_key: apiKey.isEmpty ? nil : apiKey
+            ))
+        }
+        let view = try await send(
+            try request("POST", "/config/model", body: Body(profiles: profiles, active_profile: profileID)),
+            as: ModelConfigView.self
+        )
+        modelConfigView = view
+        return view
+    }
+
+    /// Sets and persists the reasoning effort (`auto`/`low`/`medium`/`high`).
+    @discardableResult
+    public func setReasoningEffort(_ effort: String) async throws -> ModelConfigView {
+        struct Body: Encodable { let reasoning_effort: String }
+        let view = try await send(try request("POST", "/config/model", body: Body(reasoning_effort: effort)), as: ModelConfigView.self)
+        modelConfigView = view
+        return view
+    }
+
+    /// Probes the active model profile (or one named profile) and measures
+    /// round-trip latency (`POST /config/model/test`).
+    public func testModelConfig(profileId: String? = nil) async throws -> ModelProbeResult {
+        struct Body: Encodable { let profile_id: String? }
+        let started = Date()
+        let result = try await send(
+            try request("POST", "/config/model/test", body: Body(profile_id: profileId)),
+            as: ModelProbeResult.self
+        )
+        if result.latencyMs == nil {
+            return ModelProbeResult(
+                ok: result.ok,
+                latencyMs: UInt64(max(0, Date().timeIntervalSince(started) * 1000)),
+                error: result.error,
+                reply: result.reply
+            )
+        }
+        return result
+    }
+
+    /// Persists the web-search configuration (`POST /config/web`). Blank API
+    /// keys keep the stored values on the server.
+    @discardableResult
+    public func saveWebConfig(
+        searxngUrl: String,
+        jinaFallback: Bool,
+        rrfMerge: Bool,
+        exaKey: String = "",
+        tavilyKey: String = "",
+        braveKey: String = ""
+    ) async throws -> WebConfigView {
+        struct Body: Encodable {
+            let searxng_url: String
+            let jina_fallback: Bool
+            let rrf_merge: Bool
+            let exa_api_key: String?
+            let tavily_api_key: String?
+            let brave_api_key: String?
+        }
+        let body = Body(
+            searxng_url: searxngUrl,
+            jina_fallback: jinaFallback,
+            rrf_merge: rrfMerge,
+            exa_api_key: exaKey.isEmpty ? nil : exaKey,
+            tavily_api_key: tavilyKey.isEmpty ? nil : tavilyKey,
+            brave_api_key: braveKey.isEmpty ? nil : braveKey
+        )
+        let view = try await send(try request("POST", "/config/web", body: body), as: WebConfigView.self)
+        webConfigView = view
+        return view
+    }
+
+    private static func makeProfileID(name: String, model: String) -> String {
+        let base = [name, model]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? "profile"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let slug = String(base.lowercased().unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let suffix = String(UUID().uuidString.prefix(4)).lowercased()
+        return "\(slug.isEmpty ? "profile" : slug)-\(suffix)"
     }
 
     // MARK: - Runtime configuration (workspace / sandbox / approval)
