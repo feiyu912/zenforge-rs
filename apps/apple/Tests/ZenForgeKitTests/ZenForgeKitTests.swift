@@ -60,6 +60,67 @@ final class ZenForgeKitTests: XCTestCase {
         XCTAssertEqual(pairing.token, "secret-token")
     }
 
+    func testPairingStartDecodesOptionalLanIp() throws {
+        let withLan = try JSONDecoder().decode(
+            PairingStartResponse.self,
+            from: Data(#"{"code":"123456","expires_at":"2026-12-15T10:05:00Z","pair_path":"/#pair=123456","lan_ip":"192.168.1.10"}"#.utf8)
+        )
+        XCTAssertEqual(withLan.code, "123456")
+        XCTAssertEqual(withLan.pairPath, "/#pair=123456")
+        XCTAssertEqual(withLan.lanIp, "192.168.1.10")
+
+        let legacy = try JSONDecoder().decode(
+            PairingStartResponse.self,
+            from: Data(#"{"code":"654321","expires_at":"2026-12-15T10:05:00Z","pair_path":"/#pair=654321"}"#.utf8)
+        )
+        XCTAssertEqual(legacy.code, "654321")
+        XCTAssertNil(legacy.lanIp)
+    }
+
+    func testParsePairingQRPayload() {
+        let http = parsePairingQRPayload("http://192.168.1.10:8787/#pair=123456")
+        XCTAssertEqual(http?.serverURL, "http://192.168.1.10:8787")
+        XCTAssertEqual(http?.code, "123456")
+
+        let https = parsePairingQRPayload("https://zf.example/#pair=654321")
+        XCTAssertEqual(https?.serverURL, "https://zf.example")
+        XCTAssertEqual(https?.code, "654321")
+
+        let withPath = parsePairingQRPayload("http://192.168.1.10:8787/app/#pair=111111")
+        XCTAssertEqual(withPath?.serverURL, "http://192.168.1.10:8787/app")
+        XCTAssertEqual(withPath?.code, "111111")
+
+        let padded = parsePairingQRPayload("  http://10.0.0.5:8787/#pair=000042\n")
+        XCTAssertEqual(padded?.serverURL, "http://10.0.0.5:8787")
+        XCTAssertEqual(padded?.code, "000042")
+
+        let custom = parsePairingQRPayload("zenforge://pair?url=http%3A%2F%2F192.168.1.10%3A8787&code=246810")
+        XCTAssertEqual(custom?.serverURL, "http://192.168.1.10:8787")
+        XCTAssertEqual(custom?.code, "246810")
+
+        let customWithPath = parsePairingQRPayload("zenforge://pair?url=https%3A%2F%2Fzf.example%2Fapp&code=135790")
+        XCTAssertEqual(customWithPath?.serverURL, "https://zf.example/app")
+        XCTAssertEqual(customWithPath?.code, "135790")
+
+        let invalid = [
+            "",
+            "hello world",
+            "http://192.168.1.10:8787/",
+            "http://192.168.1.10:8787/#pair=12345",
+            "http://192.168.1.10:8787/#pair=1234567",
+            "http://192.168.1.10:8787/#pair=abcdef",
+            "ftp://192.168.1.10:8787/#pair=123456",
+            "#pair=123456",
+            "zenforge://pair?url=http%3A%2F%2F192.168.1.10%3A8787&code=abc",
+            "zenforge://pair?url=&code=123456",
+            "zenforge://pair?code=123456",
+            "zenforge://other?url=http%3A%2F%2Fh&code=123456",
+        ]
+        for raw in invalid {
+            XCTAssertNil(parsePairingQRPayload(raw), "expected nil for \(raw)")
+        }
+    }
+
     @MainActor
     func testRunHistoryAndConfigViews() throws {
         let summaryJSON = #"{"run_id":"r1","title":"Hi","status":"running","seq":4,"turn_count":2,"workspace":"/tmp","workspace_name":"tmp"}"#

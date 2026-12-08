@@ -69,6 +69,54 @@ struct ZenForgeKitRunner {
             try checkTrue(record.isTerminal && record.content == "done")
         }
 
+        register("decodesPairingStartWithOptionalLanIp") {
+            let withLan = try JSONDecoder().decode(PairingStartResponse.self, from: Data(#"{"code":"123456","expires_at":"2026-12-15T10:05:00Z","pair_path":"/#pair=123456","lan_ip":"192.168.1.10"}"#.utf8))
+            try checkTrue(withLan.code == "123456")
+            try checkTrue(withLan.pairPath == "/#pair=123456")
+            try checkTrue(withLan.lanIp == "192.168.1.10")
+            let legacy = try JSONDecoder().decode(PairingStartResponse.self, from: Data(#"{"code":"654321","expires_at":"2026-12-15T10:05:00Z","pair_path":"/#pair=654321"}"#.utf8))
+            try checkTrue(legacy.code == "654321")
+            try checkTrue(legacy.lanIp == nil)
+        }
+
+        register("parsePairingQRPayload") {
+            // http(s)://<host>[:port]/#pair=<code>
+            let http = parsePairingQRPayload("http://192.168.1.10:8787/#pair=123456")
+            try checkTrue(http?.serverURL == "http://192.168.1.10:8787")
+            try checkTrue(http?.code == "123456")
+            let https = parsePairingQRPayload("https://zf.example/#pair=654321")
+            try checkTrue(https?.serverURL == "https://zf.example")
+            try checkTrue(https?.code == "654321")
+            let withPath = parsePairingQRPayload("http://192.168.1.10:8787/app/#pair=111111")
+            try checkTrue(withPath?.serverURL == "http://192.168.1.10:8787/app")
+            try checkTrue(withPath?.code == "111111")
+            let padded = parsePairingQRPayload("  http://10.0.0.5:8787/#pair=000042\n")
+            try checkTrue(padded?.serverURL == "http://10.0.0.5:8787")
+            try checkTrue(padded?.code == "000042")
+
+            // zenforge://pair?url=<encoded_url>&code=<code>
+            let custom = parsePairingQRPayload("zenforge://pair?url=http%3A%2F%2F192.168.1.10%3A8787&code=246810")
+            try checkTrue(custom?.serverURL == "http://192.168.1.10:8787")
+            try checkTrue(custom?.code == "246810")
+            let customWithPath = parsePairingQRPayload("zenforge://pair?url=https%3A%2F%2Fzf.example%2Fapp&code=135790")
+            try checkTrue(customWithPath?.serverURL == "https://zf.example/app")
+            try checkTrue(customWithPath?.code == "135790")
+
+            // Invalid payloads
+            try checkTrue(parsePairingQRPayload("") == nil)
+            try checkTrue(parsePairingQRPayload("hello world") == nil)
+            try checkTrue(parsePairingQRPayload("http://192.168.1.10:8787/") == nil)
+            try checkTrue(parsePairingQRPayload("http://192.168.1.10:8787/#pair=12345") == nil)
+            try checkTrue(parsePairingQRPayload("http://192.168.1.10:8787/#pair=1234567") == nil)
+            try checkTrue(parsePairingQRPayload("http://192.168.1.10:8787/#pair=abcdef") == nil)
+            try checkTrue(parsePairingQRPayload("ftp://192.168.1.10:8787/#pair=123456") == nil)
+            try checkTrue(parsePairingQRPayload("#pair=123456") == nil)
+            try checkTrue(parsePairingQRPayload("zenforge://pair?url=http%3A%2F%2F192.168.1.10%3A8787&code=abc") == nil)
+            try checkTrue(parsePairingQRPayload("zenforge://pair?url=&code=123456") == nil)
+            try checkTrue(parsePairingQRPayload("zenforge://pair?code=123456") == nil)
+            try checkTrue(parsePairingQRPayload("zenforge://other?url=http%3A%2F%2Fh&code=123456") == nil)
+        }
+
         register("decodesBotDefinitionAndPairing") {
             let bot = try JSONDecoder().decode(BotDefinition.self, from: Data(#"{"id":"bot_1","name":"Watcher","description":"d","instructions":"i","created_at":"2026-12-15T10:00:00Z","updated_at":"2026-12-15T10:00:01Z"}"#.utf8))
             try checkTrue(bot.memoryNamespace == "bot_1")

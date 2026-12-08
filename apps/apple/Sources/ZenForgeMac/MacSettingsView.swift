@@ -62,29 +62,33 @@ struct MacSettingsView: View {
     private var pairingSection: some View {
         section("Pair an iPhone") {
             if let pairing {
-                HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("6-digit code").font(.caption).foregroundStyle(.secondary)
-                        Text(pairing.code)
-                            .font(.system(size: 40, weight: .bold, design: .monospaced))
-                            .tracking(6)
-                            .textSelection(.enabled)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Pair URL").font(.caption).foregroundStyle(.secondary)
-                        Text(pairURL(for: pairing))
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                            .lineLimit(2)
-                        Button {
-                            copy(pairURL(for: pairing))
-                            status = "Pair URL copied."
-                        } label: {
-                            Label("Copy Pair URL", systemImage: "doc.on.doc")
+                let url = pairURL(for: pairing)
+                HStack(alignment: .top, spacing: 20) {
+                    QRCodeView(url, size: 168)
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("6-digit code").font(.caption).foregroundStyle(.secondary)
+                            Text(pairing.code)
+                                .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                .tracking(5)
+                                .textSelection(.enabled)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Pair URL").font(.caption).foregroundStyle(.secondary)
+                            Text(url)
+                                .font(.callout.monospaced())
+                                .textSelection(.enabled)
+                                .lineLimit(3)
+                            Button {
+                                copy(url)
+                                status = "Pair URL copied."
+                            } label: {
+                                Label("Copy Pair URL", systemImage: "doc.on.doc")
+                            }
                         }
                     }
                 }
-                Text("Expires \(pairing.expiresAt). Enter this code (and server URL) on the iPhone app.")
+                Text("Scan this QR code with the ZenForge iPhone app, or enter the code and server URL manually. Expires \(pairing.expiresAt).")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -158,8 +162,21 @@ struct MacSettingsView: View {
 
     private func pairURL(for pairing: PairingStartResponse) -> String {
         var components = URLComponents(url: client.baseURL, resolvingAgainstBaseURL: false)
-        components?.fragment = String(pairing.pairPath.dropFirst()) // "#pair=123456"
-        return components?.url?.absoluteString ?? "\(client.baseURL.absoluteString)\(pairing.pairPath)"
+        // A phone on the LAN cannot reach the Mac's `127.0.0.1`; prefer the
+        // LAN IP advertised by the server when it is present.
+        if let lanIp = pairing.lanIp, !lanIp.isEmpty {
+            components?.host = lanIp
+        }
+        // `pair_path` is `/#pair=123456`; keep its fragment, falling back to
+        // the code so older servers still produce a scannable URL.
+        let fragment: String
+        if let hashIndex = pairing.pairPath.firstIndex(of: "#"), hashIndex < pairing.pairPath.endIndex {
+            fragment = String(pairing.pairPath[pairing.pairPath.index(after: hashIndex)...])
+        } else {
+            fragment = "pair=\(pairing.code)"
+        }
+        components?.fragment = fragment
+        return components?.url?.absoluteString ?? "\(client.baseURL.absoluteString)#\(fragment)"
     }
 
     private func copy(_ string: String) {

@@ -496,18 +496,90 @@ public struct PairingStartResponse: Codable, Hashable, Sendable {
     public let code: String
     public let expiresAt: String
     public let pairPath: String
+    /// LAN address advertised by the server so a phone on the same network can
+    /// reach it (the Mac may only see `127.0.0.1`). Absent on older servers.
+    public let lanIp: String?
 
-    public init(code: String, expiresAt: String, pairPath: String) {
+    public init(code: String, expiresAt: String, pairPath: String, lanIp: String? = nil) {
         self.code = code
         self.expiresAt = expiresAt
         self.pairPath = pairPath
+        self.lanIp = lanIp
     }
 
     enum CodingKeys: String, CodingKey {
         case code
         case expiresAt = "expires_at"
         case pairPath = "pair_path"
+        case lanIp = "lan_ip"
     }
+}
+
+/// Parsed pairing payload carried by a QR code.
+public struct PairingQRPayload: Hashable, Sendable {
+    public let serverURL: String
+    public let code: String
+
+    public init(serverURL: String, code: String) {
+        self.serverURL = serverURL
+        self.code = code
+    }
+}
+
+/// Parses the QR payloads emitted for pairing:
+///
+/// * `http(s)://<host>[:port]/#pair=<6-digit-code>`
+/// * `zenforge://pair?url=<encoded_url>&code=<6-digit-code>`
+///
+/// Returns `nil` when the string is neither format or the code is not a
+/// 6-digit number.
+public func parsePairingQRPayload(_ raw: String) -> (serverURL: String, code: String)? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+
+    if let payload = parseZenforgePairURL(trimmed) { return payload }
+    if let payload = parseHttpPairURL(trimmed) { return payload }
+    return nil
+}
+
+private func isSixDigitCode(_ value: String) -> Bool {
+    value.count == 6 && value.allSatisfy(\.isNumber)
+}
+
+private func parseZenforgePairURL(_ raw: String) -> (serverURL: String, code: String)? {
+    guard let components = URLComponents(string: raw),
+          components.scheme?.lowercased() == "zenforge",
+          components.host?.lowercased() == "pair" else { return nil }
+    let items = components.queryItems ?? []
+    guard let code = items.first(where: { $0.name == "code" })?.value,
+          isSixDigitCode(code),
+          let urlValue = items.first(where: { $0.name == "url" })?.value else { return nil }
+    let url = urlValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !url.isEmpty else { return nil }
+    return (serverURL: url, code: code)
+}
+
+private func parseHttpPairURL(_ raw: String) -> (serverURL: String, code: String)? {
+    guard let components = URLComponents(string: raw),
+          let scheme = components.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          let host = components.host, !host.isEmpty,
+          let fragment = components.fragment else { return nil }
+
+    let pairs = fragment.split(separator: "&", omittingEmptySubsequences: true)
+    guard let pair = pairs.first(where: { $0.hasPrefix("pair=") }) else { return nil }
+    let code = String(pair.dropFirst("pair=".count))
+    guard isSixDigitCode(code) else { return nil }
+
+    var base = URLComponents()
+    base.scheme = scheme
+    base.host = host
+    base.port = components.port
+    var path = components.path
+    while path.hasSuffix("/") { path.removeLast() }
+    base.path = path
+    guard let serverURL = base.url?.absoluteString else { return nil }
+    return (serverURL: serverURL, code: code)
 }
 
 public struct PairingCompleteResponse: Codable, Hashable, Sendable {

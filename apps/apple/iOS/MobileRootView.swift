@@ -126,6 +126,7 @@ struct PairingView: View {
     @State private var serverURL = ServerSettings.savedURL() ?? ""
     @State private var code = ""
     @State private var isBusy = false
+    @State private var showScanner = false
     @State private var errorMessage: String?
 
     private var canSubmit: Bool {
@@ -141,10 +142,27 @@ struct PairingView: View {
                             .font(.system(size: 40))
                             .foregroundStyle(.tint)
                         Text("Pair with your Mac").font(.largeTitle.bold())
-                        Text("Open ZenForge on your Mac → Settings & Pairing → Start Pairing, then enter the code below.")
+                        Text("Open ZenForge on your Mac → Settings & Pairing → Start Pairing, then scan the QR code or enter the code below.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+
+                    Button {
+                        errorMessage = nil
+                        showScanner = true
+                    } label: {
+                        HStack {
+                            if isBusy { ProgressView().tint(.white) }
+                            Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isBusy)
+
+                    Divider()
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Server URL").font(.caption).foregroundStyle(.secondary)
@@ -205,6 +223,16 @@ struct PairingView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showScanner) {
+                QRScannerView(
+                    onScan: { scanned in
+                        showScanner = false
+                        Task { await pair(scannedQR: scanned) }
+                    },
+                    onCancel: { showScanner = false }
+                )
+                .ignoresSafeArea()
+            }
         }
     }
 
@@ -221,6 +249,35 @@ struct PairingView: View {
             ServerSettings.saveURL(url)
             _ = try await candidate.completePairing(
                 code: code,
+                deviceName: UIDevice.current.name
+            )
+            onPaired(candidate)
+        } catch {
+            errorMessage = "Pairing failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Parses a scanned QR payload, fills in the form, and pairs automatically
+    /// using the embedded server URL + code.
+    private func pair(scannedQR raw: String) async {
+        errorMessage = nil
+        guard let payload = parsePairingQRPayload(raw) else {
+            errorMessage = "That QR code isn't a ZenForge pairing code. Try scanning again or enter the code manually."
+            return
+        }
+        let url = ServerSettings.normalized(payload.serverURL)
+        serverURL = url
+        code = payload.code
+        guard let candidate = ServerSettings.makeClient(url, tokenStore: tokenStore) else {
+            errorMessage = "The QR code contained an invalid server URL."
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            ServerSettings.saveURL(url)
+            _ = try await candidate.completePairing(
+                code: payload.code,
                 deviceName: UIDevice.current.name
             )
             onPaired(candidate)
