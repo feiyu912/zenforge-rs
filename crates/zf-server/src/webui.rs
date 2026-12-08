@@ -65,7 +65,54 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     transition: background .12s, color .12s;
   }
   .nav-item:hover, .nav-item.active { background: var(--hover); color: var(--text); }
-  .nav-item .left { display: flex; align-items: center; gap: 9px; }
+  .nav-item .left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .nav-item .left span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  svg.ic { width: 15px; height: 15px; flex-shrink: 0; display: inline-block; vertical-align: middle; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .seg { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 7px; font-size: 12px; color: var(--text-2); background: var(--surface-2); border: 1px solid var(--border); transition: border-color .12s, color .12s; }
+  .seg:hover { border-color: var(--border-strong); color: var(--text); }
+  .seg svg.ic { width: 14px; height: 14px; }
+
+  /* Workspace switcher */
+  .ws-switch { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .ws-select-row { display: flex; align-items: center; gap: 6px; }
+  .ws-select {
+    flex: 1; min-width: 0; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 8px; font-size: 12.5px; color: var(--text); outline: none;
+  }
+  .ws-select:focus { border-color: var(--accent); }
+  .ws-select option { background: var(--surface-2); color: var(--text); }
+  .ws-browse-btn {
+    display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+    padding: 6px 9px; border-radius: 8px; font-size: 12px; color: var(--text-2);
+    background: var(--surface); border: 1px solid var(--border);
+    transition: border-color .12s, color .12s, background .12s;
+  }
+  .ws-browse-btn:hover { border-color: var(--border-strong); color: var(--text); background: var(--hover); }
+  .ws-browse-btn svg.ic { width: 13px; height: 13px; }
+  .ws-current-path { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Workspace picker modal */
+  dialog.workspace-picker { width: min(600px, 94vw); }
+  .picker-crumbs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; color: var(--text-2); }
+  .picker-crumbs button { padding: 2px 6px; border-radius: 6px; color: var(--text-2); }
+  .picker-crumbs button:hover { background: var(--hover); color: var(--text); }
+  .picker-list {
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+    max-height: 44vh; overflow-y: auto; display: flex; flex-direction: column; padding: 4px;
+  }
+  .picker-row {
+    display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+    padding: 8px 10px; border-radius: 7px; font-size: 13px; color: var(--text-2);
+  }
+  .picker-row:hover { background: var(--hover); color: var(--text); }
+  .picker-row.up { color: var(--text-3); }
+  .picker-row.selected { background: var(--surface-2); color: var(--text); }
+  .picker-row svg.ic { width: 15px; height: 15px; color: var(--text-3); }
+  .picker-recent { display: flex; flex-wrap: wrap; gap: 6px; }
+  .picker-recent button { font-size: 11.5px; padding: 4px 10px; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); }
+  .picker-recent button:hover { border-color: var(--border-strong); color: var(--text); }
+  .picker-status { font-size: 12px; color: var(--text-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge.err { background: rgba(241, 96, 110, 0.18); color: var(--err); }
   .badge {
     font-size: 11px; padding: 1px 6px; border-radius: 99px;
     background: var(--accent-soft); color: var(--accent); font-weight: 600;
@@ -366,22 +413,36 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     background: rgba(241, 96, 110, 0.18); color: var(--err); border: 1px solid rgba(241, 96, 110, 0.45);
   }
 
+  /* Topbar inspector trigger with pending-approval count badge */
+  .inspector-btn { position: relative; }
+  .inspector-btn .badge {
+    position: absolute; top: -4px; right: -4px; min-width: 15px; height: 15px;
+    padding: 0 4px; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 9.5px; line-height: 1; border-radius: 99px;
+  }
+
   /* Right Inspector Drawer */
   aside.drawer {
-    width: 340px; flex-shrink: 0; background: var(--sidebar);
+    width: 360px; flex-shrink: 0; background: var(--sidebar);
     border-left: 1px solid var(--border);
     display: none; flex-direction: column;
   }
   aside.drawer.open { display: flex; }
   .drawer-tabs {
-    display: flex; gap: 4px; padding: 10px 10px 8px; border-bottom: 1px solid var(--border);
-    overflow-x: auto;
+    display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 10px 8px; border-bottom: 1px solid var(--border);
   }
   .tab-btn {
-    padding: 5px 9px; border-radius: 7px; font-size: 12px; color: var(--text-2); white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 8px; border-radius: 7px; font-size: 12px; color: var(--text-2); white-space: nowrap;
   }
+  .tab-btn svg.ic { width: 14px; height: 14px; }
   .tab-btn:hover { background: var(--hover); color: var(--text); }
   .tab-btn.active { background: var(--surface-2); color: var(--text); font-weight: 500; }
+
+  /* Bots panel: last scheduled timestamp, inline edit and memory entries */
+  .bot-edit { margin-top: 8px; }
+  .bot-edit textarea, .bot-edit input { font-size: 12.5px; }
+  .bot-memories { margin-top: 8px; }
   .drawer-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
@@ -568,7 +629,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   .artifact-file:hover { border-color: var(--border-strong); background: var(--hover); }
   .artifact-file .af-name { font-size: 12.5px; color: var(--text); word-break: break-all; }
   .artifact-file .af-meta { font-size: 10.5px; color: var(--text-3); font-family: var(--mono); word-break: break-all; }
-  .artifact-file .af-icon { font-size: 18px; color: var(--text-3); }
+  .artifact-file .af-icon { color: var(--text-3); display: inline-flex; }
+  .artifact-file .af-icon svg.ic { width: 17px; height: 17px; }
 
   /* Lightbox: dark full-screen viewer for one image artifact. */
   dialog.lightbox {
@@ -616,6 +678,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 
   @media (max-width: 900px) {
     aside.sidebar { width: 210px; }
+    .ws-current-path { display: none; }
     aside.drawer { position: fixed; right: 0; top: 46px; bottom: 0; z-index: 20; }
   }
 
@@ -666,6 +729,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     .approval-summary .btn-row .btn { flex: 1; }
     .turn-rail { display: none; }
     aside.drawer { width: 100%; left: 0; top: 46px; }
+    .ws-select { min-height: 40px; font-size: 16px; }
+    .ws-browse-btn { min-height: 40px; }
+    .picker-row { min-height: 44px; }
     .modal-tabs { overflow-x: auto; }
     .modal-body { padding: 14px 12px; max-height: 64vh; }
     .modal-foot { padding: 12px; }
@@ -679,29 +745,19 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 <div class="pair-toast" id="pairToast"></div>
 <div class="app">
   <aside class="sidebar" id="sidebar">
-    <button class="new-btn" id="newChat">+ New Conversation</button>
+    <button class="new-btn" id="newChat"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>New Conversation</span></button>
+
+    <div class="ws-switch" id="workspaceSwitcher">
+      <div class="ws-select-row">
+        <select class="ws-select" id="workspaceSelect" title="Switch workspace" aria-label="Workspace"></select>
+        <button class="ws-browse-btn" id="openWorkspacePicker" title="Browse for a workspace folder"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg><span>Browse...</span></button>
+      </div>
+      <span class="ws-current-path" id="workspaceCurrentPath"></span>
+    </div>
+
     <div class="nav-group">
-      <button class="nav-item" data-drawer="approvals">
-        <span class="left">&#9888; Approvals</span>
-        <span class="badge warn" id="approvalCount" style="display:none">0</span>
-      </button>
-      <button class="nav-item" data-drawer="jobs">
-        <span class="left">&#9776; Jobs &amp; Schedules</span>
-      </button>
-      <button class="nav-item" data-drawer="goals">
-        <span class="left">&#9733; Goals &amp; Memory</span>
-      </button>
-      <button class="nav-item" data-drawer="bots">
-        <span class="left">&#129302; Bots</span>
-      </button>
-      <button class="nav-item" data-drawer="teams">
-        <span class="left">&#129309; Teams</span>
-      </button>
-      <button class="nav-item" data-drawer="artifacts">
-        <span class="left">&#128444; Artifacts</span>
-      </button>
-      <button class="nav-item" data-drawer="desktop">
-        <span class="left">&#128421; Desktop</span>
+      <button class="nav-item" data-drawer="bots" id="openBots">
+        <span class="left"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 8V5M9 5h6M9 13h.01M15 13h.01M9 16.5h6"/></svg><span>Bots</span></span>
       </button>
     </div>
 
@@ -710,7 +766,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 
     <div class="sidebar-footer">
       <button class="nav-item" id="openSettings">
-        <span class="left">&#9881; Settings</span>
+        <span class="left"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.03a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15z"/></svg><span>Settings</span></span>
         <span class="badge" id="sidebarProvider">fake</span>
       </button>
     </div>
@@ -735,7 +791,11 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         </span>
         <span class="live-pill"><span class="live-dot" id="liveDot"></span><span id="liveLabel">Idle</span></span>
         <button class="cu-pill" id="cuPill" title="Desktop computer-use kill switch">Stop Desktop</button>
-        <button class="icon-btn" id="toggleDrawer" title="Toggle Inspector">&#9783;</button>
+        <button class="icon-btn inspector-btn" id="inspectorApprovals" title="Pending approvals" aria-label="Pending approvals">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.7-7 9-4-1.3-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+          <span class="badge warn" id="approvalCount" style="display:none">0</span>
+        </button>
+        <button class="icon-btn" id="toggleDrawer" title="Toggle Inspector" aria-label="Toggle Inspector"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
       </div>
     </header>
 
@@ -756,12 +816,12 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <div class="composer-bar">
           <div class="composer-pills">
             <button class="model-pill" id="modelPill" title="Switch model profile">
-              <span class="spark">&#10022;</span>
+              <span class="spark" style="display:inline-flex"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l1.8 5.6L19 9l-5.2 1.4L12 16l-1.8-5.6L5 9l5.2-1.4L12 2z"/></svg></span>
               <span id="modelPillText">fake</span>
               <span>&#9662;</span>
             </button>
             <span class="select-pill" title="Reasoning effort">
-              <span>&#129504;</span>
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4a4 4 0 0 0-3.5 5.9A3.5 3.5 0 0 0 7 16.5V17a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2v-.5a3.5 3.5 0 0 0-1.5-6.6A4 4 0 0 0 12 4z"/><path d="M10 21h4"/></svg>
               <select id="reasoningSelect">
                 <option value="auto">Auto</option>
                 <option value="low">Low</option>
@@ -781,22 +841,19 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       </div>
     </div>
   </section>
-
-  <aside class="drawer" id="drawer">
-    <div class="drawer-tabs">
-      <button class="tab-btn active" data-tab="approvals">Approvals</button>
-      <button class="tab-btn" data-tab="jobs">Jobs</button>
-      <button class="tab-btn" data-tab="goals">Goals</button>
-      <button class="tab-btn" data-tab="schedules">Schedules</button>
-      <button class="tab-btn" data-tab="memories">Memories</button>
-      <button class="tab-btn" data-tab="bots">Bots</button>
-      <button class="tab-btn" data-tab="teams">Teams</button>
-      <button class="tab-btn" data-tab="artifacts">Artifacts</button>
-      <button class="tab-btn" data-tab="desktop">Desktop</button>
-    </div>
-    <div class="drawer-body" id="drawerBody"></div>
-  </aside>
 </div>
+
+<aside class="drawer" id="drawer">
+  <div class="drawer-tabs" id="drawerTabs">
+    <button class="tab-btn active" data-tab="approvals"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.7-7 9-4-1.3-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg><span>Approvals</span></button>
+    <button class="tab-btn" data-tab="teams"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.5a5 5 0 0 1 5 5.1"/></svg><span>Teams</span></button>
+    <button class="tab-btn" data-tab="artifacts"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 16l5-4 4 3 3-2 4 3"/><circle cx="9" cy="10" r="1.4"/></svg><span>Artifacts</span></button>
+    <button class="tab-btn" data-tab="goals"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v3a5 5 0 0 1-10 0V4z"/><path d="M7 6H4a3 3 0 0 0 3 4M17 6h3a3 3 0 0 1-3 4M12 12v4M9 20h6M10 16h4"/></svg><span>Goals &amp; Memory</span></button>
+    <button class="tab-btn" data-tab="jobs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 10h6M9 14h6"/></svg><span>Jobs &amp; Schedules</span></button>
+    <button class="tab-btn" data-tab="desktop"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Desktop</span></button>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+</aside>
 
 <dialog class="modal" id="settingsModal">
   <div class="modal-head">
@@ -936,6 +993,26 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     <button class="lightbox-close" id="lightboxClose" aria-label="Close">&times;</button>
     <div class="lightbox-img" id="lightboxImg"></div>
     <div class="lightbox-meta" id="lightboxMeta"></div>
+  </div>
+</dialog>
+
+<dialog class="modal workspace-picker" id="workspacePickerModal">
+  <div class="modal-head">
+    <h3>Choose Workspace Folder</h3>
+    <button class="icon-btn" id="closeWorkspacePicker" aria-label="Close">&times;</button>
+  </div>
+  <div class="modal-body">
+    <div class="picker-crumbs" id="pickerCrumbs"></div>
+    <div class="section-label" style="padding:0 0 2px">Recent</div>
+    <div class="picker-recent" id="pickerRecent"></div>
+    <div class="picker-list" id="pickerList"></div>
+  </div>
+  <div class="modal-foot">
+    <span class="picker-status" id="pickerStatus"></span>
+    <div class="btn-row">
+      <button class="btn" id="cancelWorkspacePicker">Cancel</button>
+      <button class="btn primary" id="pickWorkspace">Select This Folder</button>
+    </div>
   </div>
 </dialog>
 
@@ -1332,6 +1409,8 @@ function approvalsUpdated() {
   const b = $('approvalCount');
   b.textContent = String(approvalsCache.length);
   b.style.display = approvalsCache.length ? '' : 'none';
+  const trigger = $('inspectorApprovals');
+  if (trigger) trigger.classList.toggle('has-pending', approvalsCache.length > 0);
   renderApprovalSummary();
 }
 
@@ -1346,7 +1425,7 @@ function renderApprovalSummary() {
   el.style.display = '';
   el.innerHTML = `
     <div class="info">
-      <div class="title">&#9888; ${approvalsCache.length} pending approval(s)</div>
+      <div class="title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="vertical-align:-3px;margin-right:4px"><path d="M12 3l9 16H3L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>${approvalsCache.length} pending approval(s)</div>
       <div class="summary">${esc(first.kind || '')} · ${esc(first.summary || first.id || '')}${more}</div>
     </div>
     <div class="btn-row">
@@ -1938,7 +2017,109 @@ function renderRuntimeBadges() {
   const composerBadge = $('composerModeBadge');
   composerBadge.textContent = `${mode} · ${approval}`;
   composerBadge.className = 'mode-badge ' + mode;
+  renderWorkspaceSwitcher(ws);
 }
+
+// ---- workspace switcher + visual folder picker ---------------------------
+let pickerPath = '';
+let workspaceRecents = [];
+
+function renderWorkspaceSwitcher(current) {
+  const select = $('workspaceSelect');
+  const pathEl = $('workspaceCurrentPath');
+  if (!select) return;
+  const ws = current || (runtimeCfg && runtimeCfg.workspace_root) || '';
+  pathEl.textContent = ws;
+  pathEl.title = ws;
+  const options = [];
+  if (ws) options.push(ws);
+  workspaceRecents.forEach((r) => { if (r && !options.includes(r)) options.push(r); });
+  select.innerHTML = options.map((p) => `<option value="${esc(p)}" ${p === ws ? 'selected' : ''}>${esc(workspaceName(p))}</option>`).join('');
+}
+
+async function selectWorkspace(path) {
+  if (!path) return;
+  $('cfgStatus').textContent = 'Switching workspace...';
+  try {
+    const cfg = await api('/config/runtime', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspace_root: path }),
+    });
+    runtimeCfg = cfg;
+    renderRuntimeBadges();
+    if (!$('rtWorkspace').value) $('rtWorkspace').value = cfg.workspace_root || '';
+    $('cfgStatus').textContent = `Workspace: ${cfg.workspace_root}`;
+    loadRuns();
+    renderCrumb();
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+    alert(e.message);
+  }
+}
+
+async function browseWorkspace(path) {
+  $('pickerStatus').textContent = 'Loading...';
+  try {
+    const q = path ? `?path=${encodeURIComponent(path)}` : '';
+    const data = await api(`/workspaces/browse${q}`);
+    pickerPath = data.current || '';
+    workspaceRecents = Array.isArray(data.recent) ? data.recent : [];
+    renderWorkspacePicker(data);
+  } catch (e) {
+    $('pickerStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+function renderPickerCrumbs(path) {
+  const crumbs = $('pickerCrumbs');
+  const parts = String(path || '').split('/').filter(Boolean);
+  let soFar = '';
+  const items = parts.map((seg) => {
+    soFar += '/' + seg;
+    return `<button data-crumb="${esc(soFar)}">${esc(seg)}</button>`;
+  });
+  crumbs.innerHTML = `<button data-crumb="/" title="Root">/</button>` + items.join('');
+  crumbs.querySelectorAll('[data-crumb]').forEach((b) => { b.onclick = () => browseWorkspace(b.dataset.crumb); });
+}
+
+function renderWorkspacePicker(data) {
+  renderPickerCrumbs(pickerPath);
+  $('pickerStatus').textContent = pickerPath;
+  const recentEl = $('pickerRecent');
+  const recent = (data.recent || []).filter(Boolean);
+  recentEl.innerHTML = recent.length
+    ? recent.map((r) => `<button data-recent="${esc(r)}" title="${esc(r)}">${esc(workspaceName(r))}</button>`).join('')
+    : '<span class="muted">No recent workspaces</span>';
+  recentEl.querySelectorAll('[data-recent]').forEach((b) => { b.onclick = () => browseWorkspace(b.dataset.recent); });
+
+  const listEl = $('pickerList');
+  const rows = [];
+  if (data.parent) {
+    rows.push(`<button class="picker-row up" data-dir="${esc(data.parent)}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span>.. (parent folder)</span></button>`);
+  }
+  (data.dirs || []).forEach((d) => {
+    rows.push(`<button class="picker-row" data-dir="${esc(d.path)}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg><span>${esc(d.name)}</span></button>`);
+  });
+  listEl.innerHTML = rows.join('') || '<div class="muted" style="padding:8px 10px">No subfolders here — you can still select this folder.</div>';
+  listEl.querySelectorAll('[data-dir]').forEach((b) => { b.onclick = () => browseWorkspace(b.dataset.dir); });
+}
+
+function openWorkspacePickerModal() {
+  pickerPath = (runtimeCfg && runtimeCfg.workspace_root) || '';
+  $('workspacePickerModal').showModal();
+  browseWorkspace(pickerPath);
+}
+
+$('workspaceSelect').onchange = (e) => { selectWorkspace(e.target.value); };
+$('openWorkspacePicker').onclick = openWorkspacePickerModal;
+$('closeWorkspacePicker').onclick = () => $('workspacePickerModal').close();
+$('cancelWorkspacePicker').onclick = () => $('workspacePickerModal').close();
+$('pickWorkspace').onclick = async () => {
+  const target = pickerPath;
+  if (!target) return;
+  await selectWorkspace(target);
+  $('workspacePickerModal').close();
+};
 
 async function saveRuntimeConfig() {
   $('cfgStatus').textContent = 'Saving runtime config...';
@@ -2044,72 +2225,12 @@ async function renderDrawer() {
           </div>
         </div>`).join('') : '<div class="muted">No pending approvals</div>';
       body.querySelectorAll('[data-a]').forEach((b) => { b.onclick = () => resolveApproval(b.dataset.a, b.dataset.d); });
-    } else if (activeTab === 'jobs') {
-      // Prefer the live WS `sub-jobs` snapshot; fall back to one HTTP read
-      // until the first snapshot lands.
-      if (!wsReady) {
-        const d = await api('/jobs');
-        jobsCache = d.jobs || [];
-      }
-      const list = jobsCache;
-      body.innerHTML = list.length ? list.map((j) => `<div class="card"><div class="title">${esc(j.id)}</div><div class="sub">${esc(j.status)}</div></div>`).join('') : '<div class="muted">No background jobs</div>';
     } else if (activeTab === 'goals') {
-      const d = await api('/goals');
-      const list = d.goals || [];
-      body.innerHTML = `
-        <div class="stack">
-          <input class="field" id="goalTitle" placeholder="New goal title..." />
-          <button class="btn primary" id="addGoal">Add Goal</button>
-        </div>
-        ${list.map((g) => `<div class="card"><div class="title">${esc(g.title)}</div><div class="sub">${esc(g.status)} &middot; ${esc(g.id)}</div></div>`).join('') || '<div class="muted">No goals yet</div>'}`;
-      $('addGoal').onclick = async () => {
-        const title = $('goalTitle').value.trim(); if (!title) return;
-        await api('/goals', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
-        renderDrawer();
-      };
-    } else if (activeTab === 'schedules') {
-      const d = await api('/schedules');
-      const list = d.schedules || [];
-      body.innerHTML = `
-        <div class="stack">
-          <input class="field" id="schedSpec" placeholder="Spec (e.g. every 1h or */10 * * * *)" />
-          <input class="field" id="schedTask" placeholder="Task prompt to run..." />
-          <button class="btn primary" id="addSched">Add Schedule</button>
-        </div>
-        ${list.map((s) => `
-          <div class="card">
-            <div class="title">${esc(s.spec || s.id)}</div>
-            <div class="sub">${esc(s.task || '')}</div>
-            <div class="btn-row" style="margin-top:8px">
-              <button class="btn" data-run-sched="${esc(s.task || '')}">Run Now</button>
-            </div>
-          </div>`).join('') || '<div class="muted">No schedules yet</div>'}`;
-      $('addSched').onclick = async () => {
-        const spec = $('schedSpec').value.trim();
-        const task = $('schedTask').value.trim();
-        if (!spec || !task) return;
-        await api('/schedules', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ spec, task }) });
-        renderDrawer();
-      };
-      body.querySelectorAll('[data-run-sched]').forEach((b) => {
-        b.onclick = () => { $('prompt').value = b.dataset.runSched; startRun(); };
-      });
+      await renderGoalsAndMemory(body);
+    } else if (activeTab === 'jobs') {
+      await renderJobsAndSchedules(body);
     } else if (activeTab === 'bots') {
       await renderBots(body);
-    } else if (activeTab === 'memories') {
-      const d = await api('/memories');
-      const list = d.memories || [];
-      body.innerHTML = `
-        <div class="stack">
-          <input class="field" id="memText" placeholder="Store a memory note..." />
-          <button class="btn primary" id="addMem">Save Memory</button>
-        </div>
-        ${list.map((m) => `<div class="card"><div class="title">${esc(m.id || m.scope || 'memory')}</div><div class="sub">${esc(m.content || m.text || '')}</div></div>`).join('') || '<div class="muted">No memories yet</div>'}`;
-      $('addMem').onclick = async () => {
-        const text = $('memText').value.trim(); if (!text) return;
-        await api('/memories', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, scope: 'user' }) });
-        renderDrawer();
-      };
     } else if (activeTab === 'teams') {
       await renderTeams(body);
     } else if (activeTab === 'artifacts') {
@@ -2120,6 +2241,76 @@ async function renderDrawer() {
   } catch (e) {
     body.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
   }
+}
+
+// ---- Goals & Memory: tracked goals + durable cross-conversation memories ---
+async function renderGoalsAndMemory(body) {
+  let goals = [];
+  let memories = [];
+  try { goals = ((await api('/goals')).goals) || []; } catch {}
+  try { memories = ((await api('/memories')).memories) || []; } catch {}
+  body.innerHTML = `
+    <div class="section-label" style="padding:0 0 2px">Goals</div>
+    <div class="stack">
+      <input class="field" id="goalTitle" placeholder="New goal title..." />
+      <button class="btn primary" id="addGoal">Add Goal</button>
+    </div>
+    ${goals.map((g) => `<div class="card"><div class="title">${esc(g.title)}</div><div class="sub">${esc(g.status)} &middot; ${esc(g.id)}</div></div>`).join('') || '<div class="muted">No goals yet</div>'}
+    <div class="section-label" style="padding:6px 0 2px">Memories</div>
+    <div class="stack">
+      <input class="field" id="memText" placeholder="Store a memory note..." />
+      <button class="btn primary" id="addMem">Save Memory</button>
+    </div>
+    ${memories.map((m) => `<div class="card"><div class="title">${esc(m.id || m.scope || 'memory')}</div><div class="sub">${esc(m.content || m.text || '')}</div></div>`).join('') || '<div class="muted">No memories yet</div>'}`;
+  $('addGoal').onclick = async () => {
+    const title = $('goalTitle').value.trim(); if (!title) return;
+    await api('/goals', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+    renderDrawer();
+  };
+  $('addMem').onclick = async () => {
+    const text = $('memText').value.trim(); if (!text) return;
+    await api('/memories', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, scope: 'user' }) });
+    renderDrawer();
+  };
+}
+
+// ---- Jobs & Schedules: background job snapshot + durable schedules ----------
+async function renderJobsAndSchedules(body) {
+  // Prefer the live WS `sub-jobs` snapshot; fall back to one HTTP read
+  // until the first snapshot lands.
+  if (!wsReady) {
+    const d = await api('/jobs');
+    jobsCache = d.jobs || [];
+  }
+  let schedules = [];
+  try { schedules = ((await api('/schedules')).schedules) || []; } catch {}
+  body.innerHTML = `
+    <div class="section-label" style="padding:0 0 2px">Schedules</div>
+    <div class="stack">
+      <input class="field" id="schedSpec" placeholder="Spec (e.g. every 1h or */10 * * * *)" />
+      <input class="field" id="schedTask" placeholder="Task prompt to run..." />
+      <button class="btn primary" id="addSched">Add Schedule</button>
+    </div>
+    ${schedules.map((s) => `
+      <div class="card">
+        <div class="title">${esc(s.spec || s.id)}</div>
+        <div class="sub">${esc(s.task || '')}</div>
+        <div class="btn-row" style="margin-top:8px">
+          <button class="btn" data-run-sched="${esc(s.task || '')}">Run Now</button>
+        </div>
+      </div>`).join('') || '<div class="muted">No schedules yet</div>'}
+    <div class="section-label" style="padding:6px 0 2px">Background Jobs</div>
+    ${(jobsCache || []).map((j) => `<div class="card"><div class="title">${esc(j.id)}</div><div class="sub">${esc(j.status)}</div></div>`).join('') || '<div class="muted">No background jobs</div>'}`;
+  $('addSched').onclick = async () => {
+    const spec = $('schedSpec').value.trim();
+    const task = $('schedTask').value.trim();
+    if (!spec || !task) return;
+    await api('/schedules', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ spec, task }) });
+    renderDrawer();
+  };
+  body.querySelectorAll('[data-run-sched]').forEach((b) => {
+    b.onclick = () => { $('prompt').value = b.dataset.runSched; startRun(); };
+  });
 }
 
 function refreshDrawer() { if ($('drawer').classList.contains('open')) renderDrawer(); }
@@ -2293,7 +2484,7 @@ async function renderArtifacts(body) {
       </button>`;
     }
     return `<button class="artifact-file" data-art="${esc(a.id)}" data-file="1" title="${esc(a.filename || a.id)}">
-      <span class="af-icon">&#128196;</span>
+      <span class="af-icon"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5"/></svg></span>
       <span class="af-name">${esc(a.filename || a.id)}</span>
       <span class="af-meta">${esc(a.mime_type || '')}</span>
       <span class="af-meta">${fmtBytes(a.size_bytes)} &middot; ${esc(String(a.sha256 || '').slice(0, 10))}</span>
@@ -2379,6 +2570,21 @@ function renderBotActivity(botId) {
     </div>`).join('')}</div>`;
 }
 
+function renderBotMemories(botId) {
+  const entries = botMemoriesCache[botId];
+  if (!entries) return '<div class="muted">No memories yet</div>';
+  if (!entries.length) return '<div class="muted">No memories yet</div>';
+  return `<div class="stack">${entries.map((m) => `
+    <div class="sub">
+      <strong>${esc(m.scope || 'project')}</strong>${m.created_at ? ` &middot; ${esc(String(m.created_at).slice(0, 19))}` : ''}
+      <br>${esc(m.text || m.content || '')}
+      ${Array.isArray(m.tags) && m.tags.length ? `<br><span class="muted">tags: ${esc(m.tags.join(', '))}</span>` : ''}
+    </div>`).join('')}</div>`;
+}
+
+let botMemoriesCache = {};
+let botEditing = null;
+
 async function renderBots(body) {
   const d = await api('/bots');
   const list = d.bots || [];
@@ -2396,12 +2602,31 @@ async function renderBots(body) {
       <div class="card" data-bot="${esc(b.id)}">
         <div class="title">${esc(b.name || b.id)} <span class="badge ${b.enabled ? 'ok' : ''}">${b.enabled ? 'enabled' : 'disabled'}</span></div>
         <div class="sub">namespace: ${esc(b.memory_namespace || b.id)}${b.schedule_spec ? ` &middot; schedule: ${esc(b.schedule_spec)}` : ''}</div>
+        ${b.last_scheduled_at ? `<div class="sub">last scheduled: ${esc(String(b.last_scheduled_at).slice(0, 19).replace('T', ' '))}</div>` : ''}
         <div class="btn-row" style="margin-top:8px">
           <button class="btn ok" data-bot-run="${esc(b.id)}">Run Now</button>
           <button class="btn" data-bot-toggle="${esc(b.id)}" data-bot-enabled="${b.enabled ? '1' : '0'}">${b.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="btn" data-bot-edit="${esc(b.id)}">Edit</button>
+          <button class="btn" data-bot-memories="${esc(b.id)}">Memories</button>
           <button class="btn" data-bot-activity="${esc(b.id)}">Activity</button>
           <button class="btn err" data-bot-delete="${esc(b.id)}">Delete</button>
         </div>
+        <div class="bot-edit" data-bot-edit-body="${esc(b.id)}" style="display:none">
+          <div class="stack">
+            <input class="field" data-e-name="${esc(b.id)}" placeholder="Bot name" value="${esc(b.name || '')}" />
+            <input class="field" data-e-desc="${esc(b.id)}" placeholder="Description (optional)" value="${esc(b.description || '')}" />
+            <textarea class="field" data-e-instructions="${esc(b.id)}" rows="3" placeholder="Instructions...">${esc(b.instructions || '')}</textarea>
+            <input class="field" data-e-schedule="${esc(b.id)}" placeholder="Schedule (optional)" value="${esc(b.schedule_spec || '')}" />
+            <label class="muted" style="display:flex;align-items:center;gap:6px">
+              <input type="checkbox" data-e-overlap="${esc(b.id)}" ${b.allow_overlap ? 'checked' : ''} /> Allow overlap
+            </label>
+            <div class="btn-row">
+              <button class="btn primary" data-bot-save="${esc(b.id)}">Save</button>
+              <button class="btn" data-bot-cancel="${esc(b.id)}">Cancel</button>
+            </div>
+          </div>
+        </div>
+        <div class="bot-memories" data-bot-memories-body="${esc(b.id)}" style="display:none">${botMemoriesCache[b.id] ? renderBotMemories(b.id) : ''}</div>
         <div data-bot-activity-body="${esc(b.id)}">${botActivityCache[b.id] ? renderBotActivity(b.id) : ''}</div>
       </div>`).join('') || '<div class="muted">No bots yet</div>'}`;
 
@@ -2449,6 +2674,68 @@ async function renderBots(body) {
     };
   });
 
+  body.querySelectorAll('[data-bot-edit]').forEach((b) => {
+    b.onclick = () => {
+      const id = b.dataset.botEdit;
+      botEditing = botEditing === id ? null : id;
+      body.querySelectorAll('[data-bot-edit-body]').forEach((el) => {
+        el.style.display = el.dataset.botEditBody === botEditing ? '' : 'none';
+      });
+    };
+  });
+
+  body.querySelectorAll('[data-bot-cancel]').forEach((b) => {
+    b.onclick = () => {
+      botEditing = null;
+      const pane = body.querySelector(`[data-bot-edit-body="${b.dataset.botCancel}"]`);
+      if (pane) pane.style.display = 'none';
+    };
+  });
+
+  body.querySelectorAll('[data-bot-save]').forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.botSave;
+      const val = (attr) => {
+        const el = body.querySelector(`[${attr}="${CSS.escape(id)}"]`);
+        return el ? el.value : '';
+      };
+      const payload = {
+        name: val('data-e-name'),
+        description: val('data-e-desc'),
+        instructions: val('data-e-instructions'),
+        schedule_spec: val('data-e-schedule'),
+        allow_overlap: (body.querySelector(`[data-e-overlap="${CSS.escape(id)}"]`) || {}).checked || false,
+      };
+      try {
+        await api(`/bots/${encodeURIComponent(id)}`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+        });
+        botEditing = null;
+        renderDrawer();
+      } catch (e) {
+        alert(e.message);
+      }
+    };
+  });
+
+  body.querySelectorAll('[data-bot-memories]').forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.botMemories;
+      const bot = list.find((x) => x.id === id) || {};
+      const namespace = bot.memory_namespace || id;
+      try {
+        const res = await api(`/memories?scope=project&project=${encodeURIComponent(namespace)}`);
+        botMemoriesCache[id] = res.memories || [];
+      } catch (e) {
+        alert(e.message);
+        return;
+      }
+      renderDrawer();
+      const pane = $('drawerBody').querySelector(`[data-bot-memories-body="${CSS.escape(id)}"]`);
+      if (pane) { pane.style.display = ''; pane.innerHTML = renderBotMemories(id); }
+    };
+  });
+
   body.querySelectorAll('[data-bot-activity]').forEach((b) => {
     b.onclick = async () => {
       const id = b.dataset.botActivity;
@@ -2466,16 +2753,49 @@ async function renderBots(body) {
     b.onclick = async () => {
       await api(`/bots/${encodeURIComponent(b.dataset.botDelete)}`, { method: 'DELETE' });
       delete botActivityCache[b.dataset.botDelete];
+      delete botMemoriesCache[b.dataset.botDelete];
       renderDrawer();
     };
   });
 }
 
+// Keeps the portal'd inspector drawer to the right edge of the stage so it
+// never covers the composer and reflows when a topbar toggle opens it.
+const stageEl = document.querySelector('.stage');
+function positionDrawer() {
+  const el = $('drawer');
+  const rect = stageEl.getBoundingClientRect();
+  el.style.top = innerWidth > 768 ? Math.max(0, rect.top) + 'px' : '46px';
+  el.style.right = innerWidth > 768 ? Math.max(0, innerWidth - rect.right) + 'px' : '0';
+}
+addEventListener('resize', positionDrawer);
+
+function syncDrawerTabs() {
+  const tabs = $('drawerTabs');
+  let bots = tabs.querySelector('[data-tab="bots"]');
+  if (activeTab === 'bots') {
+    if (!bots) {
+      bots = document.createElement('button');
+      bots.className = 'tab-btn';
+      bots.dataset.tab = 'bots';
+      bots.innerHTML = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 8V5M9 5h6M9 13h.01M15 13h.01M9 16.5h6"/></svg><span>Bots</span>';
+      bots.onclick = () => openDrawerTab('bots');
+      tabs.appendChild(bots);
+    }
+  } else if (bots) {
+    bots.remove();
+  }
+  tabs.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === activeTab));
+}
+
 function openDrawerTab(tab) {
   activeTab = tab;
+  syncDrawerTabs();
+  positionDrawer();
   $('drawer').classList.add('open');
   $('toggleDrawer').classList.add('active');
-  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  const botsBtn = $('openBots');
+  if (botsBtn) botsBtn.classList.toggle('active', tab === 'bots');
   renderDrawer();
 }
 
@@ -2490,8 +2810,8 @@ const SLASH_COMMANDS = [
   { cmd: '/new', desc: 'Start a new conversation', run: () => $('newChat').click() },
   { cmd: '/model', desc: 'Manage Model Profiles & test connection', run: () => openSettings('models') },
   { cmd: '/workspace', desc: 'Configure Workspace, Sandbox & Approval mode', run: () => openSettings('runtime') },
-  { cmd: '/memory', desc: 'Inspect or save durable cross-conversation memories', run: () => openDrawerTab('memories') },
-  { cmd: '/schedule', desc: 'Create or trigger scheduled tasks', run: () => openDrawerTab('schedules') },
+  { cmd: '/memory', desc: 'Inspect or save durable cross-conversation memories', run: () => openDrawerTab('goals') },
+  { cmd: '/schedule', desc: 'Create or trigger scheduled tasks', run: () => openDrawerTab('jobs') },
   { cmd: '/goal', desc: 'Inspect or create tracked goals', run: () => openDrawerTab('goals') },
   { cmd: '/bots', desc: 'Manage personal agent bots', run: () => openDrawerTab('bots') },
   { cmd: '/team', desc: 'Launch or inspect multi-agent team DAG runs', run: () => openDrawerTab('teams') },
@@ -2556,10 +2876,16 @@ $('prompt').addEventListener('input', (e) => {
 $('toggleDrawer').onclick = () => {
   const open = $('drawer').classList.toggle('open');
   $('toggleDrawer').classList.toggle('active', open);
-  if (open) renderDrawer();
+  const botsBtn = $('openBots');
+  if (botsBtn) botsBtn.classList.toggle('active', open && activeTab === 'bots');
+  if (open) { positionDrawer(); syncDrawerTabs(); renderDrawer(); }
 };
+$('inspectorApprovals').onclick = () => openDrawerTab('approvals');
 document.querySelectorAll('[data-drawer]').forEach((b) => { b.onclick = () => openDrawerTab(b.dataset.drawer); });
 document.querySelectorAll('.tab-btn').forEach((b) => { b.onclick = () => openDrawerTab(b.dataset.tab); });
+// The workspace switcher lives under the collapsed mobile sidebar, so tapping
+// any workspace control closes the slide-over first.
+$('workspaceSwitcher').addEventListener('click', closeSidebar);
 
 function showModalTab(tab) {
   modalTab = tab;

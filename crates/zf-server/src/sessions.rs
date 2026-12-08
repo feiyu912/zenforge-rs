@@ -93,6 +93,16 @@ impl SessionMetaStore {
             .get(run_id)
             .cloned()
     }
+
+    /// Every run id that has a recorded workspace binding.
+    pub fn run_ids(&self) -> Vec<String> {
+        self.bindings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
 }
 
 /// Writes `bindings` to `path` atomically (temp file + rename).

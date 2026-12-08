@@ -2325,7 +2325,45 @@ fn webui_includes_the_bots_drawer_tab() {
         "renderBots",
         "/toggle",
         "/activity",
+        // Bot edit + isolated memories view.
+        "data-bot-edit",
+        "data-bot-memories",
+        "last_scheduled_at",
+        "/memories?scope=project&project=",
+        "renderBotMemories",
     ] {
         assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}
+
+#[test]
+fn webui_includes_the_workspace_picker_and_clean_sidebar() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        // Visual folder picker wired to the browse endpoint and runtime config.
+        "workspacePickerModal",
+        "/workspaces/browse",
+        "workspaceSelect",
+        "openWorkspacePicker",
+        "Select This Folder",
+        "pickWorkspace",
+        "renderWorkspacePicker",
+        "data-crumb",
+        // Topbar inspector trigger with pending approval badge.
+        "inspectorApprovals",
+        "approvalCount",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+    // The old sidebar navigation buttons moved into the right inspector.
+    for removed in [
+        "<span class=\"left\">&#9888; Approvals</span>",
+        "&#129302; Bots",
+        "&#129309; Teams",
+        "&#128444; Artifacts",
+        "&#128421; Desktop",
+        "&#9733; Goals &amp; Memory",
+    ] {
+        assert!(!html.contains(removed), "webui still has `{removed}`");
     }
 }
