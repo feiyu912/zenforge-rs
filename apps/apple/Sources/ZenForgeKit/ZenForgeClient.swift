@@ -19,6 +19,9 @@ public final class ZenForgeClient {
     public var teams: [TeamRunRecord] = []
     public var artifacts: [ArtifactMeta] = []
     public var computerStatus: ComputerStatus? = nil
+    public private(set) var runtimeConfig: RuntimeConfigView? = nil
+    /// Active workspace root reported by `GET /config/runtime` (or set locally).
+    public var currentWorkspace: String = ""
     public private(set) var liveStreams: [String: LiveRun] = [:]
 
     @ObservationIgnored private var session: URLSession
@@ -261,6 +264,51 @@ public final class ZenForgeClient {
     public func testWebSearch(query: String? = nil) async throws -> WebProbeResult {
         struct Body: Encodable { let query: String? }
         return try await send(try request("POST", "/config/web/test", body: Body(query: query)), as: WebProbeResult.self)
+    }
+
+    // MARK: - Runtime configuration (workspace / sandbox / approval)
+
+    public func fetchRuntimeConfig() async throws -> RuntimeConfigView {
+        let config = try await send(try request("GET", "/config/runtime"), as: RuntimeConfigView.self)
+        applyRuntimeConfig(config)
+        return config
+    }
+
+    /// `POST /config/runtime` with `{"workspace_root": path}`; updates
+    /// `currentWorkspace` and returns the refreshed runtime configuration.
+    @discardableResult
+    public func setWorkspace(_ path: String) async throws -> RuntimeConfigView {
+        struct Body: Encodable { let workspace_root: String }
+        let config = try await send(
+            try request("POST", "/config/runtime", body: Body(workspace_root: path)),
+            as: RuntimeConfigView.self
+        )
+        applyRuntimeConfig(config)
+        return config
+    }
+
+    /// Known workspaces: the active one plus every workspace referenced by a
+    /// run, deduplicated while preserving first-seen order.
+    public var knownWorkspaces: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for path in [currentWorkspace] + runs.compactMap(\.workspace) {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    public static func workspaceName(of path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return path.isEmpty ? "No Workspace" : path }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private func applyRuntimeConfig(_ config: RuntimeConfigView) {
+        runtimeConfig = config
+        if !config.workspaceRoot.isEmpty { currentWorkspace = config.workspaceRoot }
     }
 
     // MARK: - Teams

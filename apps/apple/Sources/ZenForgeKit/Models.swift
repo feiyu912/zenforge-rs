@@ -696,6 +696,39 @@ public struct WebProbeResult: Codable, Hashable, Sendable {
     }
 }
 
+/// `GET/POST /config/runtime`: active workspace and safety modes.
+public struct RuntimeConfigView: Codable, Hashable, Sendable {
+    public let workspaceRoot: String
+    public let sandboxMode: String
+    public let approvalMode: String
+
+    public init(workspaceRoot: String, sandboxMode: String, approvalMode: String) {
+        self.workspaceRoot = workspaceRoot
+        self.sandboxMode = sandboxMode
+        self.approvalMode = approvalMode
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case workspaceRoot = "workspace_root"
+        case sandboxMode = "sandbox_mode"
+        case approvalMode = "approval_mode"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workspaceRoot = try c.decodeIfPresent(String.self, forKey: .workspaceRoot) ?? ""
+        sandboxMode = try c.decodeIfPresent(String.self, forKey: .sandboxMode) ?? ""
+        approvalMode = try c.decodeIfPresent(String.self, forKey: .approvalMode) ?? ""
+    }
+
+    /// Short directory name shown in the sidebar (`/a/zenforge-rs` -> `zenforge-rs`).
+    public var workspaceName: String {
+        let trimmed = workspaceRoot.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return workspaceRoot.isEmpty ? "No Workspace" : workspaceRoot }
+        return URL(fileURLWithPath: workspaceRoot).lastPathComponent
+    }
+}
+
 public struct JobRecord: Codable, Hashable, Sendable, Identifiable {
     public let id: String
     public let name: String

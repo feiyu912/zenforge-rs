@@ -145,6 +145,28 @@ final class ZenForgeKitTests: XCTestCase {
     }
 
     @MainActor
+    func testRuntimeConfigDecodingAndWorkspaceHelpers() throws {
+        let cfgJSON = #"{"workspace_root":"/Users/me/projects/zenforge-rs","sandbox_mode":"workspace_write","approval_mode":"ask"}"#
+        let cfg = try JSONDecoder().decode(RuntimeConfigView.self, from: Data(cfgJSON.utf8))
+        XCTAssertEqual(cfg.workspaceRoot, "/Users/me/projects/zenforge-rs")
+        XCTAssertEqual(cfg.sandboxMode, "workspace_write")
+        XCTAssertEqual(cfg.approvalMode, "ask")
+        XCTAssertEqual(cfg.workspaceName, "zenforge-rs")
+
+        let client = ZenForgeClient(baseURL: URL(string: "http://127.0.0.1:8787")!, tokenStore: InMemoryTokenStore(token: "t"))
+        XCTAssertEqual(client.knownWorkspaces, [])
+        client.currentWorkspace = "/Users/me/projects/zenforge-rs"
+        client.runs = [
+            RunSummary(runId: "r1", title: "a", status: "completed", seq: 1, turnCount: 1, workspace: "/Users/me/projects/zenforge-rs"),
+            RunSummary(runId: "r2", title: "b", status: "completed", seq: 2, turnCount: 1, workspace: "/Users/me/projects/other"),
+            RunSummary(runId: "r3", title: "c", status: "completed", seq: 3, turnCount: 1, workspace: nil),
+        ]
+        XCTAssertEqual(client.knownWorkspaces, ["/Users/me/projects/zenforge-rs", "/Users/me/projects/other"])
+        XCTAssertEqual(ZenForgeClient.workspaceName(of: "/Users/me/projects/zenforge-rs"), "zenforge-rs")
+        XCTAssertEqual(ZenForgeClient.workspaceName(of: "/"), "/")
+    }
+
+    @MainActor
     func testArtifactImagesParsing() {
         let text = "Took a screenshot: [artifact:image id=art_1 url=/artifacts/art_1 mime=image/png bytes=24][artifact:image id=art_2 url=/artifacts/art_2 mime=image/jpeg bytes=10] source=shot://desktop/1"
         let refs = parseArtifactImages(from: text)
