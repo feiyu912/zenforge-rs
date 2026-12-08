@@ -51,6 +51,7 @@ pub mod computer_use;
 pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
+mod qr;
 pub mod runtime_config;
 pub mod sessions;
 pub mod teams;
