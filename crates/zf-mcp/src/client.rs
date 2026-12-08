@@ -28,7 +28,8 @@ use crate::{McpError, Result};
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// How long `connect` waits for the server's initialize response.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Generous enough for cold-starting `npx` / package-runner MCP servers.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A tool advertised by `tools/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
