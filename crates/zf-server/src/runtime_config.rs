@@ -9,8 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use std::collections::BTreeSet;
+
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -304,6 +306,147 @@ pub async fn set_runtime_config(
     }
 }
 
+/// Most directory entries the workspace browser returns per listing.
+const MAX_BROWSE_DIRS: usize = 200;
+
+/// Query parameters of `GET /workspaces/browse`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BrowseParams {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// One subdirectory row of `GET /workspaces/browse`.
+#[derive(Clone, Debug, Serialize)]
+pub struct BrowseDir {
+    pub name: String,
+    pub path: String,
+}
+
+/// Recents + subdirectories of one directory, as served by
+/// `GET /workspaces/browse`.
+#[derive(Clone, Debug, Serialize)]
+pub struct BrowseResponse {
+    pub current: String,
+    pub parent: Option<String>,
+    pub recent: Vec<String>,
+    pub dirs: Vec<BrowseDir>,
+}
+
+/// The directory a `GET /workspaces/browse` call should list: the requested
+/// path when given, else the live `workspace_root`, else `$HOME`.
+fn browse_root(state: &AppState, requested: Option<&str>) -> String {
+    if let Some(path) = requested.map(str::trim).filter(|path| !path.is_empty()) {
+        return expand_tilde(path);
+    }
+    if let Some(workspace) = state.current_workspace()
+        && !workspace.trim().is_empty()
+    {
+        return workspace;
+    }
+    home_dir().unwrap_or_else(|| "/".to_string())
+}
+
+/// Expands a leading `~` against `$HOME`; other paths pass through unchanged.
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix('~') {
+        let rest = rest.trim_start_matches('/');
+        if let Some(home) = home_dir() {
+            return if rest.is_empty() {
+                home
+            } else {
+                format!("{}/{}", home.trim_end_matches('/'), rest)
+            };
+        }
+    }
+    path.to_string()
+}
+
+/// The operator's home directory, when the environment exposes one.
+fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+}
+
+/// The parent directory of `path`, or `None` at the filesystem root.
+fn parent_of(path: &str) -> Option<String> {
+    Path::new(path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .filter(|parent| !parent.is_empty())
+}
+
+/// Immediate subdirectories of `dir`: dot-prefixed entries skipped, sorted
+/// alphabetically, capped at [`MAX_BROWSE_DIRS`]. Unreadable directories list
+/// as empty so the browser can still show the path.
+fn list_subdirs(dir: &str) -> Vec<BrowseDir> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<BrowseDir> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !entry.path().is_dir() {
+                return None;
+            }
+            let path = entry.path().to_string_lossy().into_owned();
+            Some(BrowseDir { name, path })
+        })
+        .collect();
+    dirs.sort_by_key(|entry| entry.name.to_lowercase());
+    dirs.truncate(MAX_BROWSE_DIRS);
+    dirs
+}
+
+/// Recently used workspaces: the live `workspace_root` plus every workspace a
+/// run was bound to, deduplicated in order.
+fn recent_workspaces(state: &AppState) -> Vec<String> {
+    let mut recent: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    if let Some(workspace) = state.current_workspace()
+        && !workspace.trim().is_empty()
+        && seen.insert(workspace.clone())
+    {
+        recent.push(workspace);
+    }
+    for run_id in state.session_meta.run_ids() {
+        if let Some(workspace) = state.session_meta.workspace_of(&run_id)
+            && !workspace.trim().is_empty()
+            && seen.insert(workspace.clone())
+        {
+            recent.push(workspace);
+        }
+    }
+    recent
+}
+
+/// `GET /workspaces/browse[?path=...]`: lists subdirectories of the requested
+/// directory (defaulting to the live `workspace_root`, else `$HOME`).
+pub async fn browse_workspaces(
+    State(state): State<AppState>,
+    Query(params): Query<BrowseParams>,
+) -> Response {
+    let current = browse_root(&state, params.path.as_deref());
+    if !Path::new(&current).is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("`{current}` is not a directory") })),
+        )
+            .into_response();
+    }
+    let parent = parent_of(&current);
+    let dirs = list_subdirs(&current);
+    Json(BrowseResponse {
+        recent: recent_workspaces(&state),
+        current,
+        parent,
+        dirs,
+    })
+    .into_response()
+}
+
 /// Wraps every tool of `registry` so each call re-reads the live runtime
 /// configuration: `DenyAll` refuses every call, `ReadOnly` refuses the
 /// mutating tools, and `shell` calls are routed through a sandbox chosen from
@@ -440,5 +583,67 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = RuntimeConfigManager::new(RuntimeConfig::new(dir.path()), dir.path());
         assert!(manager.policy().is_none());
+    }
+
+    fn test_state(dir: &Path) -> AppState {
+        use crate::CyclingFakeModel;
+        use zf_model::CompletionResponse;
+        use zf_runtime::Runner;
+        use zf_store::{JsonlEventLog, MemoryCheckpointStore};
+        use zf_tools::ToolRegistry;
+
+        let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+        let runner = Runner::new(
+            Arc::new(CyclingFakeModel::new(vec![CompletionResponse::text("ok")])),
+            ToolRegistry::with_builtins(dir).unwrap(),
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            zf_core::Config {
+                max_steps: 4,
+                workspace_root: dir.to_path_buf(),
+            },
+        );
+        AppState::new(Arc::new(runner), event_log)
+    }
+
+    async fn browse_json(response: Response) -> serde_json::Value {
+        use http_body_util::BodyExt;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn browse_workspaces_lists_subdirectories_and_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("beta")).unwrap();
+        std::fs::create_dir(root.join("alpha")).unwrap();
+        std::fs::create_dir(root.join(".hidden")).unwrap();
+        std::fs::write(root.join("notes.txt"), "not a dir").unwrap();
+        let manager = RuntimeConfigManager::new(RuntimeConfig::new(root), dir.path());
+        let state = test_state(root).with_runtime_config(manager);
+
+        let response = browse_workspaces(
+            State(state),
+            Query(BrowseParams {
+                path: Some(root.to_string_lossy().into_owned()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = browse_json(response).await;
+        assert_eq!(body["current"], root.to_string_lossy().as_ref());
+        assert!(body["parent"].is_string(), "{body}");
+        let names: Vec<&str> = body["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert_eq!(
+            body["recent"].as_array().unwrap().first().unwrap(),
+            root.to_string_lossy().as_ref()
+        );
     }
 }
