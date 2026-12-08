@@ -70,9 +70,11 @@ struct MacRootView: View {
             if showInspector {
                 inspector
                     .frame(width: 340)
-                    .transition(.move(edge: .trailing))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showSidebar)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showInspector)
         .background(Theme.canvas)
         .environment(\.zenforge, client)
         .environment(chatModel)
@@ -113,7 +115,7 @@ struct MacRootView: View {
         VStack(spacing: 10) {
             HStack(spacing: 4) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { showSidebar.toggle() }
+                    showSidebar.toggle()
                 } label: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 13, weight: .medium))
@@ -349,7 +351,7 @@ struct MacRootView: View {
         HStack(spacing: 10) {
             if !showSidebar {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { showSidebar = true }
+                    showSidebar = true
                 } label: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 13, weight: .medium))
@@ -364,9 +366,11 @@ struct MacRootView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 3) {
-                Circle()
-                    .fill(client.wsConnected ? Color(hex: 0x34C759) : Color(hex: 0xFFB020))
-                    .frame(width: 6, height: 6)
+                StreamingPulseDot(
+                    color: client.wsConnected ? Color(hex: 0x34C759) : Color(hex: 0xFFB020),
+                    isActive: client.wsConnected
+                )
+                .frame(width: 16, height: 16)
             }
             .help(client.wsConnected ? "WebSocket connected" : "Offline")
 
@@ -387,7 +391,7 @@ struct MacRootView: View {
             .fixedSize()
 
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) { showInspector.toggle() }
+                showInspector.toggle()
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "sidebar.right")
@@ -552,9 +556,8 @@ private struct ConversationRow: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if running {
-                    Circle()
-                        .fill(Theme.accentBlue)
-                        .frame(width: 6, height: 6)
+                    StreamingPulseDot(color: Theme.accentBlue, isActive: true)
+                        .frame(width: 16, height: 16)
                 } else if let stamp = seqLabel(run) {
                     Text(stamp)
                         .font(.system(size: 11))
