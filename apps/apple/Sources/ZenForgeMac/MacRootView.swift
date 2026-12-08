@@ -15,6 +15,9 @@ struct MacRootView: View {
         case run(String)
         case bots
         case approvals
+        case teams
+        case artifacts
+        case computer
     }
 
     init(client: ZenForgeClient) {
@@ -68,6 +71,12 @@ struct MacRootView: View {
             Section("Workspace") {
                 Label("Bots", systemImage: "cpu")
                     .tag(Destination.bots as Destination?)
+                Label("Teams", systemImage: "person.3")
+                    .tag(Destination.teams as Destination?)
+                Label("Artifacts", systemImage: "photo.on.rectangle")
+                    .tag(Destination.artifacts as Destination?)
+                Label("Desktop & Browser", systemImage: "desktopcomputer")
+                    .tag(Destination.computer as Destination?)
                 approvalsRow
             }
 
@@ -145,6 +154,12 @@ struct MacRootView: View {
             MacBotsView(client: client, showCreateBot: $showCreateBot)
         case .approvals:
             MacApprovalsView(client: client)
+        case .teams:
+            TeamsView()
+        case .artifacts:
+            ArtifactsView()
+        case .computer:
+            ComputerControlView()
         }
     }
 }

@@ -38,6 +38,9 @@ struct MobileRootView: View {
         _ = try? await client.listRuns()
         _ = try? await client.listApprovals()
         _ = try? await client.listBots()
+        _ = try? await client.listTeams()
+        _ = try? await client.listArtifacts()
+        _ = try? await client.fetchComputerStatus()
     }
 }
 
@@ -66,10 +69,50 @@ private struct MobileTabs: View {
             .tabItem { Label("Bots", systemImage: "cpu") }
 
             NavigationStack {
+                TeamsView()
+            }
+            .tabItem { Label("Teams", systemImage: "person.3") }
+
+            NavigationStack {
+                ArtifactsView()
+            }
+            .tabItem { Label("Artifacts", systemImage: "photo.on.rectangle") }
+
+            NavigationStack {
+                MobileComputerView()
+            }
+            .tabItem { Label("Desktop", systemImage: "desktopcomputer") }
+
+            NavigationStack {
                 MobileSettingsView(client: client, onUnpair: onUnpair)
             }
             .tabItem { Label("Settings", systemImage: "gearshape") }
         }
+    }
+}
+
+/// iOS Desktop & Browser tab: the shared control bar plus computer status.
+private struct MobileComputerView: View {
+    @Environment(\.zenforge) private var client
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ComputerControlBar()
+            Divider()
+            List {
+                if let status = client?.computerStatus {
+                    LabeledContent("Desktop computer-use", value: status.enabled ? "Enabled" : "Disabled")
+                    LabeledContent("Kill switch", value: status.killed ? "Engaged" : "Released")
+                    LabeledContent("Browser MCP", value: status.browserEnabled ? "Enabled" : "Disabled")
+                    LabeledContent("Platform", value: status.platform.isEmpty ? "—" : status.platform)
+                } else {
+                    Text("Fetching computer-use status…").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Desktop & Browser")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { _ = try? await client?.fetchComputerStatus() }
     }
 }
 
@@ -241,7 +284,12 @@ struct MobileChatView: View {
                 withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
-        .safeAreaInset(edge: .top) { statusBar }
+        .safeAreaInset(edge: .top) {
+            VStack(spacing: 0) {
+                statusBar
+                ComputerControlBar()
+            }
+        }
         .safeAreaInset(edge: .bottom) { composer }
         .navigationTitle("Chat")
         .navigationBarTitleDisplayMode(.inline)

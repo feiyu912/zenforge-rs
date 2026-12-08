@@ -97,6 +97,41 @@ final class ZenForgeKitTests: XCTestCase {
     }
 
     @MainActor
+    func testTeamRunRecordDecoding() throws {
+        let json = #"""
+        {"team_id":"team","created_at":"2026-12-15T10:00:00Z","status":"completed","total_tokens":1234,
+         "results":[{"task_id":"research","role":"researcher","status":"succeeded","summary":"found sources","error":null,"tokens_used":500,"duration_ms":1200}],
+         "board_messages":[{"id":1,"team_id":"team","from":"researcher","to":null,"kind":"result","body":"done","created_at":"2026-12-15T10:00:05Z"}]}
+        """#
+        let record = try JSONDecoder().decode(TeamRunRecord.self, from: Data(json.utf8))
+        XCTAssertEqual(record.teamId, "team")
+        XCTAssertEqual(record.status, "completed")
+        XCTAssertEqual(record.totalTokens, 1234)
+        XCTAssertEqual(record.results.count, 1)
+        XCTAssertEqual(record.results[0].taskId, "research")
+        XCTAssertEqual(record.results[0].status, "succeeded")
+        XCTAssertEqual(record.results[0].tokensUsed, 500)
+        XCTAssertEqual(record.results[0].durationMs, 1200)
+        XCTAssertNil(record.results[0].error)
+        XCTAssertEqual(record.boardMessages.count, 1)
+        XCTAssertEqual(record.boardMessages[0].id, "1")
+        XCTAssertEqual(record.boardMessages[0].from, "researcher")
+        XCTAssertNil(record.boardMessages[0].to)
+        XCTAssertEqual(record.boardMessages[0].kind, "result")
+        XCTAssertNil(record.error)
+    }
+
+    @MainActor
+    func testComputerStatusDecoding() throws {
+        let json = #"{"enabled":true,"killed":false,"browser_enabled":true,"platform":"macos"}"#
+        let status = try JSONDecoder().decode(ComputerStatus.self, from: Data(json.utf8))
+        XCTAssertTrue(status.enabled)
+        XCTAssertFalse(status.killed)
+        XCTAssertTrue(status.browserEnabled)
+        XCTAssertEqual(status.platform, "macos")
+    }
+
+    @MainActor
     func testInMemoryTokenStoreRoundtrip() throws {
         let store = InMemoryTokenStore()
         XCTAssertNil(store.loadToken())

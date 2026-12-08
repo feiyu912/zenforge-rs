@@ -16,6 +16,9 @@ public final class ZenForgeClient {
     public private(set) var jobs: [JobRecord] = []
     public var bots: [BotDefinition] = []
     public var devices: [DeviceRecord] = []
+    public var teams: [TeamRunRecord] = []
+    public var artifacts: [ArtifactMeta] = []
+    public var computerStatus: ComputerStatus? = nil
     public private(set) var liveStreams: [String: LiveRun] = [:]
 
     @ObservationIgnored private var session: URLSession
@@ -258,6 +261,69 @@ public final class ZenForgeClient {
     public func testWebSearch(query: String? = nil) async throws -> WebProbeResult {
         struct Body: Encodable { let query: String? }
         return try await send(try request("POST", "/config/web/test", body: Body(query: query)), as: WebProbeResult.self)
+    }
+
+    // MARK: - Teams
+
+    public func listTeams() async throws -> [TeamRunRecord] {
+        struct Wrapper: Decodable { let teams: [TeamRunRecord] }
+        let wrapper = try await send(try request("GET", "/teams"), as: Wrapper.self)
+        teams = wrapper.teams
+        return wrapper.teams
+    }
+
+    public func runTeam(
+        tasks: [TeamTaskSpecInput],
+        maxConcurrency: Int? = nil,
+        teamMaxTokens: UInt64? = nil
+    ) async throws -> TeamRunRecord {
+        struct Body: Encodable {
+            let tasks: [TeamTaskSpecInput]
+            let max_concurrency: Int?
+            let team_max_tokens: UInt64?
+        }
+        let body = Body(tasks: tasks, max_concurrency: maxConcurrency, team_max_tokens: teamMaxTokens)
+        let record = try await send(try request("POST", "/teams/run", body: body), as: TeamRunRecord.self)
+        teams.removeAll { $0.teamId == record.teamId }
+        teams.insert(record, at: 0)
+        return record
+    }
+
+    // MARK: - Artifacts
+
+    public func listArtifacts() async throws -> [ArtifactMeta] {
+        struct Wrapper: Decodable { let artifacts: [ArtifactMeta] }
+        let wrapper = try await send(try request("GET", "/artifacts"), as: Wrapper.self)
+        artifacts = wrapper.artifacts
+        return wrapper.artifacts
+    }
+
+    // MARK: - Desktop / browser control
+
+    public func fetchComputerStatus() async throws -> ComputerStatus {
+        let status = try await send(try request("GET", "/computer/status"), as: ComputerStatus.self)
+        computerStatus = status
+        return status
+    }
+
+    public func killComputer() async throws -> ComputerStatus {
+        let status = try await send(try request("POST", "/computer/kill"), as: ComputerStatus.self)
+        computerStatus = status
+        return status
+    }
+
+    public func resumeComputer() async throws -> ComputerStatus {
+        let status = try await send(try request("POST", "/computer/resume"), as: ComputerStatus.self)
+        computerStatus = status
+        return status
+    }
+
+    /// Triggers a desktop screenshot on the server, which stores it as an
+    /// artifact, then refreshes `artifacts`.
+    public func captureDesktopScreenshot() async throws -> [ArtifactMeta] {
+        struct Empty: Encodable {}
+        _ = try await sendOK(try request("POST", "/computer/screenshot", body: Empty()))
+        return try await listArtifacts()
     }
 
     // MARK: - Live stream helpers
