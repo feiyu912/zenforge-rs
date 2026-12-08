@@ -53,6 +53,7 @@ pub mod memory_tools;
 pub mod model_config;
 pub mod runtime_config;
 pub mod sessions;
+pub mod teams;
 pub mod web_config;
 mod webui;
 pub mod ws_mux;
@@ -139,6 +140,9 @@ pub struct AppState {
     /// Desktop computer-use kill switch backing `/computer/*` and the
     /// `desktop_screenshot` / `desktop_action` tools; defaults to disabled.
     pub computer_use: Arc<computer_use::ComputerUseController>,
+    /// Recent team DAG runs backing `GET /teams` and `POST /teams/run`; the
+    /// default in-memory store keeps `/teams` working unconfigured.
+    pub teams: Arc<teams::TeamStore>,
     /// Durable `run_id -> workspace_root` bindings grouping `GET /runs` by
     /// workspace. The default in-memory store keeps `/runs` working
     /// unconfigured.
@@ -189,6 +193,7 @@ impl AppState {
             artifacts: None,
             bots: None,
             computer_use: Arc::new(computer_use::ComputerUseController::new(false)),
+            teams: Arc::new(teams::TeamStore::in_memory()),
             session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -273,6 +278,12 @@ impl AppState {
         computer_use: Arc<computer_use::ComputerUseController>,
     ) -> Self {
         self.computer_use = computer_use;
+        self
+    }
+
+    /// Wires the team run store behind `/teams` and `/teams/run`.
+    pub fn with_teams(mut self, teams: Arc<teams::TeamStore>) -> Self {
+        self.teams = teams;
         self
     }
 
@@ -364,6 +375,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/computer/status", get(computer_use::status))
         .route("/computer/kill", post(computer_use::kill))
         .route("/computer/resume", post(computer_use::resume))
+        .route("/computer/screenshot", post(computer_use::screenshot))
+        .route("/teams", get(teams::list))
+        .route("/teams/run", post(teams::run))
         .route("/ws", get(ws_mux::handle))
         .route("/api/remote.mux", get(ws_mux::handle))
         .merge(bots::router());

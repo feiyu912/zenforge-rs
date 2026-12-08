@@ -541,9 +541,10 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     // Desktop computer-use tools are strictly opt-in: only `--computer-use`
     // registers them, and the shared controller backs the `/computer/*` kill
     // switch so the operator can stop them mid-run.
-    let computer_use = Arc::new(zf_server::computer_use::ComputerUseController::new(
-        args.computer_use,
-    ));
+    let computer_use = Arc::new(
+        zf_server::computer_use::ComputerUseController::new(args.computer_use)
+            .with_browser(args.browser),
+    );
     if args.computer_use {
         tools.register(Arc::new(
             zf_server::computer_use::DesktopScreenshotTool::new(
@@ -641,6 +642,10 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_server::bots::BotSupervisor::open(&args.data_dir)
             .map_err(|error| std::io::Error::other(format!("open bot supervisor: {error}")))?,
     );
+    let teams = Arc::new(
+        zf_server::teams::TeamStore::open(&args.data_dir)
+            .map_err(|error| std::io::Error::other(format!("open team store: {error}")))?,
+    );
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
@@ -656,6 +661,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_artifacts(artifacts)
     .with_bots(bots)
     .with_computer_use(computer_use)
+    .with_teams(teams)
     .with_session_meta(session_meta)
     .with_devices(devices)
     .with_auth(args.require_auth)
