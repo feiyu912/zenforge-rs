@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -212,17 +212,102 @@ fn unauthorized() -> Response {
 }
 
 /// `POST /pairing/start` — loopback or authenticated callers only.
+///
+/// Besides the 6-digit code it returns the host's non-loopback LAN/Tailscale
+/// IPv4 (when one is detectable), a best-effort full pair URL and a scannable
+/// QR-code SVG for that URL.
 async fn start_pairing(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !(is_loopback(None, &headers) || valid_token(&state, &headers, None)) {
         return unauthorized();
     }
     let (code, expires_at) = state.devices.start_pairing();
+    let lan_ip = local_lan_ip();
+    let host = headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let pair_url = pair_url(lan_ip.as_deref(), host.as_deref(), &code);
+    let qr_svg = crate::qr::svg(&pair_url).unwrap_or_default();
     Json(serde_json::json!({
         "code": code,
         "expires_at": expires_at,
         "pair_path": format!("/#pair={code}"),
+        "lan_ip": lan_ip,
+        "pair_url": pair_url,
+        "qr_svg": qr_svg,
     }))
     .into_response()
+}
+
+/// Best-effort non-loopback LAN/Tailscale IPv4 address of the host.
+///
+/// Binds a UDP socket to an ephemeral port and connects it to a public
+/// address: `connect` on UDP only fixes the kernel's route selection, so no
+/// packet leaves the machine, and `local_addr` reports the interface address
+/// that would be used. Returns `None` when there's no route (offline host).
+fn local_lan_ip() -> Option<String> {
+    let bind = UdpSocket::bind("0.0.0.0:0").ok()?;
+    bind.connect("8.8.8.8:80").ok()?;
+    let ip = bind.local_addr().ok()?.ip();
+    match ip {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
+/// Renders a QR-code SVG for an arbitrary pair URL chosen in the console
+/// (e.g. after the operator edits the Host/IP field). Only accepts `http://`
+/// and `https://` URLs so it cannot be turned into a generic string encoder.
+async fn render_pair_qr(Json(body): Json<PairQrRequest>) -> Response {
+    let url = body.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "url must start with http:// or https://" })),
+        )
+            .into_response();
+    }
+    match crate::qr::svg(url) {
+        Some(svg) => Json(serde_json::json!({ "qr_svg": svg })).into_response(),
+        None => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "url is too long to encode as a QR code" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairQrRequest {
+    url: String,
+}
+
+/// Builds the URL a phone should open to complete pairing. Uses the `Host`
+/// header's port (defaulting to `8787`), keeps an already-routable host
+/// verbatim, and substitutes the detected `lan_ip` when the request arrived
+/// over loopback.
+fn pair_url(lan_ip: Option<&str>, host: Option<&str>, code: &str) -> String {
+    let (host_name, port) = match host {
+        Some(authority) => match host_without_port(authority) {
+            Some(name) => {
+                let port = authority
+                    .rsplit_once(':')
+                    .map(|(_, port)| port)
+                    .filter(|port| !port.is_empty())
+                    .unwrap_or("8787");
+                (name, port.to_string())
+            }
+            None => ("localhost".to_string(), "8787".to_string()),
+        },
+        None => ("localhost".to_string(), "8787".to_string()),
+    };
+    let target_host = match lan_ip {
+        Some(ip) if matches!(host_name.as_str(), "localhost" | "127.0.0.1" | "[::1]") => {
+            ip.to_string()
+        }
+        _ => host_name,
+    };
+    format!("http://{target_host}:{port}/#pair={code}")
 }
 
 #[derive(Deserialize)]
@@ -379,6 +464,7 @@ pub(crate) fn layer(state: AppState, router: Router<AppState>) -> Router<AppStat
     router
         .route("/pairing/start", post(start_pairing))
         .route("/pairing/complete", post(complete_pairing))
+        .route("/pairing/qr", post(render_pair_qr))
         .route("/devices", get(list_devices))
         .route("/devices/{id}", delete(remove_device))
         .route("/manifest.webmanifest", get(manifest))
@@ -464,6 +550,132 @@ mod tests {
             done["token"].as_str().unwrap().to_string(),
             done["device"]["id"].as_str().unwrap().to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn pairing_start_returns_scannable_qr_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(state(dir.path(), false));
+        let response = app.oneshot(post("/pairing/start", "{}")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = json(response).await;
+        let code = value["code"].as_str().unwrap();
+        let pair_path = value["pair_path"].as_str().unwrap();
+        assert_eq!(pair_path, format!("/#pair={code}"));
+
+        let svg = value["qr_svg"].as_str().unwrap();
+        assert!(svg.starts_with("<svg"), "{svg}");
+        assert!(svg.contains("<rect"), "{svg}");
+        assert!(svg.contains("fill=\"#000000\""), "{svg}");
+        assert!(svg.contains("fill=\"#ffffff\""), "{svg}");
+        // Every square module is unit-sized: matrix is a whole number of them,
+        // 29 or 33 modules wide (plus 4 quiet-zone modules per side).
+        let total: usize = svg
+            .split("viewBox=\"0 0 ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|token| token.parse().ok())
+            .expect("viewBox size");
+        assert!(matches!(total, 33 | 37 | 41), "unexpected viewBox {total}");
+
+        // Reconstruct the matrix from the rect coordinates and verify the
+        // three finder patterns and their light separators.
+        let mut cells = vec![vec![false; total]; total];
+        for rect in svg.split("<rect ").skip(1) {
+            let attr = |name: &str| -> Option<usize> {
+                // `name` is like `x="`; the value runs to the next quote.
+                let start = rect.find(name)? + name.len();
+                rect[start..].split('"').next()?.parse().ok()
+            };
+            if let (Some(x), Some(y), Some(width), Some(height)) = (
+                attr("x=\""),
+                attr("y=\""),
+                attr("width=\""),
+                attr("height=\""),
+            ) {
+                assert_eq!((width, height), (1, 1), "module rect must be 1×1");
+                cells[y][x] = true;
+            }
+        }
+        let size = total - 8;
+        for (top, left) in [(4usize, 4usize), (4, size + 4 - 7), (size + 4 - 7, 4)] {
+            for r in 0..7 {
+                for c in 0..7 {
+                    let expected = (r == 0 || r == 6 || c == 0 || c == 6)
+                        || ((2..=4).contains(&r) && (2..=4).contains(&c));
+                    assert_eq!(
+                        cells[top + r][left + c],
+                        expected,
+                        "finder at ({top},{left}) cell ({r},{c})"
+                    );
+                }
+            }
+        }
+        assert!(
+            !cells[4 + 7][4..4 + 8].iter().any(|&d| d),
+            "light separator"
+        );
+        assert_eq!(value["lan_ip"].as_str().map(str::to_string), local_lan_ip());
+    }
+
+    #[tokio::test]
+    async fn render_pair_qr_validates_url_and_returns_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(state(dir.path(), false));
+        let ok = app
+            .clone()
+            .oneshot(post(
+                "/pairing/qr",
+                r#"{"url":"http://192.168.1.23:8787/#pair=123456"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let value = json(ok).await;
+        let svg = value["qr_svg"].as_str().unwrap();
+        assert!(svg.starts_with("<svg") && svg.contains("<rect"), "{svg}");
+
+        let bad = app
+            .clone()
+            .oneshot(post("/pairing/qr", r#"{"url":"javascript:alert(1)"}"#))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let huge = app
+            .oneshot(post(
+                "/pairing/qr",
+                &format!(r#"{{"url":"http://a/{}"}}"#, "x".repeat(600)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(huge.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn pair_url_substitutes_lan_ip_for_loopback_hosts() {
+        assert_eq!(
+            pair_url(Some("192.168.1.23"), Some("127.0.0.1:8787"), "123456"),
+            "http://192.168.1.23:8787/#pair=123456"
+        );
+        assert_eq!(
+            pair_url(Some("100.64.0.7"), Some("localhost:9000"), "123456"),
+            "http://100.64.0.7:9000/#pair=123456"
+        );
+        // An explicit non-loopback host is kept verbatim.
+        assert_eq!(
+            pair_url(Some("192.168.1.23"), Some("10.0.0.5:8787"), "123456"),
+            "http://10.0.0.5:8787/#pair=123456"
+        );
+        // Offline (no LAN IP): loopback host survives.
+        assert_eq!(
+            pair_url(None, Some("localhost:8787"), "123456"),
+            "http://localhost:8787/#pair=123456"
+        );
+        assert_eq!(
+            pair_url(Some("192.168.1.23"), None, "123456"),
+            "http://192.168.1.23:8787/#pair=123456"
+        );
     }
 
     #[tokio::test]
