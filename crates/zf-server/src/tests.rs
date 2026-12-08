@@ -1930,8 +1930,23 @@ fn webui_groups_sessions_by_workspace_and_renders_the_turn_rail() {
     );
 }
 
-// ---- workspace binding on sessions --------------------------------------
+#[test]
+fn webui_wires_teams_artifacts_and_desktop_panels() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "data-tab=\"teams\"",
+        "data-tab=\"artifacts\"",
+        "data-tab=\"desktop\"",
+        "/teams/run",
+        "/computer/screenshot",
+        "artifactLightbox",
+        "artifactUrl",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}
 
+// ---- workspace binding on sessions --------------------------------------
 /// State like [`sqlite_session_state`] whose runs are bound to `workspace`,
 /// with the bindings and runtime config persisted under `dir`.
 fn workspace_session_state(

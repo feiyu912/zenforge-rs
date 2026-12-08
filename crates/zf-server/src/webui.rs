@@ -483,6 +483,125 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   .pair-toast.show { display: block; }
   .pair-toast.err { background: rgba(241, 96, 110, 0.16); border-color: rgba(241, 96, 110, 0.5); color: var(--err); }
 
+  /* Teams panel: preset launchers, task builder and DAG cards. */
+  .panel-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .panel-row .btn { flex: 1; min-width: 120px; }
+  .dag { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .dag-task {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px;
+    position: relative;
+  }
+  .dag-task::after {
+    content: ''; position: absolute; left: 18px; bottom: -9px; width: 1px; height: 8px; background: var(--border-strong);
+  }
+  .dag-task:last-child::after { display: none; }
+  .dag-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .dag-head .task-id { font-family: var(--mono); font-size: 12px; color: var(--text); font-weight: 600; }
+  .dag-head .spacer { flex: 1; }
+  .role-pill {
+    font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--accent); text-transform: capitalize;
+  }
+  .status-badge {
+    font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 99px;
+    background: var(--surface); color: var(--text-3); text-transform: capitalize;
+  }
+  .status-badge.succeeded { background: rgba(62, 207, 142, 0.16); color: var(--ok); }
+  .status-badge.failed { background: rgba(241, 96, 110, 0.16); color: var(--err); }
+  .status-badge.skipped { background: rgba(154, 161, 174, 0.14); color: var(--text-3); }
+  .status-badge.running { background: var(--accent-soft); color: var(--accent); }
+  .dag-task .meta { font-size: 11px; color: var(--text-3); margin-top: 4px; font-family: var(--mono); }
+  .dag-task .summary { font-size: 12px; color: var(--text-2); margin-top: 5px; word-break: break-word; white-space: pre-wrap; }
+  .dag-task .summary.err { color: var(--err); }
+  .board-toggle { margin-top: 8px; font-size: 11.5px; color: var(--text-3); display: inline-flex; align-items: center; gap: 5px; }
+  .board-toggle:hover { color: var(--text); }
+  .board-timeline {
+    margin-top: 6px; border-left: 2px solid var(--border-strong); padding-left: 10px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .board-msg { font-size: 11.5px; }
+  .board-msg .who { font-family: var(--mono); color: var(--text-2); font-size: 11px; }
+  .board-msg .kind {
+    font-size: 9.5px; text-transform: uppercase; letter-spacing: .4px; font-weight: 700;
+    color: var(--text-3); margin-left: 5px;
+  }
+  .board-msg .kind.result { color: var(--accent); }
+  .board-msg .kind.question { color: var(--warn); }
+  .board-msg .body { color: var(--text-3); margin-top: 1px; word-break: break-word; }
+  .team-error { color: var(--err); font-size: 12px; margin-top: 6px; }
+
+  /* Artifacts gallery: responsive thumbnail grid + file cards. */
+  .artifact-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    gap: 10px; margin-top: 6px;
+  }
+  .artifact-thumb {
+    position: relative; aspect-ratio: 4 / 3; border-radius: 10px; overflow: hidden;
+    background: var(--surface-2); border: 1px solid var(--border); padding: 0;
+    transition: border-color .12s, transform .12s;
+  }
+  .artifact-thumb:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .artifact-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .artifact-thumb .thumb-label {
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 8px 5px;
+    font-size: 10px; color: var(--text-2); font-family: var(--mono);
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.78));
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left;
+  }
+  .artifact-file {
+    display: flex; flex-direction: column; gap: 3px; text-align: left;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 11px; min-height: 84px;
+  }
+  .artifact-file:hover { border-color: var(--border-strong); background: var(--hover); }
+  .artifact-file .af-name { font-size: 12.5px; color: var(--text); word-break: break-all; }
+  .artifact-file .af-meta { font-size: 10.5px; color: var(--text-3); font-family: var(--mono); word-break: break-all; }
+  .artifact-file .af-icon { font-size: 18px; color: var(--text-3); }
+
+  /* Lightbox: dark full-screen viewer for one image artifact. */
+  dialog.lightbox {
+    background: transparent; border: none; padding: 0; margin: 0;
+    max-width: 100vw; max-height: 100vh; width: 100vw; height: 100vh;
+    display: none;
+  }
+  dialog.lightbox[open] { display: flex; align-items: center; justify-content: center; }
+  dialog.lightbox::backdrop { background: rgba(2, 3, 5, 0.92); }
+  .lightbox-inner {
+    display: flex; flex-direction: column; align-items: center; gap: 12px;
+    max-width: 94vw; max-height: 94vh;
+  }
+  .lightbox-img { display: flex; align-items: center; justify-content: center; min-height: 0; }
+  .lightbox-img img {
+    max-width: 94vw; max-height: 78vh; border-radius: 10px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.8);
+  }
+  .lightbox-meta {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: center;
+    font-size: 12px; color: var(--text-2); text-align: center;
+  }
+  .lightbox-meta .lb-name { color: var(--text); font-weight: 500; }
+  .lightbox-meta .lb-detail { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .lightbox-close {
+    position: fixed; top: 16px; right: 18px; width: 40px; height: 40px; border-radius: 50%;
+    font-size: 24px; line-height: 1; color: var(--text); background: rgba(255, 255, 255, 0.08);
+  }
+  .lightbox-close:hover { background: rgba(255, 255, 255, 0.18); }
+
+  /* Desktop panel: status badge grid and inline preview. */
+  .status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .status-cell {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px;
+  }
+  .status-cell .sc-label { font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: .3px; }
+  .status-cell .sc-value { font-size: 13px; font-weight: 600; margin-top: 2px; color: var(--text); }
+  .status-cell .sc-value.on { color: var(--ok); }
+  .status-cell .sc-value.off { color: var(--text-3); }
+  .status-cell .sc-value.danger { color: var(--err); }
+  .status-cell .sc-value.warn { color: var(--warn); }
+  .shot-preview {
+    margin-top: 8px; border-radius: 10px; overflow: hidden; border: 1px solid var(--border);
+  }
+  .shot-preview img { width: 100%; display: block; cursor: zoom-in; }
+
   @media (max-width: 900px) {
     aside.sidebar { width: 210px; }
     aside.drawer { position: fixed; right: 0; top: 46px; bottom: 0; z-index: 20; }
@@ -562,6 +681,15 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       </button>
       <button class="nav-item" data-drawer="bots">
         <span class="left">&#129302; Bots</span>
+      </button>
+      <button class="nav-item" data-drawer="teams">
+        <span class="left">&#129309; Teams</span>
+      </button>
+      <button class="nav-item" data-drawer="artifacts">
+        <span class="left">&#128444; Artifacts</span>
+      </button>
+      <button class="nav-item" data-drawer="desktop">
+        <span class="left">&#128421; Desktop</span>
       </button>
     </div>
 
@@ -650,6 +778,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <button class="tab-btn" data-tab="schedules">Schedules</button>
       <button class="tab-btn" data-tab="memories">Memories</button>
       <button class="tab-btn" data-tab="bots">Bots</button>
+      <button class="tab-btn" data-tab="teams">Teams</button>
+      <button class="tab-btn" data-tab="artifacts">Artifacts</button>
+      <button class="tab-btn" data-tab="desktop">Desktop</button>
     </div>
     <div class="drawer-body" id="drawerBody"></div>
   </aside>
@@ -775,6 +906,14 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     <div class="btn-row">
       <button class="btn" id="cancelSettings">Close</button>
     </div>
+  </div>
+</dialog>
+
+<dialog class="lightbox" id="artifactLightbox">
+  <div class="lightbox-inner">
+    <button class="lightbox-close" id="lightboxClose" aria-label="Close">&times;</button>
+    <div class="lightbox-img" id="lightboxImg"></div>
+    <div class="lightbox-meta" id="lightboxMeta"></div>
   </div>
 </dialog>
 
@@ -1206,6 +1345,13 @@ function withToken(path) {
   const token = deviceToken();
   if (!token) return path;
   return path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+}
+
+// Src/href for an artifact blob, carrying the pairing token as `?token=` so
+// <img>/<a> tags authenticate on paired mobile and remote devices (fetch()
+// adds the bearer header automatically, but plain element loads cannot).
+function artifactUrl(id) {
+  return withToken('/artifacts/' + encodeURIComponent(id));
 }
 
 // Applies one run event record to the transcript; shared by the WS `sub-run`
@@ -1942,6 +2088,12 @@ async function renderDrawer() {
         await api('/memories', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, scope: 'user' }) });
         renderDrawer();
       };
+    } else if (activeTab === 'teams') {
+      await renderTeams(body);
+    } else if (activeTab === 'artifacts') {
+      await renderArtifacts(body);
+    } else if (activeTab === 'desktop') {
+      await renderDesktop(body);
     }
   } catch (e) {
     body.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
@@ -1949,6 +2101,249 @@ async function renderDrawer() {
 }
 
 function refreshDrawer() { if ($('drawer').classList.contains('open')) renderDrawer(); }
+
+// ---- Teams: preset launchers, editable task builder, DAG run history -------
+const TEAM_PRESETS = {
+  three: {
+    label: 'Research + Critique + Synthesize',
+    build: () => ([
+      { id: 'research', role: 'researcher', prompt: 'Research the topic and list the key facts and open questions.' },
+      { id: 'critique', role: 'critic', prompt: 'Critique the research above and flag gaps or errors.', depends_on: ['research'] },
+      { id: 'synth', role: 'writer', prompt: 'Synthesize the research and critique into a concise brief.', depends_on: ['critique'] },
+    ]),
+  },
+  dual: {
+    label: 'Parallel Dual Check',
+    build: () => ([
+      { id: 'check_a', role: 'checker', prompt: 'Independently verify the claim and report your verdict.' },
+      { id: 'check_b', role: 'checker', prompt: 'Independently verify the claim from a different angle.' },
+    ]),
+  },
+};
+function statusClass(s) {
+  const v = String(s || '').toLowerCase();
+  if (v === 'completed' || v === 'succeeded') return 'succeeded';
+  if (v === 'failed') return 'failed';
+  if (v === 'running') return 'running';
+  if (v === 'skipped' || v === 'cancelled' || v === 'pending') return 'skipped';
+  return '';
+}
+function boardMessageHtml(m) {
+  const kind = String(m.kind || '').toLowerCase();
+  return `<div class="board-msg">
+    <span class="who">${esc(m.from || '?')} &rarr; ${esc(m.to || 'team')}</span><span class="kind ${esc(kind)}">${esc(kind || 'msg')}</span>
+    <div class="body">${esc(m.body || '')}</div>
+  </div>`;
+}
+function teamRunCardHtml(run, idx) {
+  const tasks = run.results || [];
+  const tasksHtml = tasks.map((t) => {
+    const st = statusClass(t.status);
+    const summary = t.error ? t.error : (t.summary || '');
+    return `<div class="dag-task">
+      <div class="dag-head">
+        <span class="task-id">${esc(t.task_id || '')}</span>
+        <span class="role-pill">${esc(t.role || 'worker')}</span>
+        <span class="spacer"></span>
+        <span class="status-badge ${esc(st)}">${esc(t.status || 'pending')}</span>
+      </div>
+      <div class="meta">${fmtTokens(Number(t.tokens_used || 0))} tok &middot; ${Number(t.duration_ms || 0)} ms</div>
+      ${summary ? `<div class="summary${t.error ? ' err' : ''}">${esc(String(summary).slice(0, 400))}</div>` : ''}
+    </div>`;
+  }).join('');
+  const msgs = run.board_messages || [];
+  const boardHtml = msgs.length
+    ? `<button class="board-toggle" data-board="${idx}">&#9656; MessageBoard (${msgs.length})</button>
+       <div class="board-timeline" data-board-body="${idx}" style="display:none">${msgs.map(boardMessageHtml).join('')}</div>`
+    : '';
+  const metaBits = [fmtTokens(Number(run.total_tokens || 0)) + ' tok'];
+  if (run.created_at) metaBits.push(String(run.created_at).replace('T', ' ').slice(0, 19));
+  return `<div class="card">
+    <div class="title">${esc(run.team_id || 'team')} <span class="status-badge ${esc(statusClass(run.status))}">${esc(run.status || '')}</span></div>
+    <div class="sub mono" style="font-size:11px;color:var(--text-3)">${esc(metaBits.join(' · '))}</div>
+    <div class="dag">${tasksHtml || '<div class="muted">No task results</div>'}</div>
+    ${run.error ? `<div class="team-error">${esc(run.error)}</div>` : ''}
+    ${boardHtml}
+  </div>`;
+}
+async function renderTeams(body) {
+  const d = await api('/teams');
+  const runs = d.teams || [];
+  body.innerHTML = `
+    <div class="stack">
+      <div class="section-label" style="padding:0 0 2px">Quick presets</div>
+      <div class="panel-row">
+        <button class="btn" data-preset="three">${esc(TEAM_PRESETS.three.label)}</button>
+        <button class="btn" data-preset="dual">${esc(TEAM_PRESETS.dual.label)}</button>
+      </div>
+      <textarea class="field mono" id="teamTasks" rows="7" spellcheck="false"
+        style="font-family:var(--mono);font-size:11.5px;line-height:1.5"></textarea>
+      <div class="panel-row">
+        <input class="field" id="teamConcurrency" type="number" min="1" max="8" value="3" title="max_concurrency" style="max-width:120px" />
+        <input class="field" id="teamMaxTokens" type="number" min="0" placeholder="team_max_tokens" style="max-width:180px" />
+      </div>
+      <button class="btn primary" id="teamRunBtn">Run Team</button>
+      <div id="teamStatus" class="muted"></div>
+    </div>
+    <div class="section-label" style="padding:4px 0 0">Recent runs</div>
+    ${runs.length ? runs.map(teamRunCardHtml).join('') : '<div class="muted">No team runs yet</div>'}`;
+
+  $('teamTasks').value = JSON.stringify(TEAM_PRESETS.three.build(), null, 2);
+  body.querySelectorAll('[data-preset]').forEach((b) => {
+    b.onclick = () => {
+      $('teamTasks').value = JSON.stringify(TEAM_PRESETS[b.dataset.preset].build(), null, 2);
+    };
+  });
+  body.querySelectorAll('[data-board]').forEach((b) => {
+    b.onclick = () => {
+      const pane = body.querySelector(`[data-board-body="${b.dataset.board}"]`);
+      if (!pane) return;
+      const open = pane.style.display === 'none';
+      pane.style.display = open ? '' : 'none';
+      b.innerHTML = (open ? '&#9662;' : '&#9656;') + ` MessageBoard (${pane.children.length})`;
+    };
+  });
+  $('teamRunBtn').onclick = async () => {
+    const status = $('teamStatus');
+    let tasks;
+    try {
+      tasks = JSON.parse($('teamTasks').value);
+      if (!Array.isArray(tasks) || !tasks.length) throw new Error('tasks must be a non-empty array');
+    } catch (e) {
+      status.innerHTML = `<span style="color:var(--err)">Invalid JSON: ${esc(e.message)}</span>`;
+      return;
+    }
+    const payload = { tasks };
+    const conc = Number($('teamConcurrency').value);
+    if (conc >= 1) payload.max_concurrency = conc;
+    const cap = Number($('teamMaxTokens').value);
+    if (cap > 0) payload.team_max_tokens = cap;
+    status.textContent = 'Running team DAG...';
+    $('teamRunBtn').disabled = true;
+    try {
+      const run = await api('/teams/run', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      status.textContent = `Run ${run.status || 'done'} — ${fmtTokens(Number(run.total_tokens || 0))} tokens`;
+      renderDrawer();
+    } catch (e) {
+      status.innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+      $('teamRunBtn').disabled = false;
+    }
+  };
+}
+
+// ---- Artifacts gallery: thumbnail grid + file cards + lightbox -------------
+function isImageArtifact(a) {
+  if (String(a.mime_type || '').toLowerCase().startsWith('image/')) return true;
+  return /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(a.filename || '');
+}
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+function openArtifactLightbox(a) {
+  const dlg = $('artifactLightbox');
+  $('lightboxImg').innerHTML = `<img src="${esc(artifactUrl(a.id))}" alt="${esc(a.filename || a.id)}" />`;
+  $('lightboxMeta').innerHTML = `
+    <span class="lb-name">${esc(a.filename || a.id)}</span>
+    <span class="lb-detail">${esc(a.mime_type || '')} &middot; ${fmtBytes(a.size_bytes)}</span>
+    <span class="lb-detail">sha256:${esc(String(a.sha256 || '').slice(0, 16))}</span>
+    <a class="btn" href="${esc(artifactUrl(a.id))}" download="${esc(a.filename || a.id)}">Download</a>`;
+  if (!dlg.open) dlg.showModal();
+}
+async function renderArtifacts(body) {
+  let list = [];
+  try {
+    const d = await api('/artifacts');
+    list = (d.artifacts || []).slice().reverse();
+  } catch (e) {
+    body.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+    return;
+  }
+  const cards = list.map((a) => {
+    if (isImageArtifact(a)) {
+      return `<button class="artifact-thumb" data-art="${esc(a.id)}" title="${esc(a.filename || a.id)}">
+        <img src="${esc(artifactUrl(a.id))}" alt="${esc(a.filename || a.id)}" loading="lazy" />
+        <span class="thumb-label">${esc(a.filename || a.id)}</span>
+      </button>`;
+    }
+    return `<button class="artifact-file" data-art="${esc(a.id)}" data-file="1" title="${esc(a.filename || a.id)}">
+      <span class="af-icon">&#128196;</span>
+      <span class="af-name">${esc(a.filename || a.id)}</span>
+      <span class="af-meta">${esc(a.mime_type || '')}</span>
+      <span class="af-meta">${fmtBytes(a.size_bytes)} &middot; ${esc(String(a.sha256 || '').slice(0, 10))}</span>
+    </button>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="section-label" style="padding:0 0 2px">${list.length} artifact${list.length === 1 ? '' : 's'}</div>
+    <div class="artifact-grid">${cards || '<div class="muted">No artifacts yet</div>'}</div>`;
+  body.querySelectorAll('[data-art]').forEach((b) => {
+    b.onclick = () => {
+      const a = list.find((x) => x.id === b.dataset.art);
+      if (!a) return;
+      if (isImageArtifact(a) && b.dataset.file !== '1') {
+        openArtifactLightbox(a);
+      } else {
+        window.open(artifactUrl(a.id), '_blank');
+      }
+    };
+  });
+}
+
+// ---- Desktop: live status, screenshot capture, kill switch -----------------
+async function renderDesktop(body) {
+  let status = { enabled: false, killed: false, browser_enabled: false, platform: 'unknown' };
+  try {
+    status = await api('/computer/status');
+  } catch { /* keep defaults */ }
+  computerUseState = { enabled: !!status.enabled, killed: !!status.killed };
+  renderComputerUsePill();
+  const dot = (on, yes, no, dangerWhenOff) => on
+    ? `<span class="sc-value ${dangerWhenOff ? 'warn' : 'on'}">${yes}</span>`
+    : `<span class="sc-value ${dangerWhenOff ? 'danger' : 'off'}">${no}</span>`;
+  body.innerHTML = `
+    <div class="status-grid">
+      <div class="status-cell"><div class="sc-label">Browser MCP</div>${dot(status.browser_enabled, 'On', 'Off')}</div>
+      <div class="status-cell"><div class="sc-label">Desktop Control</div>${dot(status.enabled, 'Enabled', 'Disabled')}</div>
+      <div class="status-cell"><div class="sc-label">Kill Switch</div>${status.killed
+        ? '<span class="sc-value danger">Active</span>'
+        : '<span class="sc-value on">Ready</span>'}</div>
+      <div class="status-cell"><div class="sc-label">Platform</div><span class="sc-value">${esc(status.platform || 'unknown')}</span></div>
+    </div>
+    <button class="btn primary" id="shotBtn"${status.enabled && !status.killed ? '' : ' disabled'}>Capture Screenshot</button>
+    <button class="btn ${status.killed ? 'ok' : 'err'}" id="killBtn"${status.enabled ? '' : ' disabled'}>${status.killed ? 'Resume Desktop' : 'Stop Desktop'}</button>
+    <div id="desktopStatus" class="muted"></div>
+    <div class="shot-preview" id="shotPreview"></div>`;
+
+  $('shotBtn').onclick = async () => {
+    const st = $('desktopStatus');
+    st.textContent = 'Capturing screenshot...';
+    $('shotBtn').disabled = true;
+    try {
+      const res = await api('/computer/screenshot', { method: 'POST' });
+      if (res.artifact_id) {
+        $('shotPreview').innerHTML = `<img src="${esc(artifactUrl(res.artifact_id))}" alt="Desktop screenshot" />`;
+        $('shotPreview').querySelector('img').onclick = () => openArtifactLightbox({
+          id: res.artifact_id, filename: 'desktop-screenshot.png', mime_type: 'image/png',
+        });
+        st.textContent = 'Screenshot captured';
+      } else {
+        st.textContent = res.output || 'Screenshot captured';
+      }
+    } catch (e) {
+      st.innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+    } finally {
+      $('shotBtn').disabled = false;
+    }
+  };
+  $('killBtn').onclick = async () => {
+    await toggleComputerUse();
+    renderDesktop(body);
+  };
+}
 
 function renderBotActivity(botId) {
   const entries = botActivityCache[botId] || [];
@@ -2077,6 +2472,9 @@ const SLASH_COMMANDS = [
   { cmd: '/schedule', desc: 'Create or trigger scheduled tasks', run: () => openDrawerTab('schedules') },
   { cmd: '/goal', desc: 'Inspect or create tracked goals', run: () => openDrawerTab('goals') },
   { cmd: '/bots', desc: 'Manage personal agent bots', run: () => openDrawerTab('bots') },
+  { cmd: '/team', desc: 'Launch or inspect multi-agent team DAG runs', run: () => openDrawerTab('teams') },
+  { cmd: '/artifacts', desc: 'Browse captured images and generated artifacts', run: () => openDrawerTab('artifacts') },
+  { cmd: '/desktop', desc: 'Desktop computer-use status, screenshot & kill switch', run: () => openDrawerTab('desktop') },
   { cmd: '/approvals', desc: 'Review pending tool approvals', run: () => openDrawerTab('approvals') },
   { cmd: '/search', desc: 'Ask agent to search the web using web_search', insert: 'Use web_search to look up ' },
   { cmd: '/review', desc: 'Ask agent to review recent workspace changes', insert: 'Inspect git status and review recent workspace changes.' },
@@ -2328,6 +2726,12 @@ async function toggleComputerUse() {
   renderComputerUsePill();
 }
 $('cuPill').onclick = toggleComputerUse;
+
+// Artifact lightbox: close on the button, backdrop click, or Escape.
+$('lightboxClose').onclick = () => $('artifactLightbox').close();
+$('artifactLightbox').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
 
 // Complete a pairing link first (mobile arrives with `#pair=123456`), then
 // load the console with the newly stored device token.
