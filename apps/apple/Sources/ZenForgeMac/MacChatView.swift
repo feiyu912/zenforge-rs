@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ZenForgeKit
 import ZenForgeKitUI
@@ -6,10 +7,14 @@ struct MacChatView: View {
     let client: ZenForgeClient
     let runId: String?
     @Bindable var chatModel: ChatModel
+    var workspaceName: String = "Workspace"
+    var onOpenSettings: () -> Void = {}
+    var onSelectWorkspace: () -> Void = {}
 
     @State private var thread = ChatThread()
     @State private var modelLabel = "—"
     @State private var errorMessage: String?
+    @FocusState private var composerFocused: Bool
 
     private var isStreaming: Bool {
         guard let runId else { return false }
@@ -21,15 +26,30 @@ struct MacChatView: View {
         return client.approvals.filter { $0.runId == runId }
     }
 
+    /// Indices of `thread.messages` that are user turns, used for the jump rail.
+    private var userTurnIndices: [Int] {
+        thread.messages.indices.filter { thread.messages[$0].role == "user" }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            statusBar
-            ComputerControlBar()
-            Divider()
+            if errorMessage != nil {
+                errorBanner
+            }
             ScrollViewReader { proxy in
-                ScrollView {
-                    chatContent
-                        .padding(16)
+                ZStack(alignment: .topLeading) {
+                    ScrollView {
+                        chatContent
+                            .padding(.horizontal, 32)
+                            .padding(.vertical, 20)
+                            .frame(maxWidth: 780, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .scrollIndicators(.hidden)
+
+                    if userTurnIndices.count > 1 {
+                        turnRail(proxy: proxy)
+                    }
                 }
                 .onChange(of: threadKey) { _, _ in
                     withAnimation(.easeOut(duration: 0.15)) {
@@ -37,85 +57,81 @@ struct MacChatView: View {
                     }
                 }
             }
-            Divider()
             composer
         }
-        .navigationTitle(title)
-        .toolbar {
-            if let errorMessage {
-                ToolbarItem(placement: .automatic) {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                        .labelStyle(.titleAndIcon)
-                        .font(.caption)
-                }
-            }
-        }
+        .background(Theme.canvas)
         .task(id: runId) { await load() }
         .onChange(of: runId) { _, _ in errorMessage = nil }
-    }
-
-    private var title: String {
-        guard let runId else { return "New Conversation" }
-        return client.runs.first { $0.runId == runId }?.title ?? "Run"
     }
 
     private var threadKey: String {
         "\(runId ?? "new")-\(thread.messages.count)-\(thread.live?.events.count ?? 0)"
     }
 
-    // MARK: - Status bar
+    // MARK: - Error banner
 
-    private var statusBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                StatusDot(connected: client.wsConnected)
-                Text(client.wsConnected ? "WS · Connected" : "Offline")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(client.wsConnected ? .primary : .secondary)
-            }
-            Divider().frame(height: 14)
-            Label(modelLabel, systemImage: "cpu")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
-            if isStreaming {
-                HStack(spacing: 8) {
-                    StreamingDots()
-                    Text("Streaming")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Cancel", role: .destructive) {
-                        Task { await cancel() }
+    private var errorBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 11.5))
+            Text(errorMessage ?? "")
+                .font(.system(size: 12))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(Color(hex: 0xFFB020))
+        .padding(.horizontal, 14)
+        .frame(height: 30)
+        .background(Theme.surface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
+        }
+    }
+
+    // MARK: - Turn jump rail
+
+    private func turnRail(proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 9) {
+            ForEach(Array(userTurnIndices.enumerated()), id: \.element) { _, index in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo("turn-\(index)", anchor: .top)
                     }
-                    .controlSize(.small)
+                } label: {
+                    Circle()
+                        .fill(Theme.textMuted)
+                        .frame(width: 5, height: 5)
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Jump to turn")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.leading, 10)
+        .padding(.top, 32)
     }
 
     // MARK: - Thread
 
     @ViewBuilder
     private var chatContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        LazyVStack(alignment: .leading, spacing: 24) {
             if !activeApprovals.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(activeApprovals) { approval in
                         VStack(spacing: 8) {
                             ApprovalBanner(approval: approval)
-                            HStack {
+                            HStack(spacing: 8) {
                                 Spacer()
-                                Button("Deny", role: .destructive) {
+                                Button("Deny") {
                                     Task { _ = try? await client.resolveApproval(id: approval.id, decision: .denied) }
                                 }
+                                .buttonStyle(ThemeSecondaryButton())
                                 Button("Approve") {
                                     Task { try? await client.resolveApproval(id: approval.id, decision: .approved) }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(ThemePrimaryButton())
                             }
                         }
                     }
@@ -123,82 +139,200 @@ struct MacChatView: View {
             }
 
             if thread.messages.isEmpty && (thread.live?.events.isEmpty ?? true) {
-                ContentUnavailableView {
-                    Label(runId == nil ? "Start a Conversation" : "Run is Empty", systemImage: "bubble.left.and.text.bubble.right")
-                } description: {
-                    Text(runId == nil
-                         ? "Type a prompt below to spawn a new run."
-                         : "Waiting for events from the server.")
-                }
-                .frame(maxWidth: .infinity, minHeight: 320)
+                emptyState
             }
 
             ForEach(Array(thread.messages.enumerated()), id: \.offset) { index, message in
                 if thread.liveIndices.contains(index) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        LiveObserver(live: thread.live) { live in
-                            ForEach(activityItems(from: live.events)) { item in
-                                ActivityItemRow(item: item)
-                            }
+                    // Live assistant turn: work log + streamed text.
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let live = thread.live, !live.events.isEmpty {
+                            WorkSummaryGroup(items: activityItems(from: live.events))
                         }
-                        MessageBubble(
-                            role: message.role,
+                        AssistantBlock(
                             content: message.content,
-                            images: message.role == "assistant" ? parseArtifactImages(from: message.content) : [],
+                            artifacts: parseArtifactImages(from: message.content),
                             artifactURL: { client.artifactURL(id: $0) }
                         )
                     }
+                } else if message.role == "user" {
+                    UserMessageRow(content: message.content)
+                        .id("turn-\(index)")
                 } else {
-                    MessageBubble(
-                        role: message.role,
+                    AssistantBlock(
                         content: message.content,
-                        images: message.role == "assistant" ? parseArtifactImages(from: message.content) : [],
+                        artifacts: parseArtifactImages(from: message.content),
                         artifactURL: { client.artifactURL(id: $0) }
                     )
                 }
             }
 
-            if isStreaming, !(thread.live?.assistantText.isEmpty ?? true) {
+            if isStreaming {
                 StreamingDots()
-                    .padding(.leading, 12)
+                    .padding(.leading, 2)
             }
             Color.clear.frame(height: 1).id("bottom")
         }
     }
 
+    private var emptyState: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(runId == nil ? "Start a conversation" : "Waiting for the run")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Text(runId == nil
+                 ? "Ask anything below to spawn a new run."
+                 : "Events from the server will stream in here.")
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 80)
+    }
+
     // MARK: - Composer
 
     private var composer: some View {
-        VStack(spacing: 8) {
-            TextEditor(text: $chatModel.draft)
-                .font(.body)
-                .scrollContentBackground(.hidden)
-                .frame(minHeight: 56, maxHeight: 160)
-                .padding(8)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                TextEditor(text: $chatModel.draft)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.textPrimary)
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 44, maxHeight: 160)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+                    .focused($composerFocused)
+                    .overlay(alignment: .topLeading) {
+                        if chatModel.draft.isEmpty {
+                            Text("Ask anything, / for actions")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.textMuted)
+                                .padding(.horizontal, 19)
+                                .padding(.top, 12)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .onKeyPress(phases: .down) { key in
+                        if key.key == .return && !key.modifiers.contains(.shift) {
+                            if !key.modifiers.contains(.option) {
+                                Task { await send() }
+                                return .handled
+                            }
+                        }
+                        return .ignored
+                    }
 
-            HStack {
-                Text(runId == nil ? "Enter sends · creates a new run" : "Enter sends · continues this run")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                Spacer()
-                Button {
-                    Task { await send() }
-                } label: {
-                    Label("Send", systemImage: "paperplane.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(chatModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !client.wsConnected)
+                composerActions
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
             }
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
+            .hairline(Theme.border, radius: 20)
+            .shadow(color: .black.opacity(0.5), radius: 22, x: 0, y: 10)
+            .frame(maxWidth: 740)
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 18)
         }
-        .padding(16)
+    }
+
+    private var composerActions: some View {
+        HStack(spacing: 6) {
+            Button {
+                onSelectWorkspace()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Add workspace")
+
+            Button {
+                onOpenSettings()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 11))
+                    Text(modelLabel)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(Theme.surfaceHover, in: Capsule())
+                .hairline(Theme.border, radius: 13)
+            }
+            .buttonStyle(.plain)
+            .help("Model settings")
+
+            Spacer(minLength: 0)
+
+            Menu {
+                ForEach(client.knownWorkspaces, id: \.self) { path in
+                    Button {
+                        Task {
+                            _ = try? await client.setWorkspace(path)
+                            _ = try? await client.listRuns()
+                        }
+                    } label: {
+                        Text(ZenForgeClient.workspaceName(of: path))
+                    }
+                }
+                Divider()
+                Button("Choose Folder…") { onSelectWorkspace() }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(workspaceName)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(Theme.surfaceHover, in: Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Workspace")
+
+            Button {
+                if isStreaming {
+                    Task { await cancel() }
+                } else {
+                    Task { await send() }
+                }
+            } label: {
+                Image(systemName: isStreaming ? "square.fill" : "arrow.up")
+                    .font(.system(size: isStreaming ? 9 : 12.5, weight: .bold))
+                    .foregroundStyle(Color.black)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white, in: Circle())
+                    .opacity(canSend || isStreaming ? 1 : 0.35)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend && !isStreaming)
+            .help(isStreaming ? "Stop" : "Send")
+        }
+    }
+
+    private var canSend: Bool {
+        !chatModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && client.wsConnected
     }
 
     // MARK: - Actions
 
     private func load() async {
-        modelLabel = (try? await client.modelConfig().model) ?? "—"
+        modelLabel = (try? await client.modelConfig().model) ?? modelLabel
         guard let runId else {
             thread = ChatThread()
             return
@@ -218,12 +352,13 @@ struct MacChatView: View {
     }
 
     private func send() async {
-        guard let targetRun = runId else {
+        guard !chatModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let targetRun = runId {
+            await chatModel.send(runId: targetRun)
+            await load()
+        } else {
             await chatModel.send(runId: nil)
-            return
         }
-        await chatModel.send(runId: targetRun)
-        await load()
     }
 
     private func cancel() async {
@@ -233,5 +368,186 @@ struct MacChatView: View {
         } catch {
             errorMessage = "Cancel failed: \(error.localizedDescription)"
         }
+    }
+}
+
+// MARK: - User message
+
+private struct UserMessageRow: View {
+    let content: String
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 60)
+            Text(content)
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.textPrimary)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+                .hairline(Theme.border, radius: 16)
+        }
+    }
+}
+
+// MARK: - Assistant message
+
+private struct AssistantBlock: View {
+    let content: String
+    let artifacts: [ArtifactImageRef]
+    let artifactURL: (String) -> URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !content.isEmpty {
+                MarkdownTextView(text: content)
+            }
+
+            ForEach(artifacts) { ref in
+                AuthenticatedAsyncImage(url: artifactURL(ref.id))
+                    .frame(maxWidth: 420, alignment: .leading)
+            }
+
+            footer
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(content, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textMuted)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Copy message")
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+// MARK: - Work summary
+
+/// Collapsible `Worked · N events` line revealing tool calls and reasoning.
+private struct WorkSummaryGroup: View {
+    let items: [ActivityItem]
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !items.isEmpty {
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Worked · \(items.count) \(items.count == 1 ? "event" : "events")")
+                            .font(.system(size: 12))
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.textMuted)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if expanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(items) { item in
+                            ActivityRow(item: item)
+                        }
+                    }
+                    .padding(.leading, 2)
+                }
+            }
+        }
+    }
+}
+
+private struct ActivityRow: View {
+    let item: ActivityItem
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(item.isError ? Color(hex: 0xFF453A) : Theme.textMuted)
+                    Text(item.title)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                    if item.detail != nil {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded, let detail = item.detail {
+                Text(detail)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Theme.textSecondary)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 6))
+                    .hairline(Theme.borderSubtle, radius: 6)
+            }
+        }
+    }
+
+    private var icon: String {
+        switch item.kind {
+        case .tool: return item.isError ? "xmark.octagon" : "wrench.and.screwdriver"
+        case .reasoning: return "sparkles"
+        }
+    }
+}
+
+// MARK: - Shared button styles
+
+/// Filled primary button used in approvals and sheets.
+struct ThemePrimaryButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(Color.black)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Color.white.opacity(configuration.isPressed ? 0.78 : 1), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+    }
+}
+
+/// Outlined secondary button.
+struct ThemeSecondaryButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5))
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(
+                (configuration.isPressed ? Theme.surfaceHover : Theme.surface),
+                in: RoundedRectangle(cornerRadius: 7)
+            )
+            .hairline(Theme.border, radius: 7)
+            .contentShape(Rectangle())
     }
 }

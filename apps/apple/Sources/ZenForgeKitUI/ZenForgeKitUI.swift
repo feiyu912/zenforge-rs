@@ -4,6 +4,56 @@ import ZenForgeKit
 // Shared SwiftUI building blocks so the macOS and iOS apps render the same
 // thread, approval, and status UI from one implementation.
 
+// MARK: - Dark palette
+
+/// Shared dark tokens for the inspector-hosted views (kept in sync with the
+/// Mac app's `Theme` so shared views blend into the Antigravity surface).
+public enum InspectorPalette {
+    public static let canvas = Color(red: 0.020, green: 0.020, blue: 0.027)
+    public static let sidebar = Color(red: 0.067, green: 0.071, blue: 0.086)
+    public static let surface = Color(red: 0.086, green: 0.094, blue: 0.122)
+    public static let surfaceHover = Color(red: 0.114, green: 0.125, blue: 0.165)
+    public static let border = Color(red: 0.133, green: 0.145, blue: 0.188)
+    public static let borderSubtle = Color(red: 0.102, green: 0.110, blue: 0.141)
+    public static let primary = Color(red: 0.910, green: 0.918, blue: 0.941)
+    public static let secondary = Color(red: 0.604, green: 0.627, blue: 0.682)
+    public static let muted = Color(red: 0.384, green: 0.404, blue: 0.463)
+    public static let accentBlue = Color(red: 0.310, green: 0.557, blue: 0.969)
+    public static let danger = Color(red: 1.0, green: 0.27, blue: 0.23)
+    public static let success = Color(red: 0.20, green: 0.78, blue: 0.35)
+    public static let warn = Color(red: 1.0, green: 0.69, blue: 0.13)
+}
+
+/// White pill primary button for inspector sheets/views.
+public struct InspectorPrimaryButton: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.black)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Color.white.opacity(configuration.isPressed ? 0.78 : 1), in: RoundedRectangle(cornerRadius: 7))
+    }
+}
+
+/// Outlined dark secondary button for inspector sheets/views.
+public struct InspectorSecondaryButton: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12))
+            .foregroundStyle(InspectorPalette.primary)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(
+                (configuration.isPressed ? InspectorPalette.surfaceHover : InspectorPalette.surface),
+                in: RoundedRectangle(cornerRadius: 7)
+            )
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(InspectorPalette.border))
+    }
+}
+
 // MARK: - Environment
 
 private struct ZenForgeClientKey: EnvironmentKey {
@@ -117,11 +167,12 @@ public struct AuthenticatedAsyncImage: View {
             case .success(let image):
                 image.resizable().scaledToFit()
                     .frame(maxHeight: height)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(red: 0.13, green: 0.15, blue: 0.19)))
             case .failure:
                 placeholder {
                     Label("Image unavailable", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(red: 0.60, green: 0.63, blue: 0.68))
                 }
             default:
                 placeholder { ProgressView().controlSize(.small) }
@@ -131,8 +182,10 @@ public struct AuthenticatedAsyncImage: View {
 
     private func placeholder<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         content()
+            .font(.system(size: 12))
             .frame(maxWidth: .infinity, minHeight: 80)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color(red: 0.086, green: 0.094, blue: 0.122), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(red: 0.13, green: 0.15, blue: 0.19)))
     }
 }
 
@@ -144,26 +197,27 @@ public struct ApprovalBanner: View {
     }
 
     public var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "hand.raised.fill")
-                .foregroundStyle(.orange)
-                .font(.title3)
-            VStack(alignment: .leading, spacing: 2) {
+                .foregroundStyle(Color(red: 1, green: 0.69, blue: 0.13))
+                .font(.system(size: 14, weight: .medium))
+            VStack(alignment: .leading, spacing: 3) {
                 Text(approval.kindType.isEmpty ? "Approval required" : approval.kindType)
-                    .font(.headline)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.91, green: 0.92, blue: 0.94))
                 Text(approval.reason)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(red: 0.60, green: 0.63, blue: 0.68))
                     .lineLimit(3)
             }
             Spacer(minLength: 0)
-            Text("run \(approval.runId.prefix(8))")
-                .font(.caption.monospaced())
-                .foregroundStyle(.tertiary)
+            Text(approval.runId.prefix(8))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Color(red: 0.38, green: 0.40, blue: 0.46))
         }
-        .padding(12)
-        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.orange.opacity(0.35)))
+        .padding(10)
+        .background(Color(red: 1, green: 0.69, blue: 0.13).opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(red: 1, green: 0.69, blue: 0.13).opacity(0.28)))
     }
 }
 
@@ -176,9 +230,9 @@ public struct StatusDot: View {
 
     public var body: some View {
         Circle()
-            .fill(connected ? Color.green : Color.secondary)
-            .frame(width: 8, height: 8)
-            .shadow(color: connected ? .green.opacity(0.6) : .clear, radius: 4)
+            .fill(connected ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color(red: 0.38, green: 0.40, blue: 0.46))
+            .frame(width: 6, height: 6)
+            .shadow(color: connected ? Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.5) : .clear, radius: 3)
     }
 }
 

@@ -10,42 +10,26 @@ struct MacBotsView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        Group {
-            if client.bots.isEmpty {
-                ContentUnavailableView {
-                    Label("No Bots Yet", systemImage: "cpu")
-                } description: {
-                    Text("Bots run prompts on a schedule or on demand.")
-                } actions: {
-                    Button("Create Bot") { showCreateBot = true }
-                        .buttonStyle(.borderedProminent)
-                }
-            } else {
-                List(selection: $selectedBot) {
-                    ForEach(client.bots) { bot in
-                        BotRow(bot: bot, client: client, onActivity: { selectedBot = bot })
-                            .tag(bot)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                header
+
+                if client.bots.isEmpty {
+                    emptyState
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(client.bots) { bot in
+                            BotRow(bot: bot, client: client, onActivity: { selectedBot = bot })
+                        }
                     }
                 }
             }
+            .padding(.horizontal, 32)
+            .padding(.vertical, 24)
+            .frame(maxWidth: 900, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
-        .navigationTitle("Bots")
-        .toolbar {
-            ToolbarItem {
-                Button {
-                    showCreateBot = true
-                } label: {
-                    Label("New Bot", systemImage: "plus")
-                }
-            }
-            if let errorMessage {
-                ToolbarItem {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                        .font(.caption)
-                }
-            }
-        }
+        .background(Theme.canvas)
         .sheet(item: $selectedBot) { bot in
             BotActivitySheet(bot: bot, client: client)
                 .environment(\.zenforge, client)
@@ -58,6 +42,50 @@ struct MacBotsView: View {
             }
         }
     }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Automations")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Text("Bots run prompts on a schedule or on demand.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                showCreateBot = true
+            } label: {
+                Label("New Bot", systemImage: "plus")
+            }
+            .buttonStyle(ThemePrimaryButton())
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "cpu")
+                .font(.system(size: 22))
+                .foregroundStyle(Theme.textMuted)
+            Text("No Bots Yet")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Theme.textSecondary)
+            Button("Create Bot") { showCreateBot = true }
+                .buttonStyle(ThemePrimaryButton())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 60)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hairline(Theme.border, radius: 12)
+
+        if let errorMessage {
+            Text(errorMessage)
+                .font(.system(size: 12))
+                .foregroundStyle(Color(hex: 0xFF453A))
+        }
+    }
 }
 
 private struct BotRow: View {
@@ -68,22 +96,29 @@ private struct BotRow: View {
     @State private var busy = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(bot.name).font(.headline)
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(bot.name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
                 if !bot.description.isEmpty {
                     Text(bot.description)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                 }
                 if let spec = bot.scheduleSpec, !spec.isEmpty {
-                    Label(spec, systemImage: "clock")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10))
+                        Text(spec)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    .foregroundStyle(Theme.textMuted)
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
+
             Toggle("", isOn: Binding(
                 get: { bot.enabled },
                 set: { enabled in
@@ -96,6 +131,7 @@ private struct BotRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.switch)
+            .tint(Theme.accentBlue)
             .disabled(busy)
 
             Button("Run Now") {
@@ -106,11 +142,16 @@ private struct BotRow: View {
                     busy = false
                 }
             }
+            .buttonStyle(ThemeSecondaryButton())
             .disabled(busy)
 
             Button("Activity", action: onActivity)
+                .buttonStyle(ThemeSecondaryButton())
         }
-        .padding(.vertical, 4)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hairline(Theme.border, radius: 12)
     }
 }
 
@@ -129,37 +170,61 @@ struct CreateBotSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Create Bot").font(.title2.bold())
-            Form {
-                TextField("Name", text: $name)
-                TextField("Description", text: $description)
-                TextField("Schedule (cron, optional)", text: $scheduleSpec)
-                TextField("Timezone", text: $timezone)
-                Section("Instructions") {
+            Text("Create Bot")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+
+            VStack(alignment: .leading, spacing: 10) {
+                field("Name", text: $name)
+                field("Description", text: $description)
+                field("Schedule (cron, optional)", text: $scheduleSpec)
+                field("Timezone", text: $timezone)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Instructions")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.textMuted)
                     TextEditor(text: $instructions)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Theme.textPrimary)
+                        .scrollContentBackground(.hidden)
                         .frame(minHeight: 120)
-                        .font(.body.monospaced())
+                        .padding(8)
+                        .background(Theme.codeBg, in: RoundedRectangle(cornerRadius: 8))
+                        .hairline(Theme.border, radius: 8)
                 }
             }
-            .formStyle(.grouped)
 
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(hex: 0xFF453A))
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .buttonStyle(ThemeSecondaryButton())
                     .keyboardShortcut(.cancelAction)
                 Button("Create") { Task { await create() } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ThemePrimaryButton())
                     .disabled(!canSubmit)
             }
         }
         .padding(20)
         .frame(width: 480)
+        .background(Theme.sidebar)
+        .preferredColorScheme(.dark)
+    }
+
+    private func field(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+            .hairline(Theme.border, radius: 8)
     }
 
     private func create() async {
@@ -191,40 +256,74 @@ private struct BotActivitySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                VStack(alignment: .leading) {
-                    Text(bot.name).font(.title2.bold())
-                    Text("Activity").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bot.name)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Activity")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textMuted)
                 }
                 Spacer()
                 Button("Done") { dismiss() }
+                    .buttonStyle(ThemeSecondaryButton())
                     .keyboardShortcut(.defaultAction)
             }
 
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                    .font(.caption)
+                    .foregroundStyle(Color(hex: 0xFF453A))
+                    .font(.system(size: 12))
             }
 
             if activity.isEmpty {
-                ContentUnavailableView("No Activity", systemImage: "clock", description: Text("Runs triggered by this bot will appear here."))
-                    .frame(minHeight: 220)
+                VStack(spacing: 8) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Theme.textMuted)
+                    Text("No Activity")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text("Runs triggered by this bot will appear here.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                .frame(maxWidth: .infinity, minHeight: 220)
             } else {
-                List(activity) { entry in
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(entry.trigger).font(.callout.weight(.semibold))
-                            if let summary = entry.summary {
-                                Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(activity) { entry in
+                            HStack(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(entry.trigger)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    if let summary = entry.summary {
+                                        Text(summary)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Theme.textSecondary)
+                                            .lineLimit(2)
+                                    }
+                                    if let error = entry.error {
+                                        Text(error)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Color(hex: 0xFF453A))
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 3) {
+                                    Text(entry.status)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(Theme.textSecondary)
+                                    Text(entry.startedAt)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Theme.textMuted)
+                                }
                             }
-                            if let error = entry.error {
-                                Text(error).font(.caption).foregroundStyle(.red).lineLimit(2)
-                            }
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 3) {
-                            Text(entry.status).font(.caption.weight(.medium))
-                            Text(entry.startedAt).font(.caption2).foregroundStyle(.tertiary)
+                            .padding(10)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+                            .hairline(Theme.border, radius: 10)
                         }
                     }
                 }
@@ -232,6 +331,8 @@ private struct BotActivitySheet: View {
         }
         .padding(20)
         .frame(width: 520, height: 460)
+        .background(Theme.sidebar)
+        .preferredColorScheme(.dark)
         .task {
             do { activity = try await client.botActivity(id: bot.id) } catch {
                 errorMessage = error.localizedDescription

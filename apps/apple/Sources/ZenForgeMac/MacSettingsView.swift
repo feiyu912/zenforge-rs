@@ -17,14 +17,17 @@ struct MacSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Settings & Pairing").font(.title2.bold())
+                Text("Settings & Pairing")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
                 Spacer()
                 Button("Done") { dismiss() }
+                    .buttonStyle(ThemeSecondaryButton())
                     .keyboardShortcut(.defaultAction)
             }
             .padding(20)
 
-            Divider()
+            Rectangle().fill(Theme.border).frame(height: 1)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
@@ -37,6 +40,8 @@ struct MacSettingsView: View {
             }
         }
         .frame(width: 560, height: 640)
+        .background(Theme.sidebar)
+        .preferredColorScheme(.dark)
         .task { await refreshDevices() }
     }
 
@@ -44,18 +49,25 @@ struct MacSettingsView: View {
 
     private var connectionSection: some View {
         section("Server") {
-            HStack {
+            HStack(spacing: 8) {
                 TextField("http://127.0.0.1:8787", text: $serverURL)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .hairline(Theme.border, radius: 8)
                 Button("Save") {
                     ServerSettings.saveURL(serverURL)
                     serverURL = ServerSettings.resolvedURLString()
                     status = "Saved. Restart the app to reconnect."
                 }
+                .buttonStyle(ThemePrimaryButton())
             }
             Text("The Mac app connects to your local `zf-server`. Changes apply on next launch.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.textMuted)
         }
     }
 
@@ -67,16 +79,22 @@ struct MacSettingsView: View {
                     QRCodeView(url, size: 168)
                     VStack(alignment: .leading, spacing: 10) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("6-digit code").font(.caption).foregroundStyle(.secondary)
+                            Text("6-digit code")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.textMuted)
                             Text(pairing.code)
-                                .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                .font(.system(size: 34, weight: .bold, design: .monospaced))
                                 .tracking(5)
+                                .foregroundStyle(Theme.textPrimary)
                                 .textSelection(.enabled)
                         }
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Pair URL").font(.caption).foregroundStyle(.secondary)
+                            Text("Pair URL")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.textMuted)
                             Text(url)
-                                .font(.callout.monospaced())
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Theme.textSecondary)
                                 .textSelection(.enabled)
                                 .lineLimit(3)
                             Button {
@@ -85,12 +103,13 @@ struct MacSettingsView: View {
                             } label: {
                                 Label("Copy Pair URL", systemImage: "doc.on.doc")
                             }
+                            .buttonStyle(ThemeSecondaryButton())
                         }
                     }
                 }
                 Text("Scan this QR code with the ZenForge iPhone app, or enter the code and server URL manually. Expires \(pairing.expiresAt).")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textMuted)
             }
 
             Button {
@@ -98,24 +117,39 @@ struct MacSettingsView: View {
             } label: {
                 Label("Start Pairing", systemImage: "qrcode")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(ThemePrimaryButton())
         }
     }
 
     private var devicesSection: some View {
         section("Paired Devices") {
             if devices.isEmpty {
-                Text("No devices paired yet.").font(.callout).foregroundStyle(.secondary)
+                Text("No devices paired yet.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textSecondary)
             } else {
-                ForEach(devices) { device in
-                    HStack {
-                        Label(device.name.isEmpty ? "Unnamed device" : device.name, systemImage: "iphone")
-                        Spacer()
-                        Text(device.createdAt).font(.caption).foregroundStyle(.tertiary)
-                        Button("Revoke", role: .destructive) {
-                            Task { await revoke(device) }
+                VStack(spacing: 6) {
+                    ForEach(devices) { device in
+                        HStack {
+                            Image(systemName: "iphone")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.textSecondary)
+                            Text(device.name.isEmpty ? "Unnamed device" : device.name)
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Text(device.createdAt)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.textMuted)
+                            Button("Revoke") {
+                                Task { await revoke(device) }
+                            }
+                            .buttonStyle(ThemeSecondaryButton())
                         }
-                        .controlSize(.small)
+                        .padding(.horizontal, 10)
+                        .frame(height: 38)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+                        .hairline(Theme.border, radius: 8)
                     }
                 }
             }
@@ -130,14 +164,15 @@ struct MacSettingsView: View {
                 } label: {
                     Label("Test Web Search", systemImage: "magnifyingglass")
                 }
+                .buttonStyle(ThemeSecondaryButton())
                 if let probe {
                     Label(
                         probe.ok ? "\(probe.hits) hits · \(probe.provider) · \(probe.latencyMs)ms"
                                  : (probe.error ?? "Failed"),
                         systemImage: probe.ok ? "checkmark.circle" : "xmark.circle"
                     )
-                    .font(.caption)
-                    .foregroundStyle(probe.ok ? .green : .red)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(probe.ok ? Color(hex: 0x34C759) : Color(hex: 0xFF453A))
                 }
             }
         }
@@ -147,15 +182,19 @@ struct MacSettingsView: View {
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.headline)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
             content()
             if let status, status.lowercased().contains("copied") || status.lowercased().contains("saved") {
-                Text(status).font(.caption).foregroundStyle(.secondary)
+                Text(status)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.textMuted)
             }
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color(hex: 0xFF453A))
             }
         }
     }

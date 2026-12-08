@@ -21,9 +21,12 @@ public struct ArtifactsView: View {
             if let client {
                 gallery(client)
             } else {
-                ContentUnavailableView("Not Connected", systemImage: "photo.on.rectangle")
+                Text("Not Connected")
+                    .font(.system(size: 12))
+                    .foregroundStyle(InspectorPalette.muted)
             }
         }
+        .background(InspectorPalette.sidebar)
         .task {
             if let client, client.artifacts.isEmpty {
                 do { _ = try await client.listArtifacts() } catch { errorMessage = error.localizedDescription }
@@ -38,22 +41,33 @@ public struct ArtifactsView: View {
     @ViewBuilder
     private func gallery(_ client: ZenForgeClient) -> some View {
         if client.artifacts.isEmpty {
-            ContentUnavailableView {
-                Label("No Artifacts Yet", systemImage: "photo.on.rectangle")
-            } description: {
+            VStack(spacing: 8) {
+                Image(systemName: "photo.on.rectangle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(InspectorPalette.muted)
+                Text("No Artifacts Yet")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(InspectorPalette.secondary)
                 Text("Screenshots and generated files show up here.")
-            } actions: {
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(InspectorPalette.muted)
+                    .multilineTextAlignment(.center)
                 Button("Refresh") { Task { await refresh(client) } }
+                    .buttonStyle(InspectorSecondaryButton())
+                    .padding(.top, 2)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
+            .padding(.horizontal, 16)
         } else {
             ScrollView {
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(InspectorPalette.danger)
                         .padding(.horizontal)
                 }
-                LazyVGrid(columns: columns, spacing: 12) {
+                LazyVGrid(columns: columns, spacing: 10) {
                     ForEach(client.artifacts) { meta in
                         Button {
                             selected = meta
@@ -66,7 +80,7 @@ public struct ArtifactsView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(16)
+                .padding(12)
             }
         }
     }
@@ -118,25 +132,31 @@ private struct ArtifactCard: View {
                     .frame(maxWidth: .infinity)
             }
             Text(meta.filename)
-                .font(.caption.weight(.semibold))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(InspectorPalette.primary)
                 .lineLimit(1)
             HStack(spacing: 6) {
-                Text(meta.mimeType).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text(meta.mimeType)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(InspectorPalette.secondary)
+                    .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(formatBytes(meta.sizeBytes)).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                Text(formatBytes(meta.sizeBytes))
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(InspectorPalette.muted)
             }
         }
-        .padding(10)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary.opacity(0.6)))
+        .padding(8)
+        .background(InspectorPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(InspectorPalette.border))
     }
 
     private func cardPlaceholder(systemImage: String) -> some View {
         Image(systemName: systemImage)
-            .font(.title2)
-            .foregroundStyle(.secondary)
+            .font(.system(size: 18))
+            .foregroundStyle(InspectorPalette.muted)
             .frame(maxWidth: .infinity, minHeight: 120)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            .background(InspectorPalette.surfaceHover, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -156,34 +176,54 @@ public struct ArtifactDetailSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(meta.filename).font(.title3.bold())
-                        Text(meta.mimeType).font(.caption).foregroundStyle(.secondary)
+                        Text(meta.filename)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(InspectorPalette.primary)
+                        Text(meta.mimeType)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(InspectorPalette.muted)
                     }
                     Spacer()
                     Button("Done") { dismiss() }
+                        .buttonStyle(InspectorSecondaryButton())
                 }
 
                 if isImageArtifact(meta.mimeType) {
                     AuthenticatedAsyncImage(url: url, height: 480)
                 } else {
                     Label("No inline preview", systemImage: "doc")
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(InspectorPalette.muted)
                         .frame(maxWidth: .infinity, minHeight: 120)
-                        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                        .background(InspectorPalette.surface, in: RoundedRectangle(cornerRadius: 8))
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("SHA-256", value: meta.sha256)
-                    LabeledContent("Size", value: "\(formatBytes(meta.sizeBytes)) (\(meta.sizeBytes) bytes)")
+                    metaRow("SHA-256", value: meta.sha256)
+                    metaRow("Size", value: "\(formatBytes(meta.sizeBytes)) (\(meta.sizeBytes) bytes)")
                     if let runId = meta.runId, !runId.isEmpty {
-                        LabeledContent("Run", value: runId)
+                        metaRow("Run", value: runId)
                     }
-                    LabeledContent("Created", value: meta.createdAt)
+                    metaRow("Created", value: meta.createdAt)
                 }
-                .font(.caption.monospaced())
                 .textSelection(.enabled)
             }
             .padding(20)
+        }
+        .background(InspectorPalette.sidebar)
+        .preferredColorScheme(.dark)
+    }
+
+    private func metaRow(_ label: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(InspectorPalette.muted)
+                .frame(width: 64, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(InspectorPalette.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
