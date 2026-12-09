@@ -25,6 +25,15 @@ public final class ZenForgeClient {
     /// Active workspace root reported by `GET /config/runtime` (or set locally).
     public var currentWorkspace: String = ""
     public private(set) var liveStreams: [String: LiveRun] = [:]
+    /// Installed skills + registered MCP servers (Extensions hub).
+    public var skills: [SkillItem] = []
+    public var mcpServers: [McpServerItem] = []
+    /// Session-wide token counters accumulated from `model_response.usage`
+    /// events so the composer can show a live meter.
+    public private(set) var sessionInputTokens: Int = 0
+    public private(set) var sessionOutputTokens: Int = 0
+    /// Seqs of `model_response` events already folded into the session totals.
+    @ObservationIgnored private var countedUsageSeqs: Set<UInt64> = []
 
     @ObservationIgnored private var session: URLSession
     @ObservationIgnored private var wsTask: URLSessionWebSocketTask?
@@ -40,6 +49,10 @@ public final class ZenForgeClient {
         public var assistantText: String = ""
         public var images: [ArtifactImageRef] = []
         public var isEOF: Bool = false
+        public var inputTokens: Int = 0
+        public var outputTokens: Int = 0
+
+        public var totalTokens: Int { inputTokens + outputTokens }
     }
 
     public init(baseURL: URL, tokenStore: any TokenStore, session: URLSession = .shared) {
@@ -506,6 +519,94 @@ public final class ZenForgeClient {
         if !config.workspaceRoot.isEmpty { currentWorkspace = config.workspaceRoot }
     }
 
+    // MARK: - Extensions (Skills & MCP)
+
+    public func listSkills() async throws -> [SkillItem] {
+        struct Wrapper: Decodable { let skills: [SkillItem] }
+        let wrapper = try await send(try request("GET", "/skills"), as: Wrapper.self)
+        skills = wrapper.skills
+        return wrapper.skills
+    }
+
+    /// Creates a `SKILL.md` on the server from a name, description and body.
+    @discardableResult
+    public func createSkill(name: String, description: String, body: String) async throws -> SkillItem {
+        struct Body: Encodable {
+            let name: String
+            let description: String
+            let body: String
+        }
+        let item = try await send(
+            try request("POST", "/skills", body: Body(name: name, description: description, body: body)),
+            as: SkillItem.self
+        )
+        if let index = skills.firstIndex(where: { $0.name == item.name }) {
+            skills[index] = item
+        } else {
+            skills.append(item)
+        }
+        return item
+    }
+
+    /// Installs a skill from a git repository URL on the server.
+    @discardableResult
+    public func installSkill(gitUrl: String) async throws -> SkillItem {
+        struct Body: Encodable { let git_url: String }
+        let item = try await send(
+            try request("POST", "/skills/install", body: Body(git_url: gitUrl)),
+            as: SkillItem.self
+        )
+        if let index = skills.firstIndex(where: { $0.name == item.name }) {
+            skills[index] = item
+        } else {
+            skills.append(item)
+        }
+        return item
+    }
+
+    public func deleteSkill(name: String) async throws {
+        try await sendOK(try request("DELETE", "/skills/\(Self.decodeID(name))"))
+        skills.removeAll { $0.name == name }
+    }
+
+    public func listMcpServers() async throws -> [McpServerItem] {
+        struct Wrapper: Decodable { let servers: [McpServerItem] }
+        let wrapper = try await send(try request("GET", "/mcp/servers"), as: Wrapper.self)
+        mcpServers = wrapper.servers
+        return wrapper.servers
+    }
+
+    /// Registers one stdio MCP server (custom command or a one-click preset).
+    @discardableResult
+    public func addMcpServer(
+        name: String,
+        command: String,
+        args: [String] = [],
+        enabled: Bool = true
+    ) async throws -> McpServerItem {
+        struct Body: Encodable {
+            let name: String
+            let command: String
+            let args: [String]
+            let enabled: Bool
+        }
+        let item = try await send(
+            try request("POST", "/mcp/servers", body: Body(name: name, command: command, args: args, enabled: enabled)),
+            as: McpServerItem.self
+        )
+        if let index = mcpServers.firstIndex(where: { $0.id == item.id || $0.name == item.name }) {
+            mcpServers[index] = item
+        } else {
+            mcpServers.append(item)
+        }
+        return item
+    }
+
+    public func deleteMcpServer(id: String) async throws {
+        try await sendOK(try request("DELETE", "/mcp/servers/\(Self.decodeID(id))"))
+        mcpServers.removeAll { $0.id == id }
+    }
+
     // MARK: - Teams
 
     public func listTeams() async throws -> [TeamRunRecord] {
@@ -678,6 +779,14 @@ public final class ZenForgeClient {
                         live.images = parseArtifactImages(from: live.assistantText)
                     }
                 }
+                if record.type == "model_response", let (input, output) = Self.usageTokens(from: record) {
+                    live.inputTokens += input
+                    live.outputTokens += output
+                    if countedUsageSeqs.insert(record.seq).inserted {
+                        sessionInputTokens += input
+                        sessionOutputTokens += output
+                    }
+                }
                 if let output = record.raw["output"]?.stringValue, !output.isEmpty {
                     for ref in parseArtifactImages(from: output) where !live.images.contains(ref) {
                         live.images.append(ref)
@@ -704,6 +813,32 @@ public final class ZenForgeClient {
         case .ack, .pong, .error, .unknown:
             break
         }
+    }
+
+    /// Pulls `(input_tokens, output_tokens)` out of a `model_response` event's
+    /// optional `usage` object. `None` when the provider reported no usage.
+    static func usageTokens(from record: EventRecord) -> (input: Int, output: Int)? {
+        guard let usage = record.raw["usage"] else { return nil }
+        let input = Int(usage["input_tokens"]?.intValue ?? 0)
+        let output = Int(usage["output_tokens"]?.intValue ?? 0)
+        guard input > 0 || output > 0 else { return nil }
+        return (input, output)
+    }
+
+    public var sessionTotalTokens: Int { sessionInputTokens + sessionOutputTokens }
+
+    /// Compact token-meter label (`12.4k tok`, `850 tok`) for the composer.
+    public var formattedSessionTokens: String {
+        let total = sessionTotalTokens
+        if total >= 1_000_000 { return String(format: "%.1fM tok", Double(total) / 1_000_000) }
+        if total >= 1_000 { return String(format: "%.1fk tok", Double(total) / 1_000) }
+        return "\(total) tok"
+    }
+
+    public func resetSessionTokens() {
+        sessionInputTokens = 0
+        sessionOutputTokens = 0
+        countedUsageSeqs.removeAll()
     }
 
     private func sendFrame(_ frame: WsClientFrame) {

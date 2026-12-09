@@ -1,18 +1,195 @@
+import AppKit
 import SwiftUI
 
-/// Antigravity-style dark design tokens for the Mac app.
+// MARK: - Themes
+
+/// The four selectable visual themes. Raw values are persisted in
+/// `UserDefaults("zf_app_theme")`.
+enum AppTheme: String, CaseIterable, Identifiable, Sendable {
+    case obsidian
+    case warmSage
+    case midnight
+    case pureLight
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .obsidian: return "Obsidian Dark"
+        case .warmSage: return "Warm Cream"
+        case .midnight: return "Midnight Slate"
+        case .pureLight: return "Pure Light"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .obsidian: return "Ink-black canvas, crisp light text"
+        case .warmSage: return "Qoder-style cream with sage sidebar"
+        case .midnight: return "Deep navy slate for late nights"
+        case .pureLight: return "Bright white with cool grey sidebar"
+        }
+    }
+
+    var palette: Theme.Palette {
+        switch self {
+        case .obsidian:
+            return .init(
+                canvas: Color(hex: 0x050507),
+                sidebar: Color(hex: 0x111216),
+                surface: Color(hex: 0x16181F),
+                surfaceHover: Color(hex: 0x1D202A),
+                border: Color(hex: 0x222530),
+                borderSubtle: Color(hex: 0x1A1C24),
+                textPrimary: Color(hex: 0xE8EAF0),
+                textSecondary: Color(hex: 0x9AA0AE),
+                textMuted: Color(hex: 0x626776),
+                accentBlue: Color(hex: 0x4F8EF7),
+                codeBg: Color(hex: 0x0D0E12),
+                onAccent: Color.black,
+                accentFill: Color.white,
+                hover: Color(hex: 0x1D202A)
+            )
+        case .warmSage:
+            return .init(
+                canvas: Color(hex: 0xFFFFFF),
+                sidebar: Color(hex: 0xE9ECD9),
+                surface: Color(hex: 0xF5F6EC),
+                surfaceHover: Color(hex: 0xDCE0C8),
+                border: Color(hex: 0xD3D7BE),
+                borderSubtle: Color(hex: 0xE2E5D5),
+                textPrimary: Color(hex: 0x1D201A),
+                textSecondary: Color(hex: 0x4E5546),
+                textMuted: Color(hex: 0x7C8473),
+                accentBlue: Color(hex: 0x5B7A46),
+                codeBg: Color(hex: 0xEEF0E4),
+                onAccent: Color.white,
+                accentFill: Color(hex: 0x2B3226),
+                hover: Color(hex: 0xDCE0C8)
+            )
+        case .midnight:
+            return .init(
+                canvas: Color(hex: 0x0B1120),
+                sidebar: Color(hex: 0x131C31),
+                surface: Color(hex: 0x1A2542),
+                surfaceHover: Color(hex: 0x243253),
+                border: Color(hex: 0x2A3A5E),
+                borderSubtle: Color(hex: 0x1D2A47),
+                textPrimary: Color(hex: 0xE2E8F0),
+                textSecondary: Color(hex: 0x9AA8C2),
+                textMuted: Color(hex: 0x647394),
+                accentBlue: Color(hex: 0x60A5FA),
+                codeBg: Color(hex: 0x0D1528),
+                onAccent: Color.black,
+                accentFill: Color.white,
+                hover: Color(hex: 0x243253)
+            )
+        case .pureLight:
+            return .init(
+                canvas: Color(hex: 0xFFFFFF),
+                sidebar: Color(hex: 0xF4F5F7),
+                surface: Color(hex: 0xFAFAFB),
+                surfaceHover: Color(hex: 0xECEEF1),
+                border: Color(hex: 0xE1E4E8),
+                borderSubtle: Color(hex: 0xECEEF1),
+                textPrimary: Color(hex: 0x18181B),
+                textSecondary: Color(hex: 0x55565E),
+                textMuted: Color(hex: 0x8D8F98),
+                accentBlue: Color(hex: 0x2563EB),
+                codeBg: Color(hex: 0xF4F5F7),
+                onAccent: Color.white,
+                accentFill: Color(hex: 0x18181B),
+                hover: Color(hex: 0xECEEF1)
+            )
+        }
+    }
+
+    var isLight: Bool {
+        self == .warmSage || self == .pureLight
+    }
+
+    var colorScheme: ColorScheme {
+        isLight ? .light : .dark
+    }
+}
+
+// MARK: - Palette + manager
+
+/// Dynamic design tokens for the Mac app. Values always read from the
+/// active `ThemeManager` palette, so switching themes in Settings re-renders
+/// every view that references a token.
 enum Theme {
-    static let canvas = Color(hex: 0x050507)
-    static let sidebar = Color(hex: 0x111216)
-    static let surface = Color(hex: 0x16181F)
-    static let surfaceHover = Color(hex: 0x1D202A)
-    static let border = Color(hex: 0x222530)
-    static let borderSubtle = Color(hex: 0x1A1C24)
-    static let textPrimary = Color(hex: 0xE8EAF0)
-    static let textSecondary = Color(hex: 0x9AA0AE)
-    static let textMuted = Color(hex: 0x626776)
-    static let accentBlue = Color(hex: 0x4F8EF7)
-    static let codeBg = Color(hex: 0x0D0E12)
+    struct Palette: Equatable, Sendable {
+        let canvas: Color
+        let sidebar: Color
+        let surface: Color
+        let surfaceHover: Color
+        let border: Color
+        let borderSubtle: Color
+        let textPrimary: Color
+        let textSecondary: Color
+        let textMuted: Color
+        let accentBlue: Color
+        let codeBg: Color
+        let onAccent: Color
+        let accentFill: Color
+        let hover: Color
+    }
+
+    nonisolated(unsafe) static var current: Palette = ThemeManager.initialPalette
+
+    nonisolated static var canvas: Color { current.canvas }
+    nonisolated static var sidebar: Color { current.sidebar }
+    nonisolated static var surface: Color { current.surface }
+    nonisolated static var surfaceHover: Color { current.surfaceHover }
+    nonisolated static var border: Color { current.border }
+    nonisolated static var borderSubtle: Color { current.borderSubtle }
+    nonisolated static var textPrimary: Color { current.textPrimary }
+    nonisolated static var textSecondary: Color { current.textSecondary }
+    nonisolated static var textMuted: Color { current.textMuted }
+    nonisolated static var accentBlue: Color { current.accentBlue }
+    nonisolated static var codeBg: Color { current.codeBg }
+    nonisolated static var onAccent: Color { current.onAccent }
+    nonisolated static var accentFill: Color { current.accentFill }
+    nonisolated static var hover: Color { current.hover }
+}
+
+/// Persisted theme selection shared by every window. Injected with
+/// `.environment(themeManager)`; `Theme.*` tokens read the same instance so a
+/// switch updates the whole app live.
+@MainActor
+@Observable
+final class ThemeManager {
+    nonisolated static let defaultsKey = "zf_app_theme"
+
+    static let shared = ThemeManager()
+
+    /// Palette for the persisted theme, computed without touching MainActor
+    /// state so `Theme.*` can be read from any nonisolated view initializer.
+    nonisolated static var initialPalette: Theme.Palette {
+        let raw = UserDefaults.standard.string(forKey: defaultsKey) ?? ""
+        return (AppTheme(rawValue: raw) ?? .obsidian).palette
+    }
+
+    var theme: AppTheme {
+        didSet {
+            UserDefaults.standard.set(theme.rawValue, forKey: Self.defaultsKey)
+            Theme.current = theme.palette
+        }
+    }
+
+    var palette: Theme.Palette { theme.palette }
+
+    init(defaults: UserDefaults = .standard) {
+        let raw = defaults.string(forKey: Self.defaultsKey) ?? ""
+        theme = AppTheme(rawValue: raw) ?? .obsidian
+        Theme.current = theme.palette
+    }
+
+    func select(_ newTheme: AppTheme) {
+        guard newTheme != theme else { return }
+        theme = newTheme
+    }
 }
 
 extension Color {
@@ -23,6 +200,102 @@ extension Color {
         self.init(.sRGB, red: r, green: g, blue: b, opacity: opacity)
     }
 }
+
+// MARK: - Cursor modifiers
+
+extension View {
+    /// Shows the macOS pointing-hand cursor while hovering this view.
+    func pointingHandCursor() -> some View {
+        modifier(CursorHoverModifier(cursor: .pointingHand))
+    }
+
+    /// Shows the macOS I-beam text cursor while hovering this view.
+    func iBeamCursor() -> some View {
+        modifier(CursorHoverModifier(cursor: .iBeam))
+    }
+
+    /// Shows the horizontal resize cursor while hovering this view.
+    func resizeLeftRightCursor() -> some View {
+        modifier(CursorHoverModifier(cursor: .resizeLeftRight))
+    }
+}
+
+/// Pushes/pops a replacement `NSCursor` on hover. Tracks its own pushed flag
+/// and only pops when it actually pushed, so an ignored `onHover(false)` on
+/// appear can never underflow AppKit's cursor stack.
+private struct CursorHoverModifier: ViewModifier {
+    let cursor: NSCursor
+    @State private var pushed = false
+
+    func body(content: Content) -> some View {
+        content.onHover { inside in
+            if inside {
+                if !pushed {
+                    cursor.push()
+                    pushed = true
+                }
+            } else if pushed {
+                NSCursor.pop()
+                pushed = false
+            }
+        }
+    }
+}
+
+// MARK: - Resizable splitter
+
+/// A 6pt-wide vertical splitter: a 1px hairline that lights up and shows the
+/// left-right resize cursor on hover, dragging `width` within `range`.
+struct ResizableDivider: View {
+    @Environment(ThemeManager.self) private var themeManager
+    @Binding var width: CGFloat
+    let range: ClosedRange<CGFloat>
+    /// When true the divider resizes the leading pane (sidebar); the drag
+    /// delta moves it directly. When false it resizes the trailing pane
+    /// (right context panel), so the delta is inverted.
+    var leadingEdge: Bool = true
+
+    @State private var dragStartWidth: CGFloat?
+    @State private var hovering = false
+
+    private let hitWidth: CGFloat = 6
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .frame(width: hitWidth)
+            .overlay(alignment: .center) {
+                Rectangle()
+                    .fill(hovering || dragStartWidth != nil ? themeManager.palette.accentBlue.opacity(0.55) : themeManager.palette.border)
+                    .frame(width: 1)
+                    .frame(maxHeight: .infinity)
+            }
+            .contentShape(Rectangle())
+            .onHover { inside in
+                hovering = inside
+                if inside {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartWidth == nil { dragStartWidth = width }
+                        guard let start = dragStartWidth else { return }
+                        let delta = value.translation.width
+                        let candidate = leadingEdge ? start + delta : start - delta
+                        width = min(max(candidate, range.lowerBound), range.upperBound)
+                    }
+                    .onEnded { _ in dragStartWidth = nil }
+            )
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .zIndex(1)
+    }
+}
+
+// MARK: - Hairline
 
 /// 1px hairline stroke used across cards and panels.
 struct Hairline: ViewModifier {
@@ -43,6 +316,8 @@ extension View {
     }
 }
 
+// MARK: - Helpers
+
 /// Compact relative timestamp ("15m", "2h", "3d").
 func relativeTime(_ date: Date) -> String {
     let seconds = max(0, Int(Date().timeIntervalSince(date)))
@@ -54,4 +329,18 @@ func relativeTime(_ date: Date) -> String {
     let days = hours / 24
     if days < 7 { return "\(days)d" }
     return "\(days / 7)w"
+}
+
+/// Formats a token count as a compact label (`12.4k`, `850`).
+func formatTokens(_ tokens: Int) -> String {
+    if tokens >= 1_000_000 {
+        return String(format: "%.1fM", Double(tokens) / 1_000_000)
+    }
+    if tokens >= 10_000 {
+        return String(format: "%.1fk", Double(tokens) / 1_000)
+    }
+    if tokens >= 1_000 {
+        return String(format: "%.1fk", Double(tokens) / 1_000)
+    }
+    return "\(tokens)"
 }

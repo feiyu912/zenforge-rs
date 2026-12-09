@@ -13,11 +13,13 @@ private func makeInitialClient() -> ZenForgeClient {
 @main
 struct ZenForgeMacApp: App {
     @State private var client = makeInitialClient()
+    @State private var themeManager = ThemeManager()
 
     var body: some Scene {
         WindowGroup("ZenForge") {
             MacRootView(client: client)
-                .preferredColorScheme(.dark)
+                .environment(themeManager)
+                .preferredColorScheme(themeManager.theme.colorScheme)
                 .frame(minWidth: 980, minHeight: 640)
                 .task { await initialConnect() }
         }
@@ -35,5 +37,7 @@ struct ZenForgeMacApp: App {
         _ = try? await client.listTeams()
         _ = try? await client.listArtifacts()
         _ = try? await client.fetchComputerStatus()
+        _ = try? await client.listSkills()
+        _ = try? await client.listMcpServers()
     }
 }
