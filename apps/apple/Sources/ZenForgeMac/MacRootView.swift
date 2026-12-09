@@ -6,12 +6,18 @@ import ZenForgeKitUI
 struct MacRootView: View {
     let client: ZenForgeClient
 
+    @Environment(ThemeManager.self) private var themeManager
+    private var themePalette: Theme.Palette { themeManager.palette }
+
     @State private var selection: Destination?
     @State private var showSettings = false
     @State private var showCreateBot = false
     @State private var showSidebar = true
     @State private var showInspector = true
     @State private var showSearch = false
+    @State private var showWorkspacePopover = false
+    @State private var sidebarWidth: CGFloat = 248
+    @State private var inspectorWidth: CGFloat = 330
     @State private var searchText = ""
     @State private var inspectorTab: InspectorTab = .approvals
     @State private var chatModel: ChatModel
@@ -20,6 +26,29 @@ struct MacRootView: View {
         case newChat
         case run(String)
         case bots
+        case extensions
+    }
+
+    enum ActivityRailItem: String, CaseIterable, Identifiable {
+        case chat, automations, teams, extensions
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .chat: return "Chat"
+            case .automations: return "Automations"
+            case .teams: return "Teams"
+            case .extensions: return "Extensions"
+            }
+        }
+        var systemImage: String {
+            switch self {
+            case .chat: return "bubble.left.and.bubble.right"
+            case .automations: return "clock"
+            case .teams: return "person.3"
+            case .extensions: return "puzzlepiece.extension"
+            }
+        }
     }
 
     enum InspectorTab: String, CaseIterable, Hashable, Identifiable {
@@ -60,22 +89,26 @@ struct MacRootView: View {
 
     var body: some View {
         HStack(spacing: 0) {
+            activityRail
+                .frame(width: 46)
             if showSidebar {
                 sidebar
-                    .frame(width: 248)
+                    .frame(width: sidebarWidth)
                     .transition(.move(edge: .leading))
+                ResizableDivider(width: $sidebarWidth, range: 200...360, leadingEdge: true)
             }
             mainStage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if showInspector {
+                ResizableDivider(width: $inspectorWidth, range: 260...480, leadingEdge: false)
                 inspector
-                    .frame(width: 340)
+                    .frame(width: inspectorWidth)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showSidebar)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showInspector)
-        .background(Theme.canvas)
+        .background(themePalette.canvas)
         .environment(\.zenforge, client)
         .environment(chatModel)
         .sheet(isPresented: $showSettings) {
@@ -88,6 +121,10 @@ struct MacRootView: View {
         }
         .onAppear {
             selection = selection ?? client.runs.first.map { .run($0.runId) } ?? .newChat
+            Task {
+                if client.skills.isEmpty { _ = try? await client.listSkills() }
+                if client.mcpServers.isEmpty { _ = try? await client.listMcpServers() }
+            }
         }
         .onChange(of: destinations) { _, newValue in
             if let selection, !newValue.contains(selection), case .run = selection {
@@ -106,6 +143,74 @@ struct MacRootView: View {
             case "desktop": inspectorTab = .desktop
             default: inspectorTab = .approvals
             }
+        }
+    }
+
+    // MARK: - Activity Rail
+
+    private var activityRail: some View {
+        VStack(spacing: 4) {
+            ForEach(ActivityRailItem.allCases) { item in
+                let active = isRailItemActive(item)
+                Button {
+                    selectRailItem(item)
+                } label: {
+                    Image(systemName: item.systemImage)
+                        .font(.system(size: 14, weight: active ? .semibold : .regular))
+                        .foregroundStyle(active ? themePalette.textPrimary : themePalette.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .background(active ? themePalette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(item.title)
+                .accessibilityLabel(item.title)
+                .pointingHandCursor()
+            }
+            Spacer(minLength: 0)
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(themePalette.textSecondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Settings")
+            .accessibilityLabel("Settings")
+            .pointingHandCursor()
+        }
+        .padding(.top, 38)
+        .padding(.bottom, 12)
+        .frame(maxHeight: .infinity)
+        .background(themePalette.sidebar)
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(themePalette.border).frame(width: 1)
+        }
+    }
+
+    private func isRailItemActive(_ item: ActivityRailItem) -> Bool {
+        switch item {
+        case .chat: return selection != .bots && selection != .extensions
+        case .automations: return selection == .bots
+        case .teams: return showInspector && inspectorTab == .teams
+        case .extensions: return selection == .extensions
+        }
+    }
+
+    private func selectRailItem(_ item: ActivityRailItem) {
+        switch item {
+        case .chat:
+            if selection == .bots || selection == .extensions { selection = .newChat }
+        case .automations:
+            selection = .bots
+        case .teams:
+            showInspector = true
+            inspectorTab = .teams
+        case .extensions:
+            selection = .extensions
         }
     }
 
@@ -226,24 +331,8 @@ struct MacRootView: View {
     }
 
     private var workspaceMenuRow: some View {
-        Menu {
-            ForEach(client.knownWorkspaces, id: \.self) { path in
-                Button {
-                    Task { await switchWorkspace(to: path) }
-                } label: {
-                    if path == client.currentWorkspace {
-                        Label(ZenForgeClient.workspaceName(of: path), systemImage: "checkmark")
-                    } else {
-                        Text(ZenForgeClient.workspaceName(of: path))
-                    }
-                }
-            }
-            if !client.knownWorkspaces.isEmpty { Divider() }
-            Button {
-                chooseWorkspaceFolder()
-            } label: {
-                Label("Choose Folder…", systemImage: "folder")
-            }
+        Button {
+            showWorkspacePopover.toggle()
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "folder")
@@ -254,18 +343,96 @@ struct MacRootView: View {
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9))
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(themePalette.textMuted)
             }
-            .foregroundStyle(Theme.textSecondary)
+            .foregroundStyle(themePalette.textSecondary)
             .padding(.horizontal, 8)
             .frame(height: 30)
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: false, vertical: true)
+        .buttonStyle(.plain)
+        .pointingHandCursor()
         .help(client.currentWorkspace.isEmpty ? "Workspace" : client.currentWorkspace)
+        .popover(isPresented: $showWorkspacePopover, arrowEdge: .trailing) {
+            workspacePopover
+                .environment(themeManager)
+                .preferredColorScheme(themeManager.theme.colorScheme)
+        }
+    }
+
+    private var workspacePopover: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Workspaces")
+                .font(.system(size: 11, weight: .semibold))
+                .textCase(.uppercase)
+                .foregroundStyle(themePalette.textMuted)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+            if client.knownWorkspaces.isEmpty {
+                Text("No recent workspaces")
+                    .font(.system(size: 12))
+                    .foregroundStyle(themePalette.textMuted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(client.knownWorkspaces, id: \.self) { path in
+                    Button {
+                        showWorkspacePopover = false
+                        Task { await switchWorkspace(to: path) }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: path == client.currentWorkspace ? "checkmark" : "folder")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(path == client.currentWorkspace ? themePalette.accentBlue : themePalette.textMuted)
+                                .frame(width: 14)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(ZenForgeClient.workspaceName(of: path))
+                                    .font(.system(size: 12.5, weight: path == client.currentWorkspace ? .semibold : .regular))
+                                    .foregroundStyle(themePalette.textPrimary)
+                                    .lineLimit(1)
+                                Text(path)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(themePalette.textMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .pointingHandCursor()
+                }
+            }
+            Rectangle().fill(themePalette.borderSubtle).frame(height: 1).padding(.vertical, 4)
+            Button {
+                showWorkspacePopover = false
+                chooseWorkspaceFolder()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 12))
+                        .frame(width: 14)
+                    Text("Choose Folder…")
+                        .font(.system(size: 12.5))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(themePalette.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .pointingHandCursor()
+        }
+        .padding(8)
+        .frame(width: 280)
+        .background(themePalette.sidebar)
     }
 
     private var conversationsList: some View {
@@ -456,6 +623,8 @@ struct MacRootView: View {
             return "New Conversation"
         case .bots:
             return "Automations"
+        case .extensions:
+            return "Extensions"
         }
     }
 
@@ -494,6 +663,11 @@ struct MacRootView: View {
             )
         case .bots:
             MacBotsView(client: client, showCreateBot: $showCreateBot)
+        case .extensions:
+            MacExtensionsView(client: client)
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(themePalette.canvas)
         }
     }
 
@@ -506,7 +680,16 @@ struct MacRootView: View {
                 .padding(.top, 38)
                 .padding(.bottom, 10)
 
-            Rectangle().fill(Theme.border).frame(height: 1)
+            Rectangle().fill(themePalette.border).frame(height: 1)
+
+            MacRightContextPanel(client: client) {
+                showInspector = true
+                inspectorTab = .teams
+            }
+            .environment(themeManager)
+            .frame(height: 320)
+
+            Rectangle().fill(themePalette.border).frame(height: 1)
 
             Group {
                 switch inspectorTab {
@@ -522,9 +705,9 @@ struct MacRootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Theme.sidebar)
+        .background(themePalette.sidebar)
         .overlay(alignment: .leading) {
-            Rectangle().fill(Theme.border).frame(width: 1)
+            Rectangle().fill(themePalette.border).frame(width: 1)
         }
     }
 
