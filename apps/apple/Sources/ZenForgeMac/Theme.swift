@@ -258,19 +258,18 @@ struct ResizableDivider: View {
     @State private var dragStartWidth: CGFloat?
     @State private var hovering = false
 
-    private let hitWidth: CGFloat = 6
+    private let hitWidth: CGFloat = 7
 
     var body: some View {
         Rectangle()
-            .fill(Color.clear)
-            .frame(width: hitWidth)
-            .overlay(alignment: .center) {
-                Rectangle()
-                    .fill(hovering || dragStartWidth != nil ? themeManager.palette.accentBlue.opacity(0.55) : themeManager.palette.border)
-                    .frame(width: 1)
-                    .frame(maxHeight: .infinity)
+            .fill(hovering || dragStartWidth != nil ? themeManager.palette.accentBlue.opacity(0.65) : themeManager.palette.border)
+            .frame(width: 1)
+            .frame(maxHeight: .infinity)
+            .overlay {
+                Color.clear
+                    .frame(width: hitWidth)
+                    .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
             .onHover { inside in
                 hovering = inside
                 if inside {

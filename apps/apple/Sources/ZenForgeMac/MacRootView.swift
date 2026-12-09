@@ -187,7 +187,10 @@ struct MacRootView: View {
         .frame(maxHeight: .infinity)
         .background(themePalette.sidebar)
         .overlay(alignment: .trailing) {
-            Rectangle().fill(themePalette.border).frame(width: 1)
+            Rectangle()
+                .fill(themePalette.borderSubtle)
+                .frame(width: 1)
+                .padding(.top, 36)
         }
     }
 
@@ -220,12 +223,8 @@ struct MacRootView: View {
         VStack(spacing: 0) {
             sidebarHeader
             sidebarBody
-            sidebarFooter
         }
-        .background(Theme.sidebar)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(Theme.border).frame(width: 1)
-        }
+        .background(themePalette.sidebar)
     }
 
     private var sidebarHeader: some View {
