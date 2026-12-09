@@ -272,7 +272,40 @@ pub struct RuntimeConfigUpdate {
     pub approval_mode: Option<String>,
 }
 
-/// `GET /config/runtime`: the active workspace and safety modes.
+/// Current git branch of `workspace_root`, or `None` when it is not a git
+/// repository (or `git` is unavailable).
+async fn current_git_branch(workspace_root: &str) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if branch.is_empty() || branch == "HEAD" {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+/// The runtime configuration body served by `GET /config/runtime`: stored
+/// fields plus the detected git branch of `workspace_root`.
+fn runtime_view_json(snapshot: &RuntimeConfig, git_branch: Option<String>) -> serde_json::Value {
+    let mut body = serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({}));
+    body["git_branch"] = match git_branch {
+        Some(branch) => serde_json::Value::String(branch),
+        None => serde_json::Value::Null,
+    };
+    body
+}
+
+/// `GET /config/runtime`: the active workspace, safety modes, and git branch.
 pub async fn get_runtime_config(State(state): State<AppState>) -> Response {
     let Some(manager) = state.runtime_config.as_ref() else {
         return (
@@ -281,7 +314,9 @@ pub async fn get_runtime_config(State(state): State<AppState>) -> Response {
         )
             .into_response();
     };
-    Json(manager.snapshot()).into_response()
+    let snapshot = manager.snapshot();
+    let git_branch = current_git_branch(&snapshot.workspace_root).await;
+    Json(runtime_view_json(&snapshot, git_branch)).into_response()
 }
 
 /// `POST /config/runtime`: validate and persist. `400` on a bad request.
@@ -583,6 +618,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = RuntimeConfigManager::new(RuntimeConfig::new(dir.path()), dir.path());
         assert!(manager.policy().is_none());
+    }
+
+    #[test]
+    fn runtime_view_json_carries_git_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = RuntimeConfig::new(dir.path());
+        let with_branch = runtime_view_json(&snapshot, Some("main".to_string()));
+        assert_eq!(with_branch["git_branch"], "main");
+        assert_eq!(with_branch["sandbox_mode"], "workspace_write");
+        let without_branch = runtime_view_json(&snapshot, None);
+        assert!(without_branch["git_branch"].is_null());
     }
 
     fn test_state(dir: &Path) -> AppState {

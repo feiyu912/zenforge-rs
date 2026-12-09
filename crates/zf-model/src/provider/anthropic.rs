@@ -913,6 +913,8 @@ mod tests {
             (ReasoningEffort::Low, 1024),
             (ReasoningEffort::Medium, 4096),
             (ReasoningEffort::High, 16384),
+            (ReasoningEffort::XHigh, 32768),
+            (ReasoningEffort::Max, 65536),
         ] {
             let request = CompletionRequest::new(vec![Message::user("hi")])
                 .with_reasoning_effort(Some(effort));
@@ -943,6 +945,12 @@ mod tests {
             serde_json::to_value(client.build_body(&auto)).unwrap()["thinking"],
             Value::Null
         );
+
+        let off = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::Off));
+        let value = serde_json::to_value(client.build_body(&off)).unwrap();
+        assert_eq!(value["thinking"], Value::Null);
+        assert_eq!(value["max_tokens"], serde_json::json!(MAX_TOKENS));
     }
 
     #[test]

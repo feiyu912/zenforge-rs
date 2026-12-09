@@ -678,6 +678,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_server::teams::TeamStore::open(&args.data_dir)
             .map_err(|error| std::io::Error::other(format!("open team store: {error}")))?,
     );
+    let mcp_servers = zf_server::mcp_api::McpServerStore::open(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("open mcp server store: {error}")))?;
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
@@ -694,6 +696,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_bots(bots)
     .with_computer_use(computer_use)
     .with_teams(teams)
+    .with_mcp_servers(mcp_servers)
+    .with_data_dir(&args.data_dir)
     .with_session_meta(session_meta)
     .with_devices(devices)
     .with_auth(args.require_auth)

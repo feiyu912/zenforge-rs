@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,11 +49,13 @@ pub mod auth;
 pub mod bots;
 pub mod computer_use;
 pub mod cycling_model;
+pub mod mcp_api;
 pub mod memory_tools;
 pub mod model_config;
 mod qr;
 pub mod runtime_config;
 pub mod sessions;
+pub mod skills_api;
 pub mod teams;
 pub mod web_config;
 mod webui;
@@ -141,6 +143,12 @@ pub struct AppState {
     /// Desktop computer-use kill switch backing `/computer/*` and the
     /// `desktop_screenshot` / `desktop_action` tools; defaults to disabled.
     pub computer_use: Arc<computer_use::ComputerUseController>,
+    /// Data directory skills live under (`<data_dir>/skills`) for `/skills`;
+    /// defaults to the process working directory.
+    pub(crate) data_dir: PathBuf,
+    /// Durable MCP server list backing `/mcp/servers`; `open` in `main.rs`
+    /// loads `<data_dir>/mcp-servers.json`.
+    pub mcp_servers: mcp_api::McpServerStore,
     /// Recent team DAG runs backing `GET /teams` and `POST /teams/run`; the
     /// default in-memory store keeps `/teams` working unconfigured.
     pub teams: Arc<teams::TeamStore>,
@@ -194,6 +202,8 @@ impl AppState {
             artifacts: None,
             bots: None,
             computer_use: Arc::new(computer_use::ComputerUseController::new(false)),
+            data_dir: PathBuf::from("."),
+            mcp_servers: mcp_api::McpServerStore::in_memory(),
             teams: Arc::new(teams::TeamStore::in_memory()),
             session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
@@ -285,6 +295,19 @@ impl AppState {
     /// Wires the team run store behind `/teams` and `/teams/run`.
     pub fn with_teams(mut self, teams: Arc<teams::TeamStore>) -> Self {
         self.teams = teams;
+        self
+    }
+
+    /// Wires the durable MCP server store behind `/mcp/servers`.
+    pub fn with_mcp_servers(mut self, mcp_servers: mcp_api::McpServerStore) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+
+    /// Sets the data directory `GET /skills` scans for user skills
+    /// (`<data_dir>/skills`).
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = data_dir.into();
         self
     }
 
@@ -380,6 +403,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/computer/screenshot", post(computer_use::screenshot))
         .route("/teams", get(teams::list))
         .route("/teams/run", post(teams::run))
+        .route(
+            "/skills",
+            get(skills_api::list_skills).post(skills_api::create_skill),
+        )
+        .route(
+            "/skills/{name}",
+            axum::routing::delete(skills_api::delete_skill),
+        )
+        .route(
+            "/mcp/servers",
+            get(mcp_api::list_servers).post(mcp_api::create_server),
+        )
+        .route(
+            "/mcp/servers/{id}",
+            axum::routing::delete(mcp_api::delete_server),
+        )
         .route("/ws", get(ws_mux::handle))
         .route("/api/remote.mux", get(ws_mux::handle))
         .merge(bots::router());
