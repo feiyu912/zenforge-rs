@@ -15,6 +15,7 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use zf_core::{Role, RunId};
 use zf_store::{Checkpoint, CheckpointState};
@@ -149,6 +150,11 @@ pub struct RunSummary {
     pub turn_count: usize,
     pub workspace: Option<String>,
     pub workspace_name: Option<String>,
+    /// Last activity time, serialized as RFC3339 so clients can show relative
+    /// times (`15m`, `2h`): the run's event-log/checkpoint file mtime when
+    /// available, else the time the in-memory run was observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// One message of the restored transcript.
@@ -156,6 +162,21 @@ pub struct RunSummary {
 pub struct HistoryMessage {
     pub role: String,
     pub content: String,
+}
+
+/// Last-activity time of one run: the newest mtime of its event log file,
+/// else the given fallback time when no on-disk trace exists.
+fn updated_at_of(
+    state: &AppState,
+    run_id: &str,
+    fallback: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let path = state.event_log.events_path(&RunId(run_id.to_string()));
+    let mtime = std::fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .map(DateTime::<Utc>::from);
+    mtime.or(fallback)
 }
 
 /// Title shown when the first user message is blank or missing.
@@ -239,6 +260,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
         let run_id = checkpoint.run_id.0.clone();
         seen.push(run_id.clone());
         let workspace = workspace_of(&state, &run_id);
+        let updated_at = updated_at_of(&state, &run_id, Some(Utc::now()));
         runs.push(RunSummary {
             workspace_name: workspace.as_deref().map(workspace_name),
             workspace,
@@ -247,6 +269,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             status: status_of(checkpoint).to_string(),
             seq: checkpoint.seq,
             turn_count: turn_count_of(checkpoint),
+            updated_at,
         });
     }
 
@@ -260,6 +283,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             RunStatus::Failed { .. } => "failed",
         };
         let workspace = workspace_of(&state, &run_id);
+        let updated_at = updated_at_of(&state, &run_id, Some(Utc::now()));
         runs.push(RunSummary {
             workspace_name: workspace.as_deref().map(workspace_name),
             workspace,
@@ -268,6 +292,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             status: label.to_string(),
             seq: 0,
             turn_count: 0,
+            updated_at,
         });
     }
 

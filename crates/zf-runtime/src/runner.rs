@@ -109,6 +109,11 @@ impl Runner {
         }
     }
 
+    /// The workspace root this runner's tools and config were built for.
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.config.workspace_root
+    }
+
     /// Installs hard per-run limits.
     ///
     /// A run that exceeds any configured limit in `budget` is aborted with
@@ -266,6 +271,27 @@ impl Runner {
     /// Like [`Runner::run`] but with a caller-chosen run id, so a server can
     /// return the id before driving starts.
     pub async fn run_with_id(&self, run_id: RunId, prompt: &str) -> Result<RunOutcome> {
+        self.run_start(run_id, prompt, None).await
+    }
+
+    /// Like [`Runner::run_with_id`] but with a per-run [`RunBudget`] that
+    /// overrides the runner-wide budget for this run only. Other runs on the
+    /// same runner keep their configured budget.
+    pub async fn run_with_budget(
+        &self,
+        run_id: RunId,
+        prompt: &str,
+        budget: RunBudget,
+    ) -> Result<RunOutcome> {
+        self.run_start(run_id, prompt, Some(budget)).await
+    }
+
+    async fn run_start(
+        &self,
+        run_id: RunId,
+        prompt: &str,
+        budget: Option<RunBudget>,
+    ) -> Result<RunOutcome> {
         let mut seq = 0u64;
         let system = match &self.system_prompt {
             Some(extra) => format!("{BASE_SYSTEM_PROMPT}\n\n{extra}"),
@@ -287,8 +313,9 @@ impl Runner {
             .await?;
 
         let cancel = self.pre_register(&run_id);
+        let budget = budget.unwrap_or_else(|| self.budget.clone());
         let result = self
-            .drive(&run_id, &mut seq, &mut messages, cancel.token())
+            .drive(&run_id, &mut seq, &mut messages, cancel.token(), &budget)
             .await;
         self.trace_run_end(&run_id, &result);
         let (content, usage) = result?;
@@ -355,7 +382,13 @@ impl Runner {
         let mut messages = checkpoint.messages;
         let cancel = self.pre_register(run_id);
         let result = self
-            .drive(run_id, &mut seq, &mut messages, cancel.token())
+            .drive(
+                run_id,
+                &mut seq,
+                &mut messages,
+                cancel.token(),
+                &self.budget,
+            )
             .await;
         self.trace_run_end(run_id, &result);
         let (content, usage) = result?;
@@ -399,7 +432,13 @@ impl Runner {
 
         let cancel = self.pre_register(run_id);
         let result = self
-            .drive(run_id, &mut seq, &mut messages, cancel.token())
+            .drive(
+                run_id,
+                &mut seq,
+                &mut messages,
+                cancel.token(),
+                &self.budget,
+            )
             .await;
         self.trace_run_end(run_id, &result);
         let (content, usage) = result?;
@@ -455,7 +494,13 @@ impl Runner {
         let mut messages = parent_checkpoint.messages;
         let cancel = self.pre_register(&run_id);
         let result = self
-            .drive(&run_id, &mut seq, &mut messages, cancel.token())
+            .drive(
+                &run_id,
+                &mut seq,
+                &mut messages,
+                cancel.token(),
+                &self.budget,
+            )
             .await;
         self.trace_run_end(&run_id, &result);
         let (content, usage) = result?;
@@ -484,6 +529,7 @@ impl Runner {
         seq: &mut u64,
         messages: &mut Vec<Message>,
         cancel: &CancellationToken,
+        budget: &RunBudget,
     ) -> Result<(String, TokenUsage)> {
         let tool_specs = self.tool_specs();
         let run_input = messages
@@ -492,7 +538,7 @@ impl Runner {
             .map(|message| message.content.clone())
             .unwrap_or_default();
         let mut total_usage = TokenUsage::default();
-        let mut progress = RunProgress::new();
+        let mut progress = RunProgress::new(budget.clone());
         let started_at = progress.started_at;
         let prompt = match &self.redactor {
             Some(redactor) => redactor.redact_str(&run_input),
@@ -511,7 +557,7 @@ impl Runner {
             if cancel.is_cancelled() {
                 return self.finish_cancelled(run_id, seq, messages).await;
             }
-            if let Some(error) = self.wall_time_exceeded(started_at) {
+            if let Some(error) = wall_time_exceeded(budget, started_at) {
                 return self.fail(run_id, seq, messages, error).await;
             }
 
@@ -561,8 +607,8 @@ impl Runner {
                             _ = cancel.cancelled() => {
                                 return self.finish_cancelled(run_id, seq, messages).await;
                             }
-                            _ = self.budget_sleep(started_at) => {
-                                if let Some(error) = self.wall_time_exceeded(started_at) {
+                            _ = budget_sleep(budget, started_at) => {
+                                if let Some(error) = wall_time_exceeded(budget, started_at) {
                                     return self.fail(run_id, seq, messages, error).await;
                                 }
                             }
@@ -587,8 +633,8 @@ impl Runner {
                         _ = cancel.cancelled() => {
                             return self.finish_cancelled(run_id, seq, messages).await;
                         }
-                        _ = self.budget_sleep(started_at) => {
-                            if let Some(error) = self.wall_time_exceeded(started_at) {
+                        _ = budget_sleep(budget, started_at) => {
+                            if let Some(error) = wall_time_exceeded(budget, started_at) {
                                 return self.fail(run_id, seq, messages, error).await;
                             }
                             continue;
@@ -634,7 +680,7 @@ impl Runner {
             )
             .await?;
 
-            if let Some(error) = self.token_budget_exceeded(total_usage) {
+            if let Some(error) = token_budget_exceeded(budget, total_usage) {
                 return self.fail(run_id, seq, messages, error).await;
             }
 
@@ -820,7 +866,8 @@ impl Runner {
         progress: &mut RunProgress,
     ) -> Result<Option<(String, TokenUsage)>> {
         let started_at = progress.started_at;
-        if let Some(max) = self.budget.max_tool_calls {
+        let budget = &progress.budget;
+        if let Some(max) = budget.max_tool_calls {
             let attempted = progress.tool_calls_made + calls.len();
             if attempted > max {
                 let error = ZfError::Runtime(format!(
@@ -889,8 +936,8 @@ impl Runner {
                         _ = cancel.cancelled() => {
                             return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
                         }
-                        _ = self.budget_sleep(started_at) => {
-                            if let Some(error) = self.wall_time_exceeded(started_at) {
+                        _ = budget_sleep(budget, started_at) => {
+                            if let Some(error) = wall_time_exceeded(budget, started_at) {
                                 return self.fail(run_id, seq, messages, error).await.map(|_| Some((String::new(), TokenUsage::default())));
                             }
                             self.run_authorized(run_id, call).await
@@ -909,8 +956,8 @@ impl Runner {
                         _ = cancel.cancelled() => {
                             return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
                         }
-                        _ = self.budget_sleep(started_at) => {
-                            if let Some(error) = self.wall_time_exceeded(started_at) {
+                        _ = budget_sleep(budget, started_at) => {
+                            if let Some(error) = wall_time_exceeded(budget, started_at) {
                                 return self.fail(run_id, seq, messages, error).await.map(|_| Some((String::new(), TokenUsage::default())));
                             }
                             self.run_authorized(run_id, call).await
@@ -922,43 +969,6 @@ impl Runner {
             }
         }
         Ok(None)
-    }
-
-    /// The budget error once the run has been in flight longer than
-    /// [`RunBudget::max_wall_time`], else `None`.
-    fn wall_time_exceeded(&self, started_at: Instant) -> Option<ZfError> {
-        let limit = self.budget.max_wall_time?;
-        let elapsed = started_at.elapsed();
-        (elapsed > limit).then(|| {
-            ZfError::Runtime(format!(
-                "budget exceeded: wall time {:.0}ms > limit {:.0}ms",
-                elapsed.as_millis(),
-                limit.as_millis()
-            ))
-        })
-    }
-
-    /// Resolves when the wall-time deadline passes, or never when no wall
-    /// time limit is set. Lets the run loop abort a long model/tool await.
-    async fn budget_sleep(&self, started_at: Instant) {
-        match self.budget.max_wall_time {
-            Some(limit) => {
-                let remaining = limit.saturating_sub(started_at.elapsed());
-                tokio::time::sleep(remaining).await;
-            }
-            None => std::future::pending().await,
-        }
-    }
-
-    /// The budget error once cumulative usage exceeds [`RunBudget::max_tokens`].
-    fn token_budget_exceeded(&self, total: TokenUsage) -> Option<ZfError> {
-        let max_tokens = self.budget.max_tokens?;
-        let used = total.total();
-        (used > max_tokens).then(|| {
-            ZfError::Runtime(format!(
-                "budget exceeded: tokens {used} > limit {max_tokens}"
-            ))
-        })
     }
 
     /// Dispatches `call`'s `PreToolUse` hooks, returning a refusal reason when
@@ -1395,13 +1405,16 @@ struct RunProgress {
     started_at: Instant,
     /// How many tool calls have been admitted across the run so far.
     tool_calls_made: usize,
+    /// The effective budget for this drive.
+    budget: RunBudget,
 }
 
 impl RunProgress {
-    fn new() -> Self {
+    fn new(budget: RunBudget) -> Self {
         Self {
             started_at: Instant::now(),
             tool_calls_made: 0,
+            budget,
         }
     }
 }
@@ -1423,6 +1436,43 @@ impl ToolResult {
 }
 
 /// The refusal reason a hook decision carries, if the call is blocked.
+/// The budget error once the run has been in flight longer than
+/// [`RunBudget::max_wall_time`], else `None`.
+fn wall_time_exceeded(budget: &RunBudget, started_at: Instant) -> Option<ZfError> {
+    let limit = budget.max_wall_time?;
+    let elapsed = started_at.elapsed();
+    (elapsed > limit).then(|| {
+        ZfError::Runtime(format!(
+            "budget exceeded: wall time {:.0}ms > limit {:.0}ms",
+            elapsed.as_millis(),
+            limit.as_millis()
+        ))
+    })
+}
+
+/// Resolves when the wall-time deadline passes, or never when no wall
+/// time limit is set. Lets the run loop abort a long model/tool await.
+async fn budget_sleep(budget: &RunBudget, started_at: Instant) {
+    match budget.max_wall_time {
+        Some(limit) => {
+            let remaining = limit.saturating_sub(started_at.elapsed());
+            tokio::time::sleep(remaining).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// The budget error once cumulative usage exceeds [`RunBudget::max_tokens`].
+fn token_budget_exceeded(budget: &RunBudget, total: TokenUsage) -> Option<ZfError> {
+    let max_tokens = budget.max_tokens?;
+    let used = total.total();
+    (used > max_tokens).then(|| {
+        ZfError::Runtime(format!(
+            "budget exceeded: tokens {used} > limit {max_tokens}"
+        ))
+    })
+}
+
 fn hook_block_reason(decision: &HookDecision) -> Option<String> {
     decision
         .blocked
@@ -2753,5 +2803,30 @@ mod tests {
         let runner = budgeted_runner(dir.path(), model, echo_tool_registry(), budget);
         let outcome = runner.run("go").await.unwrap();
         assert_eq!(outcome.content, "final");
+    }
+
+    #[tokio::test]
+    async fn run_with_budget_enforces_a_per_run_cap_without_touching_other_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::new(vec![
+            CompletionResponse::text("capped").with_usage(TokenUsage::new(60, 15, 0)),
+            CompletionResponse::text("uncapped").with_usage(TokenUsage::new(60, 15, 0)),
+        ]);
+        // Runner-wide budget is unlimited; only the per-run override caps it.
+        let runner = budgeted_runner(dir.path(), model, ToolRegistry::new(), RunBudget::default());
+
+        let capped = RunBudget {
+            max_tokens: Some(50),
+            ..RunBudget::default()
+        };
+        let error = runner
+            .run_with_budget(RunId::new(), "go", capped)
+            .await
+            .expect_err("per-run budget must abort the run");
+        assert!(matches!(error, ZfError::Runtime(_)), "{error}");
+        assert!(error.to_string().contains("budget exceeded"), "{error}");
+
+        let outcome = runner.run("go").await.unwrap();
+        assert_eq!(outcome.content, "uncapped");
     }
 }

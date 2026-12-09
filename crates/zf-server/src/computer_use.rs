@@ -191,6 +191,33 @@ const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
 /// Location of the macOS AppleScript runner used for input synthesis.
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
+/// Failure message for a `screencapture` call that exited non-zero, with the
+/// macOS permission step needed to make it succeed.
+fn screencapture_error(stderr: &str) -> String {
+    format!(
+        "screencapture failed: {}. Grant Screen Recording permission in macOS System Settings -> Privacy & Security -> Screen Recording for your terminal / ZenForge app, then retry.",
+        stderr.trim()
+    )
+}
+
+/// Failure message for an `osascript` call that exited non-zero, adding the
+/// Accessibility guidance when the script was denied permission.
+fn osascript_error(stderr: &str) -> String {
+    let detail = stderr.trim();
+    let lower = detail.to_ascii_lowercase();
+    let hint = if lower.contains("not allowed")
+        || lower.contains("assistive")
+        || lower.contains("accessibility")
+        || lower.contains("no permission")
+        || lower.contains("-1743")
+    {
+        " Grant Accessibility permission in macOS System Settings -> Privacy & Security -> Accessibility for your terminal / ZenForge app, then retry."
+    } else {
+        ""
+    };
+    format!("osascript failed: {detail}{hint}")
+}
+
 /// Captures the desktop to a PNG and stores it in the local artifact store.
 pub struct DesktopScreenshotTool {
     controller: Arc<ComputerUseController>,
@@ -245,10 +272,8 @@ impl Tool for DesktopScreenshotTool {
             .map_err(|error| ZfError::Tool(format!("failed to run screencapture: {error}")))?;
         if !output.status.success() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(ZfError::Tool(format!(
-                "screencapture failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ZfError::Tool(screencapture_error(&stderr)));
         }
         let bytes = tokio::fs::read(&tmp)
             .await
@@ -403,10 +428,8 @@ impl Tool for DesktopActionTool {
             .await
             .map_err(|error| ZfError::Tool(format!("failed to run osascript: {error}")))?;
         if !output.status.success() {
-            return Err(ZfError::Tool(format!(
-                "osascript failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ZfError::Tool(osascript_error(&stderr)));
         }
 
         Ok(json!({
@@ -483,6 +506,28 @@ mod tests {
         let store = Arc::new(LocalArtifactStore::open(dir.path().join("artifacts")).unwrap());
         let controller = Arc::new(ComputerUseController::new(true));
         (dir, store, controller)
+    }
+
+    #[test]
+    fn permission_failures_carry_actionable_macos_guidance() {
+        let screen = screencapture_error("could not create image from display");
+        assert!(
+            screen.contains("could not create image from display"),
+            "{screen}"
+        );
+        assert!(screen.contains("Screen Recording"), "{screen}");
+        assert!(screen.contains("Privacy & Security"), "{screen}");
+
+        let denied = osascript_error(
+            "execution error: System Events got an error: osascript is not allowed assistive access. (-1719)",
+        );
+        assert!(denied.contains("not allowed"), "{denied}");
+        assert!(denied.contains("Accessibility"), "{denied}");
+        assert!(denied.contains("Privacy & Security"), "{denied}");
+
+        // A non-permission failure stays unadorned.
+        let other = osascript_error("syntax error: Expected end of line");
+        assert!(!other.contains("Accessibility"), "{other}");
     }
 
     #[tokio::test]
