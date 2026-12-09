@@ -3,6 +3,7 @@ import ZenForgeKit
 import ZenForgeKitUI
 
 struct MacBotsView: View {
+    @Environment(ThemeManager.self) private var themeManager
     let client: ZenForgeClient
     @Binding var showCreateBot: Bool
 
@@ -12,7 +13,8 @@ struct MacBotsView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        ScrollView {
+        let p = themeManager.palette
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
 
@@ -37,18 +39,21 @@ struct MacBotsView: View {
             .frame(maxWidth: 900, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .background(Theme.canvas)
+        .background(p.canvas)
         .sheet(item: $selectedBot) { bot in
             BotActivitySheet(bot: bot, client: client)
                 .environment(\.zenforge, client)
+                .environment(themeManager)
         }
         .sheet(item: $editingBot) { bot in
             EditBotSheet(bot: bot, client: client)
                 .environment(\.zenforge, client)
+                .environment(themeManager)
         }
         .sheet(item: $memoriesBot) { bot in
             BotMemoriesSheet(bot: bot, client: client)
                 .environment(\.zenforge, client)
+                .environment(themeManager)
         }
         .task {
             if client.bots.isEmpty {
@@ -60,14 +65,15 @@ struct MacBotsView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        let p = themeManager.palette
+        return HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Automations")
                     .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(p.textPrimary)
                 Text("Bots run prompts on a schedule or on demand.")
                     .font(.system(size: 13))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(p.textSecondary)
             }
             Spacer(minLength: 0)
             Button {
@@ -76,25 +82,28 @@ struct MacBotsView: View {
                 Label("New Bot", systemImage: "plus")
             }
             .buttonStyle(ThemePrimaryButton())
+            .pointingHandCursor()
         }
     }
 
     @ViewBuilder
     private var emptyState: some View {
+        let p = themeManager.palette
         VStack(spacing: 10) {
             Image(systemName: "cpu")
                 .font(.system(size: 22))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(p.textMuted)
             Text("No Bots Yet")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
+                .foregroundStyle(p.textSecondary)
             Button("Create Bot") { showCreateBot = true }
                 .buttonStyle(ThemePrimaryButton())
+                .pointingHandCursor()
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
-        .hairline(Theme.border, radius: 12)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hairline(p.border, radius: 12)
 
         if let errorMessage {
             Text(errorMessage)
@@ -105,6 +114,7 @@ struct MacBotsView: View {
 }
 
 private struct BotRow: View {
+    @Environment(ThemeManager.self) private var themeManager
     let bot: BotDefinition
     let client: ZenForgeClient
     let onActivity: () -> Void
@@ -114,15 +124,16 @@ private struct BotRow: View {
     @State private var busy = false
 
     var body: some View {
-        HStack(spacing: 14) {
+        let p = themeManager.palette
+        return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(bot.name)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(p.textPrimary)
                 if !bot.description.isEmpty {
                     Text(bot.description)
                         .font(.system(size: 12))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(p.textSecondary)
                         .lineLimit(1)
                 }
                 if let spec = bot.scheduleSpec, !spec.isEmpty {
@@ -132,7 +143,7 @@ private struct BotRow: View {
                         Text(spec)
                             .font(.system(size: 11.5, design: .monospaced))
                     }
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(p.textMuted)
                 }
             }
             Spacer(minLength: 0)
@@ -149,7 +160,7 @@ private struct BotRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.switch)
-            .tint(Theme.accentBlue)
+            .tint(p.accentBlue)
             .disabled(busy)
 
             Button("Run Now") {
@@ -174,14 +185,15 @@ private struct BotRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
-        .hairline(Theme.border, radius: 12)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hairline(p.border, radius: 12)
     }
 }
 
 struct CreateBotSheet: View {
     @Environment(\.zenforge) private var client
     @Environment(\.dismiss) private var dismiss
+    @Environment(ThemeManager.self) private var themeManager
 
     @State private var name = ""
     @State private var description = ""
@@ -193,10 +205,11 @@ struct CreateBotSheet: View {
     private var canSubmit: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 16) {
             Text("Create Bot")
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundStyle(p.textPrimary)
 
             VStack(alignment: .leading, spacing: 10) {
                 field("Name", text: $name)
@@ -206,15 +219,16 @@ struct CreateBotSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Instructions")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                     TextEditor(text: $instructions)
                         .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(p.textPrimary)
                         .scrollContentBackground(.hidden)
                         .frame(minHeight: 120)
                         .padding(8)
-                        .background(Theme.codeBg, in: RoundedRectangle(cornerRadius: 8))
-                        .hairline(Theme.border, radius: 8)
+                        .background(p.codeBg, in: RoundedRectangle(cornerRadius: 8))
+                        .hairline(p.border, radius: 8)
+                        .iBeamCursor()
                 }
             }
 
@@ -231,24 +245,26 @@ struct CreateBotSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Create") { Task { await create() } }
                     .buttonStyle(ThemePrimaryButton())
+                    .pointingHandCursor()
                     .disabled(!canSubmit)
             }
         }
         .padding(20)
         .frame(width: 480)
-        .background(Theme.sidebar)
-        .preferredColorScheme(.dark)
+        .background(p.sidebar)
+        .preferredColorScheme(themeManager.theme.colorScheme)
     }
 
     private func field(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
+        let p = themeManager.palette
+        return TextField(placeholder, text: text)
             .textFieldStyle(.plain)
             .font(.system(size: 13))
-            .foregroundStyle(Theme.textPrimary)
+            .foregroundStyle(p.textPrimary)
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-            .hairline(Theme.border, radius: 8)
+            .background(p.surface, in: RoundedRectangle(cornerRadius: 8))
+            .hairline(p.border, radius: 8)
     }
 
     private func create() async {
@@ -270,6 +286,7 @@ struct CreateBotSheet: View {
 }
 
 private struct BotActivitySheet: View {
+    @Environment(ThemeManager.self) private var themeManager
     let bot: BotDefinition
     let client: ZenForgeClient
     @Environment(\.dismiss) private var dismiss
@@ -278,15 +295,16 @@ private struct BotActivitySheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bot.name)
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(p.textPrimary)
                     Text("Activity")
                         .font(.system(size: 12))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                 }
                 Spacer()
                 Button("Done") { dismiss() }
@@ -304,13 +322,13 @@ private struct BotActivitySheet: View {
                 VStack(spacing: 8) {
                     Image(systemName: "clock")
                         .font(.system(size: 20))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                     Text("No Activity")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(p.textSecondary)
                     Text("Runs triggered by this bot will appear here.")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                 }
                 .frame(maxWidth: .infinity, minHeight: 220)
             } else {
@@ -321,11 +339,11 @@ private struct BotActivitySheet: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(entry.trigger)
                                         .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(Theme.textPrimary)
+                                        .foregroundStyle(p.textPrimary)
                                     if let summary = entry.summary {
                                         Text(summary)
                                             .font(.system(size: 12))
-                                            .foregroundStyle(Theme.textSecondary)
+                                            .foregroundStyle(p.textSecondary)
                                             .lineLimit(2)
                                     }
                                     if let error = entry.error {
@@ -339,15 +357,15 @@ private struct BotActivitySheet: View {
                                 VStack(alignment: .trailing, spacing: 3) {
                                     Text(entry.status)
                                         .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(Theme.textSecondary)
+                                        .foregroundStyle(p.textSecondary)
                                     Text(entry.startedAt)
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(Theme.textMuted)
+                                        .foregroundStyle(p.textMuted)
                                 }
                             }
                             .padding(10)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
-                            .hairline(Theme.border, radius: 10)
+                            .background(p.surface, in: RoundedRectangle(cornerRadius: 10))
+                            .hairline(p.border, radius: 10)
                         }
                     }
                 }
@@ -355,8 +373,8 @@ private struct BotActivitySheet: View {
         }
         .padding(20)
         .frame(width: 520, height: 460)
-        .background(Theme.sidebar)
-        .preferredColorScheme(.dark)
+        .background(p.sidebar)
+        .preferredColorScheme(themeManager.theme.colorScheme)
         .task {
             do { activity = try await client.botActivity(id: bot.id) } catch {
                 errorMessage = error.localizedDescription
@@ -368,6 +386,7 @@ private struct BotActivitySheet: View {
 // MARK: - Edit Bot
 
 private struct EditBotSheet: View {
+    @Environment(ThemeManager.self) private var themeManager
     let bot: BotDefinition
     let client: ZenForgeClient
     @Environment(\.dismiss) private var dismiss
@@ -395,10 +414,11 @@ private struct EditBotSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 16) {
             Text("Edit Bot")
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundStyle(p.textPrimary)
 
             VStack(alignment: .leading, spacing: 10) {
                 field("Name", text: $name)
@@ -407,22 +427,23 @@ private struct EditBotSheet: View {
                 Toggle(isOn: $allowOverlap) {
                     Text("Allow overlapping runs")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(p.textPrimary)
                 }
                 .toggleStyle(.switch)
-                .tint(Theme.accentBlue)
+                .tint(p.accentBlue)
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Instructions")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                     TextEditor(text: $instructions)
                         .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(p.textPrimary)
                         .scrollContentBackground(.hidden)
                         .frame(minHeight: 120)
                         .padding(8)
-                        .background(Theme.codeBg, in: RoundedRectangle(cornerRadius: 8))
-                        .hairline(Theme.border, radius: 8)
+                        .background(p.codeBg, in: RoundedRectangle(cornerRadius: 8))
+                        .hairline(p.border, radius: 8)
+                        .iBeamCursor()
                 }
             }
 
@@ -439,24 +460,26 @@ private struct EditBotSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(saving ? "Saving…" : "Save") { Task { await save() } }
                     .buttonStyle(ThemePrimaryButton())
+                    .pointingHandCursor()
                     .disabled(!canSave || saving)
             }
         }
         .padding(20)
         .frame(width: 480)
-        .background(Theme.sidebar)
-        .preferredColorScheme(.dark)
+        .background(p.sidebar)
+        .preferredColorScheme(themeManager.theme.colorScheme)
     }
 
     private func field(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
+        let p = themeManager.palette
+        return TextField(placeholder, text: text)
             .textFieldStyle(.plain)
             .font(.system(size: 13))
-            .foregroundStyle(Theme.textPrimary)
+            .foregroundStyle(p.textPrimary)
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-            .hairline(Theme.border, radius: 8)
+            .background(p.surface, in: RoundedRectangle(cornerRadius: 8))
+            .hairline(p.border, radius: 8)
     }
 
     private func save() async {
@@ -483,6 +506,7 @@ private struct EditBotSheet: View {
 // MARK: - Bot Memories
 
 private struct BotMemoriesSheet: View {
+    @Environment(ThemeManager.self) private var themeManager
     let bot: BotDefinition
     let client: ZenForgeClient
     @Environment(\.dismiss) private var dismiss
@@ -496,15 +520,16 @@ private struct BotMemoriesSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bot.name)
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(p.textPrimary)
                     Text("Memories · \(namespace)")
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                 }
                 Spacer()
                 Button {
@@ -532,13 +557,13 @@ private struct BotMemoriesSheet: View {
                 VStack(spacing: 8) {
                     Image(systemName: "brain")
                         .font(.system(size: 20))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                     Text("No Memories")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(p.textSecondary)
                     Text("Learnings this bot stores for its namespace will appear here.")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, minHeight: 220)
@@ -549,7 +574,7 @@ private struct BotMemoriesSheet: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(entry.text)
                                     .font(.system(size: 12.5))
-                                    .foregroundStyle(Theme.textPrimary)
+                                    .foregroundStyle(p.textPrimary)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
                                 HStack(spacing: 6) {
@@ -566,15 +591,15 @@ private struct BotMemoriesSheet: View {
                                     if !entry.createdAt.isEmpty {
                                         Text(entry.createdAt)
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(Theme.textMuted)
+                                            .foregroundStyle(p.textMuted)
                                             .lineLimit(1)
                                     }
                                 }
                             }
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
-                            .hairline(Theme.border, radius: 10)
+                            .background(p.surface, in: RoundedRectangle(cornerRadius: 10))
+                            .hairline(p.border, radius: 10)
                         }
                     }
                 }
@@ -582,18 +607,19 @@ private struct BotMemoriesSheet: View {
         }
         .padding(20)
         .frame(width: 540, height: 480)
-        .background(Theme.sidebar)
-        .preferredColorScheme(.dark)
+        .background(p.sidebar)
+        .preferredColorScheme(themeManager.theme.colorScheme)
         .task { await load() }
     }
 
     private func badge(_ text: String) -> some View {
-        Text(text)
+        let p = themeManager.palette
+        return Text(text)
             .font(.system(size: 10.5))
-            .foregroundStyle(Theme.textSecondary)
+            .foregroundStyle(p.textSecondary)
             .padding(.horizontal, 6)
             .frame(height: 18)
-            .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 5))
+            .background(p.surfaceHover, in: RoundedRectangle(cornerRadius: 5))
     }
 
     private func load() async {
