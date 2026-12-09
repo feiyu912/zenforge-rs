@@ -61,6 +61,11 @@ impl SubagentOrchestrator {
         }
     }
 
+    /// The workspace root child runs are configured with.
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.config.workspace_root
+    }
+
     /// Runs one task to completion.
     ///
     /// The child prompt is the spec's system prompt, a blank line, and

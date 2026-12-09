@@ -152,6 +152,35 @@ impl Drop for WorktreeLease {
     }
 }
 
+/// Resolves the git repository root containing `dir` (`git rev-parse
+/// --show-toplevel`), or `None` when `dir` is not inside a work tree.
+pub fn detect_repo_root(dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if root.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(root))
+}
+
+/// A short, filesystem- and branch-safe token for naming a fresh worktree
+/// branch or directory.
+pub fn short_id() -> String {
+    let raw = zf_core::RunId::new().0;
+    let tail = raw.rsplit('-').next().unwrap_or(&raw);
+    tail.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect()
+}
+
 /// Creates and tracks [`WorktreeLease`]s for one repository.
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
@@ -184,6 +213,15 @@ impl WorktreeManager {
     /// The directory worktrees are created under.
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    /// Leases a fresh worktree on a unique `zf-team-<short>` branch.
+    ///
+    /// Used when a team task asks for isolated writes: the caller gets a
+    /// private checkout and never has to invent a collision-free branch name.
+    pub fn lease_team(&self) -> Result<WorktreeLease> {
+        let branch = format!("zf-team-{}", short_id());
+        self.lease(&branch)
     }
 }
 

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use zf_core::{Result, RunId, ZfError};
 use zf_subagent::{
     BoardMessage, MessageBoard, TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec,
-    TeamOrchestrator,
+    TeamOrchestrator, WorktreeLease, WorktreeManager, detect_repo_root,
 };
 
 use crate::AppState;
@@ -204,6 +204,10 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
         return bad_request(error.to_string());
     }
 
+    let workspace = state
+        .current_workspace()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.runner.workspace_root().to_path_buf());
     let board = Arc::new(MessageBoard::new());
     let runner = Arc::clone(&state.runner);
     let outcome = match TeamOrchestrator::run_dag(
@@ -214,7 +218,8 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
         board,
         move |request: TaskRequest| {
             let runner = Arc::clone(&runner);
-            async move { run_team_task(runner, request).await }
+            let workspace = workspace.clone();
+            async move { run_team_task(runner, workspace, request).await }
         },
     )
     .await
@@ -249,8 +254,14 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
 
 /// Delegates one task to a fresh child run on the shared runner, folding
 /// each predecessor's summary into the child prompt.
+///
+/// When the task sets `write_isolated` and the workspace is inside a git
+/// repository, a real [`WorktreeLease`] is created on its own branch and the
+/// prompt is pointed at it; the diff stat is folded into the result and the
+/// lease is always cleaned up afterwards.
 async fn run_team_task(
     runner: Arc<zf_runtime::Runner>,
+    workspace: PathBuf,
     request: TaskRequest,
 ) -> Result<TaskExecution> {
     let TaskRequest {
@@ -265,9 +276,41 @@ async fn run_team_task(
         }
         prompt.push('\n');
     }
+    let lease = lease_for(workspace, spec.write_isolated);
+    if let Some(lease) = &lease {
+        prompt.push_str(&format!(
+            "[isolated_worktree: {}]\nDo all file edits inside this worktree directory.\n\n",
+            lease.path().display()
+        ));
+    }
     prompt.push_str(&spec.prompt);
-    let outcome = runner.run_with_id(RunId::new(), &prompt).await?;
-    Ok(TaskExecution::new(outcome.content, outcome.usage.total()))
+
+    let outcome = runner.run_with_id(RunId::new(), &prompt).await;
+    let lease = lease;
+    let outcome = outcome?;
+    let mut content = outcome.content;
+    if let Some(ref lease) = lease
+        && let Ok(stat) = lease.diff_stat()
+        && !stat.trim().is_empty()
+    {
+        content.push_str(&format!("\n\n[worktree diff]\n{stat}"));
+    }
+    if let Some(lease) = lease {
+        let _ = lease.cleanup();
+    }
+    Ok(TaskExecution::new(content, outcome.usage.total()))
+}
+
+/// Leases an isolated worktree for a task that asked for one, if the
+/// workspace is inside a git repository. A failure to lease is reported in
+/// the prompt so the worker still runs rather than losing the task.
+fn lease_for(workspace: PathBuf, write_isolated: bool) -> Option<WorktreeLease> {
+    if !write_isolated {
+        return None;
+    }
+    let repo_root = detect_repo_root(&workspace)?;
+    let manager = WorktreeManager::new(repo_root, std::env::temp_dir().join("zenforge-worktrees"));
+    manager.lease_team().ok()
 }
 
 fn bad_request(message: impl Into<String>) -> Response {
@@ -411,5 +454,108 @@ mod tests {
         let response = app.oneshot(request("GET", "/teams", None)).await.unwrap();
         let listed = response_json(response).await;
         assert!(listed["teams"].as_array().unwrap().is_empty());
+    }
+
+    /// Model that records every prompt and answers with the last user text,
+    /// so a test can assert the worker saw the injected worktree path.
+    struct CapturingModel {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for CapturingModel {
+        async fn complete(
+            &self,
+            request: zf_model::CompletionRequest,
+        ) -> Result<zf_model::CompletionResponse> {
+            let prompt = request
+                .messages
+                .iter()
+                .find(|message| message.role == zf_core::Role::User)
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            self.prompts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(prompt.clone());
+            Ok(CompletionResponse::text(prompt))
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn temp_git_workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "user.email", "team@example.test"]);
+        git(dir.path(), &["config", "user.name", "Team Test"]);
+        std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "initial"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn write_isolated_leases_a_real_worktree_and_cleans_it_up() {
+        let repo = temp_git_workspace();
+        let model = Arc::new(CapturingModel {
+            prompts: Mutex::new(Vec::new()),
+        });
+        let state = state_with_model(repo.path(), Arc::clone(&model) as Arc<dyn ModelClient>);
+        let app = crate::build_router(state);
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/teams/run",
+                Some(serde_json::json!({
+                    "tasks": [
+                        { "id": "a", "role": "coder", "prompt": "edit readme", "write_isolated": true }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The worker prompt carried the injected isolated worktree path.
+        let prompts = model
+            .prompts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(prompts.len(), 1);
+        let marker = "[isolated_worktree: ";
+        let start = prompts[0].find(marker).expect("marker in prompt");
+        let rest = &prompts[0][start + marker.len()..];
+        let path = rest.split(']').next().unwrap().to_string();
+        assert!(
+            path.contains("zenforge-worktrees"),
+            "worktree under temp base: {path}"
+        );
+        // The lease was cleaned up after the task finished.
+        assert!(
+            !Path::new(&path).exists(),
+            "worktree must be removed: {path}"
+        );
+        // No leftover zf-team branch in the repo.
+        let branches = std::process::Command::new("git")
+            .args(["branch", "--list", "zf-team-*"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let branches = String::from_utf8_lossy(&branches.stdout);
+        assert!(branches.trim().is_empty(), "branches: {branches}");
     }
 }

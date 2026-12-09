@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,6 +11,7 @@ use crate::board::MessageBoard;
 use crate::orchestrator::SubagentOrchestrator;
 use crate::team::{TaskExecution, TaskGraph, TaskRequest, TaskSpec, TeamOrchestrator};
 use crate::types::{SubagentSpec, SubagentTask};
+use crate::worktree::{WorktreeLease, WorktreeManager, detect_repo_root};
 
 /// Name the tool registers under in a [`zf_tools::ToolRegistry`].
 pub const TEAM_RUN_TOOL_NAME: &str = "team_run";
@@ -148,6 +150,7 @@ impl Tool for TeamRunTool {
         let specs: Vec<TaskSpec> = parsed.tasks.into_iter().map(TaskInput::into_spec).collect();
         TaskGraph::validate(&specs).map_err(|error| ZfError::Tool(error.to_string()))?;
 
+        let workspace = self.orchestrator.workspace_root().to_path_buf();
         let board = Arc::new(MessageBoard::new());
         let orchestrator = Arc::clone(&self.orchestrator);
         let outcome = TeamOrchestrator::run_dag(
@@ -158,7 +161,8 @@ impl Tool for TeamRunTool {
             Arc::clone(&board),
             move |request: TaskRequest| {
                 let orchestrator = Arc::clone(&orchestrator);
-                async move { run_task(orchestrator, request).await }
+                let workspace = workspace.clone();
+                async move { run_task(orchestrator, workspace, request).await }
             },
         )
         .await
@@ -176,8 +180,13 @@ impl Tool for TeamRunTool {
 
 /// Delegates one modular task through the shared orchestrator, folding each
 /// predecessor's summary into the child prompt.
+///
+/// `write_isolated` tasks are given a real [`WorktreeLease`] when the
+/// workspace sits in a git repository; its path is injected into the prompt
+/// and its diff stat appended to the result before cleanup.
 async fn run_task(
     orchestrator: Arc<SubagentOrchestrator>,
+    workspace: PathBuf,
     request: TaskRequest,
 ) -> Result<TaskExecution> {
     let TaskRequest {
@@ -192,6 +201,13 @@ async fn run_task(
         }
         prompt.push('\n');
     }
+    let lease = lease_for(workspace, spec.write_isolated);
+    if let Some(lease) = &lease {
+        prompt.push_str(&format!(
+            "[isolated_worktree: {}]\nDo all file edits inside this worktree directory.\n\n",
+            lease.path().display()
+        ));
+    }
     prompt.push_str(&spec.prompt);
 
     let result = orchestrator
@@ -199,9 +215,32 @@ async fn run_task(
             spec: TeamRunTool::spec_for(&spec.role),
             task: prompt,
         })
-        .await?;
-    let tokens_used = result.output.len() as u64;
-    Ok(TaskExecution::new(result.output, tokens_used))
+        .await;
+    let lease = lease;
+    let result = result?;
+    let mut output = result.output;
+    if let Some(ref lease) = lease
+        && let Ok(stat) = lease.diff_stat()
+        && !stat.trim().is_empty()
+    {
+        output.push_str(&format!("\n\n[worktree diff]\n{stat}"));
+    }
+    if let Some(lease) = lease {
+        let _ = lease.cleanup();
+    }
+    let tokens_used = output.len() as u64;
+    Ok(TaskExecution::new(output, tokens_used))
+}
+
+/// Leases an isolated worktree for a task that asked for one, if the
+/// workspace is inside a git repository.
+fn lease_for(workspace: PathBuf, write_isolated: bool) -> Option<WorktreeLease> {
+    if !write_isolated {
+        return None;
+    }
+    let repo_root = detect_repo_root(&workspace)?;
+    let manager = WorktreeManager::new(repo_root, std::env::temp_dir().join("zenforge-worktrees"));
+    manager.lease_team().ok()
 }
 
 #[cfg(test)]
@@ -305,5 +344,96 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ZfError::Tool(_)), "{error:?}");
         assert!(error.to_string().contains("max_concurrency"), "{error}");
+    }
+
+    struct CapturingModel {
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zf_model::ModelClient for CapturingModel {
+        async fn complete(
+            &self,
+            request: zf_model::CompletionRequest,
+        ) -> Result<CompletionResponse> {
+            let prompt = request
+                .messages
+                .iter()
+                .find(|message| message.role == zf_core::Role::User)
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            self.prompts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(prompt.clone());
+            Ok(CompletionResponse::text(prompt))
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn temp_git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "user.email", "team@example.test"]);
+        git(dir.path(), &["config", "user.name", "Team Test"]);
+        std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "initial"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn write_isolated_injects_a_real_worktree_into_the_prompt_and_cleans_up() {
+        let dir = temp_git_repo();
+        let model = Arc::new(CapturingModel {
+            prompts: std::sync::Mutex::new(Vec::new()),
+        });
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let orchestrator = Arc::new(SubagentOrchestrator::new(
+            Arc::clone(&model) as Arc<dyn zf_model::ModelClient>,
+            event_log,
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(ToolRegistry::new()),
+            Config::new(dir.path()),
+        ));
+        let tool = TeamRunTool::new(orchestrator);
+
+        let output = tool
+            .call(json!({
+                "tasks": [
+                    { "id": "a", "role": "coder", "prompt": "edit", "write_isolated": true }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(output.contains("isolated_worktree"), "{output}");
+
+        let prompts = model
+            .prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(prompts.len(), 1);
+        let marker = "[isolated_worktree: ";
+        let start = prompts[0].find(marker).expect("marker in prompt");
+        let rest = &prompts[0][start + marker.len()..];
+        let path = rest.split(']').next().unwrap().to_string();
+        assert!(path.contains("zenforge-worktrees"), "path: {path}");
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "worktree removed: {path}"
+        );
     }
 }
