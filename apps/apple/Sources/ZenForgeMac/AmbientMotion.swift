@@ -160,8 +160,8 @@ struct StreamingPulseDot: View {
                     ForEach(0..<2, id: \.self) { ring in
                         let p = (phase + Double(ring) * 0.5).truncatingRemainder(dividingBy: 1)
                         Circle()
-                            .stroke(color.opacity(0.42 * (1 - p)), lineWidth: 1)
-                            .scaleEffect(1 + p * 2.6)
+                            .stroke(color.opacity(0.38 * (1 - p)), lineWidth: 1)
+                            .scaleEffect(1 + p * 1.1)
                     }
                 }
                 Circle()
