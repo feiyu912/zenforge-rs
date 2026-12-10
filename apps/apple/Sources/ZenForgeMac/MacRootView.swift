@@ -580,16 +580,8 @@ struct MacRootView: View {
     private var topHeader: some View {
         HStack(spacing: 10) {
             if !showSidebar {
-                Button {
-                    showSidebar = true
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(themePalette.textSecondary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help("Show Sidebar")
+                // Leave room for the pinned top-left sidebar toggle next to traffic lights.
+                Color.clear.frame(width: 64, height: 1)
             }
 
             breadcrumb
