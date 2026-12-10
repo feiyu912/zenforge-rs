@@ -19,6 +19,7 @@ struct MacRootView: View {
     @State private var sidebarWidth: CGFloat = 248
     @State private var inspectorWidth: CGFloat = 330
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var inspectorTab: InspectorTab = .approvals
     @State private var chatModel: ChatModel
 
@@ -166,6 +167,14 @@ struct MacRootView: View {
             CreateBotSheet()
                 .environment(\.zenforge, client)
         }
+        .onChange(of: showSearch) { _, isShowing in
+            if isShowing {
+                DispatchQueue.main.async { searchFocused = true }
+            } else {
+                searchFocused = false
+                searchText = ""
+            }
+        }
         .onAppear {
             selection = selection ?? client.runs.first.map { .run($0.runId) } ?? .newChat
             Task {
@@ -282,14 +291,31 @@ struct MacRootView: View {
     private var sidebarHeader: some View {
         VStack(spacing: 10) {
             if showSearch {
-                TextField("Search…", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(themePalette.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(themePalette.surface, in: RoundedRectangle(cornerRadius: 8))
-                    .hairline(themePalette.border, radius: 8)
+                HStack(spacing: 4) {
+                    TextField("Search…", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(themePalette.textPrimary)
+                        .focused($searchFocused)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                            searchFocused = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(themePalette.textMuted)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear Search")
+                        .pointingHandCursor()
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(themePalette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .hairline(themePalette.border, radius: 8)
             }
 
             Button {
@@ -302,12 +328,12 @@ struct MacRootView: View {
                         .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 0)
                 }
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundStyle(themePalette.textPrimary)
                 .padding(.horizontal, 10)
                 .frame(height: 34)
                 .frame(maxWidth: .infinity)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-                .hairline(Theme.border, radius: 8)
+                .background(themePalette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .hairline(themePalette.border, radius: 8)
             }
             .buttonStyle(.plain)
         }
@@ -327,7 +353,7 @@ struct MacRootView: View {
             .padding(.horizontal, 8)
 
             Rectangle()
-                .fill(Theme.borderSubtle)
+                .fill(themePalette.borderSubtle)
                 .frame(height: 1)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -346,11 +372,11 @@ struct MacRootView: View {
                     .font(.system(size: 13))
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+            .foregroundStyle(selected ? themePalette.textPrimary : themePalette.textSecondary)
             .padding(.horizontal, 8)
             .frame(height: 30)
             .frame(maxWidth: .infinity)
-            .background(selected ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(selected ? themePalette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
     }
@@ -471,7 +497,7 @@ struct MacRootView: View {
                 Text(ZenForgeClient.workspaceName(of: key))
                     .font(.system(size: 11, weight: .semibold))
                     .textCase(.uppercase)
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(themePalette.textMuted)
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
                     .padding(.bottom, 4)
@@ -496,7 +522,7 @@ struct MacRootView: View {
 
     private var sidebarFooter: some View {
         VStack(spacing: 0) {
-            Rectangle().fill(Theme.border).frame(height: 1)
+            Rectangle().fill(themePalette.border).frame(height: 1)
             Button {
                 showSettings = true
             } label: {
@@ -508,7 +534,7 @@ struct MacRootView: View {
                         .font(.system(size: 13))
                     Spacer(minLength: 0)
                 }
-                .foregroundStyle(Theme.textSecondary)
+                .foregroundStyle(themePalette.textSecondary)
                 .padding(.horizontal, 16)
                 .frame(height: 42)
                 .frame(maxWidth: .infinity)
@@ -548,7 +574,7 @@ struct MacRootView: View {
             topHeader
             detail
         }
-        .background(Theme.canvas)
+        .background(themePalette.canvas)
     }
 
     private var topHeader: some View {
@@ -559,7 +585,7 @@ struct MacRootView: View {
                 } label: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(themePalette.textSecondary)
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
@@ -586,7 +612,7 @@ struct MacRootView: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(themePalette.textSecondary)
                     .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
@@ -600,7 +626,7 @@ struct MacRootView: View {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(themePalette.textSecondary)
                         .frame(width: 26, height: 26)
                     if !client.approvals.isEmpty {
                         Circle()
@@ -617,9 +643,9 @@ struct MacRootView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 44)
-        .background(Theme.canvas)
+        .background(themePalette.canvas)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
+            Rectangle().fill(themePalette.borderSubtle).frame(height: 1)
         }
     }
 
@@ -627,14 +653,14 @@ struct MacRootView: View {
         HStack(spacing: 7) {
             Text(workspaceTitle())
                 .font(.system(size: 13))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(themePalette.textMuted)
                 .lineLimit(1)
             Text("/")
                 .font(.system(size: 13))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(themePalette.textMuted)
             Text(conversationTitle)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundStyle(themePalette.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -745,18 +771,18 @@ struct MacRootView: View {
                 } label: {
                     Text(tab.title)
                         .font(.system(size: 12, weight: active ? .semibold : .regular))
-                        .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
+                        .foregroundStyle(active ? themePalette.textPrimary : themePalette.textSecondary)
                         .padding(.horizontal, 8)
                         .frame(height: 26)
                         .frame(maxWidth: .infinity)
-                        .background(active ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .background(active ? themePalette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(3)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
-        .hairline(Theme.border, radius: 10)
+        .background(themePalette.surface, in: RoundedRectangle(cornerRadius: 10))
+        .hairline(themePalette.border, radius: 10)
     }
 }
 
@@ -766,6 +792,9 @@ private struct ConversationRow: View {
     let running: Bool
     let action: () -> Void
 
+    @Environment(ThemeManager.self) private var themeManager
+    private var themePalette: Theme.Palette { themeManager.palette }
+
     @State private var hovering = false
 
     var body: some View {
@@ -773,24 +802,24 @@ private struct ConversationRow: View {
             HStack(spacing: 8) {
                 Text(run.title)
                     .font(.system(size: 13))
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .foregroundStyle(selected ? themePalette.textPrimary : themePalette.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
                 if running {
-                    StreamingPulseDot(color: Theme.accentBlue, isActive: true)
+                    StreamingPulseDot(color: themePalette.accentBlue, isActive: true)
                         .frame(width: 16, height: 16)
                 } else if let stamp = timestampLabel(run) {
                     Text(stamp)
                         .font(.system(size: 11))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(themePalette.textMuted)
                 }
             }
             .padding(.horizontal, 8)
             .frame(height: 32)
             .frame(maxWidth: .infinity)
             .background(
-                selected ? Theme.surfaceHover : (hovering ? Theme.surface.opacity(0.6) : .clear),
+                selected ? themePalette.surfaceHover : (hovering ? themePalette.surface.opacity(0.6) : .clear),
                 in: RoundedRectangle(cornerRadius: 8)
             )
             .contentShape(Rectangle())
@@ -833,6 +862,9 @@ private struct ConversationRow: View {
 private struct MacApprovalsView: View {
     let client: ZenForgeClient
 
+    @Environment(ThemeManager.self) private var themeManager
+    private var themePalette: Theme.Palette { themeManager.palette }
+
     var body: some View {
         ScrollView {
             if client.approvals.isEmpty {
@@ -865,13 +897,13 @@ private struct MacApprovalsView: View {
         VStack(spacing: 8) {
             Image(systemName: "checkmark.shield")
                 .font(.system(size: 20))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(themePalette.textMuted)
             Text("No Pending Approvals")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
+                .foregroundStyle(themePalette.textSecondary)
             Text("Runs that need your permission will show up here.")
                 .font(.system(size: 11.5))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(themePalette.textMuted)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)

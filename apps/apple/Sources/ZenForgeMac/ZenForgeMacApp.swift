@@ -1,8 +1,24 @@
+import AppKit
 import SwiftUI
 import ZenForgeKit
 import ZenForgeKitUI
 
 let sharedTokenStore = KeychainTokenStore()
+
+@MainActor
+final class ZenForgeAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.windows.first?.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
 
 @MainActor
 private func makeInitialClient() -> ZenForgeClient {
@@ -12,6 +28,7 @@ private func makeInitialClient() -> ZenForgeClient {
 
 @main
 struct ZenForgeMacApp: App {
+    @NSApplicationDelegateAdaptor(ZenForgeAppDelegate.self) private var appDelegate
     @State private var client = makeInitialClient()
     @State private var themeManager = ThemeManager()
 

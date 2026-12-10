@@ -206,46 +206,71 @@ extension Color {
 extension View {
     /// Shows the macOS pointing-hand cursor while hovering this view.
     func pointingHandCursor() -> some View {
-        modifier(CursorHoverModifier(cursor: .pointingHand))
+        modifier(CursorOverlayModifier(cursor: .pointingHand))
     }
 
     /// Shows the macOS I-beam text cursor while hovering this view.
     func iBeamCursor() -> some View {
-        modifier(CursorHoverModifier(cursor: .iBeam))
+        modifier(CursorOverlayModifier(cursor: .iBeam))
     }
 
     /// Shows the horizontal resize cursor while hovering this view.
     func resizeLeftRightCursor() -> some View {
-        modifier(CursorHoverModifier(cursor: .resizeLeftRight))
+        modifier(CursorOverlayModifier(cursor: .resizeLeftRight))
     }
 }
 
-/// Pushes/pops a replacement `NSCursor` on hover. Tracks its own pushed flag
-/// and only pops when it actually pushed, so an ignored `onHover(false)` on
-/// appear can never underflow AppKit's cursor stack.
-private struct CursorHoverModifier: ViewModifier {
+/// AppKit-backed hit-testable cursor overlay.
+///
+/// Uses `resetCursorRects()` + `addCursorRect` so AppKit's own cursor rect
+/// machinery drives the cursor (no fragile manual push/pop stack), and
+/// returns `nil` from `hitTest(_:)` so the overlay never intercepts mouse
+/// clicks, drags, or text selection.
+struct CursorRectOverlay: NSViewRepresentable {
     let cursor: NSCursor
-    @State private var pushed = false
+
+    func makeNSView(context: Context) -> CursorRectNSView {
+        let view = CursorRectNSView()
+        view.cursor = cursor
+        return view
+    }
+
+    func updateNSView(_ nsView: CursorRectNSView, context: Context) {
+        if nsView.cursor !== cursor {
+            nsView.cursor = cursor
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
+    }
+}
+
+final class CursorRectNSView: NSView {
+    var cursor: NSCursor = .arrow {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: cursor)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct CursorOverlayModifier: ViewModifier {
+    let cursor: NSCursor
 
     func body(content: Content) -> some View {
-        content.onHover { inside in
-            if inside {
-                if !pushed {
-                    cursor.push()
-                    pushed = true
-                }
-            } else if pushed {
-                NSCursor.pop()
-                pushed = false
-            }
-        }
+        content.overlay(CursorRectOverlay(cursor: cursor).allowsHitTesting(false))
     }
 }
 
 // MARK: - Resizable splitter
 
-/// A 6pt-wide vertical splitter: a 1px hairline that lights up and shows the
+/// A 7pt-wide vertical splitter: a 1px hairline that lights up and shows the
 /// left-right resize cursor on hover, dragging `width` within `range`.
+/// Layout width stays 1pt so there is zero gap between panes; a 7pt overlay
+/// captures the drag and renders the native `↔` cursor.
 struct ResizableDivider: View {
     @Environment(ThemeManager.self) private var themeManager
     @Binding var width: CGFloat
@@ -268,29 +293,27 @@ struct ResizableDivider: View {
             .overlay {
                 Color.clear
                     .frame(width: hitWidth)
+                    .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
-            }
-            .onHover { inside in
-                hovering = inside
-                if inside {
-                    NSCursor.resizeLeftRight.push()
-                } else {
-                    NSCursor.pop()
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                    .onChanged { value in
-                        if dragStartWidth == nil { dragStartWidth = width }
-                        guard let start = dragStartWidth else { return }
-                        let delta = value.translation.width
-                        let candidate = leadingEdge ? start + delta : start - delta
-                        width = min(max(candidate, range.lowerBound), range.upperBound)
+                    .onHover { inside in hovering = inside }
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                            .onChanged { value in
+                                if dragStartWidth == nil { dragStartWidth = width }
+                                guard let start = dragStartWidth else { return }
+                                let delta = value.translation.width
+                                let candidate = leadingEdge ? start + delta : start - delta
+                                width = min(max(candidate, range.lowerBound), range.upperBound)
+                            }
+                            .onEnded { _ in dragStartWidth = nil }
+                    )
+                    .overlay {
+                        CursorRectOverlay(cursor: .resizeLeftRight)
+                            .allowsHitTesting(false)
                     }
-                    .onEnded { _ in dragStartWidth = nil }
-            )
+                    .zIndex(20)
+            }
             .animation(.easeOut(duration: 0.12), value: hovering)
-            .zIndex(1)
     }
 }
 
