@@ -886,6 +886,46 @@ public struct SkillItem: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// One curated skill in the Discover catalog (`GET /skills` `catalog[]`).
+public struct SkillCatalogItem: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let category: String
+    public let description: String
+    public let content: String
+    public let featured: Bool
+
+    public init(
+        id: String,
+        name: String,
+        category: String = "",
+        description: String = "",
+        content: String = "",
+        featured: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.description = description
+        self.content = content
+        self.featured = featured
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, category, description, content, featured
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        featured = try c.decodeIfPresent(Bool.self, forKey: .featured) ?? false
+    }
+}
+
 /// One registered stdio MCP server.
 public struct McpServerItem: Codable, Hashable, Sendable, Identifiable {
     public let id: String
@@ -917,39 +957,152 @@ public struct McpServerItem: Codable, Hashable, Sendable, Identifiable {
 }
 
 /// One-click stdio MCP server preset surfaced in the Extensions hub.
-public struct McpPreset: Hashable, Sendable, Identifiable {
+public struct McpPreset: Hashable, Sendable, Identifiable, Codable {
     public let name: String
     public let command: String
     public let args: [String]
     public let summary: String
+    public let category: String
+    public let descriptionText: String
+    public let featured: Bool
 
     public var id: String { name }
 
-    public init(name: String, command: String, args: [String], summary: String) {
+    public init(
+        name: String,
+        command: String,
+        args: [String],
+        summary: String,
+        category: String = "",
+        description: String = "",
+        featured: Bool = false
+    ) {
         self.name = name
         self.command = command
         self.args = args
         self.summary = summary
+        self.category = category
+        self.descriptionText = description.isEmpty ? summary : description
+        self.featured = featured
+    }
+
+    /// Decodes presets from the server's `GET /mcp/servers` `presets[]` payload.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        command = try c.decodeIfPresent(String.self, forKey: .command) ?? ""
+        args = try c.decodeIfPresent([String].self, forKey: .args) ?? []
+        let desc = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        let sum = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        descriptionText = desc.isEmpty ? sum : desc
+        summary = sum.isEmpty ? desc : sum
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        featured = try c.decodeIfPresent(Bool.self, forKey: .featured) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(command, forKey: .command)
+        try c.encode(args, forKey: .args)
+        try c.encode(descriptionText, forKey: .description)
+        try c.encode(category, forKey: .category)
+        try c.encode(featured, forKey: .featured)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, command, args, description, summary, category, featured
     }
 
     public static let builtIns: [McpPreset] = [
         McpPreset(
-            name: "Playwright",
+            name: "Playwright Browser",
             command: "npx",
             args: ["-y", "@playwright/mcp", "--headless"],
-            summary: "Drive a headless browser: navigate, click, fill, screenshot."
+            summary: "Drive a headless Chromium: navigate, click, fill forms, and capture screenshots.",
+            category: "Browser",
+            featured: true
         ),
         McpPreset(
-            name: "Context7",
+            name: "Context7 Docs",
             command: "npx",
             args: ["-y", "@upstash/context7-mcp"],
-            summary: "Pull up-to-date library documentation into the model's context."
+            summary: "Pull up-to-date library documentation into the model's context on demand.",
+            category: "Docs & Search",
+            featured: true
         ),
         McpPreset(
             name: "Filesystem",
             command: "npx",
             args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
-            summary: "Read and write files through the reference MCP filesystem server."
+            summary: "Read, write, and search files through the reference filesystem server.",
+            category: "Coding",
+            featured: true
+        ),
+        McpPreset(
+            name: "GitHub",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-github"],
+            summary: "Manage repositories, issues, and pull requests with the GitHub API.",
+            category: "Coding",
+            featured: true
+        ),
+        McpPreset(
+            name: "Sequential Thinking",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+            summary: "Structured multi-step reasoning scratchpad for complex planning tasks.",
+            category: "Productivity",
+            featured: true
+        ),
+        McpPreset(
+            name: "Git",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-git", "--repository", "."],
+            summary: "Inspect commits, diffs, and branches of a local git repository.",
+            category: "Coding"
+        ),
+        McpPreset(
+            name: "SQLite",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-sqlite", "data.db"],
+            summary: "Run read and write SQL queries against a local SQLite database.",
+            category: "Data"
+        ),
+        McpPreset(
+            name: "PostgreSQL",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-postgres"],
+            summary: "Inspect schemas and query a PostgreSQL database in read-only mode.",
+            category: "Data"
+        ),
+        McpPreset(
+            name: "Fetch Web",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-fetch"],
+            summary: "Fetch web pages and convert their content to clean markdown.",
+            category: "Docs & Search"
+        ),
+        McpPreset(
+            name: "Memory Graph",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-memory"],
+            summary: "Persist notes as a knowledge graph that survives across conversations.",
+            category: "Productivity"
+        ),
+        McpPreset(
+            name: "Puppeteer",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-puppeteer"],
+            summary: "Automate a browser and scrape rendered pages with Puppeteer.",
+            category: "Browser"
+        ),
+        McpPreset(
+            name: "Slack",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-slack"],
+            summary: "Read channels and post messages in a Slack workspace.",
+            category: "Productivity"
         ),
     ]
 }

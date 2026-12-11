@@ -45,6 +45,9 @@ pub struct McpServerPreset {
     pub name: &'static str,
     pub command: &'static str,
     pub args: &'static [&'static str],
+    pub category: &'static str,
+    pub description: &'static str,
+    pub featured: bool,
 }
 
 /// Built-in preset catalog returned alongside the configured servers.
@@ -54,16 +57,102 @@ pub fn presets() -> Vec<McpServerPreset> {
             name: "Playwright Browser",
             command: "npx",
             args: &["-y", "@playwright/mcp", "--headless"],
+            category: "Browser",
+            description: "Drive a headless Chromium: navigate, click, fill forms, and capture screenshots.",
+            featured: true,
         },
         McpServerPreset {
             name: "Context7 Docs",
             command: "npx",
             args: &["-y", "@upstash/context7-mcp"],
+            category: "Docs & Search",
+            description: "Pull up-to-date library documentation into the model's context on demand.",
+            featured: true,
         },
         McpServerPreset {
             name: "Filesystem",
             command: "npx",
             args: &["-y", "@modelcontextprotocol/server-filesystem", "."],
+            category: "Coding",
+            description: "Read, write, and search files through the reference filesystem server.",
+            featured: true,
+        },
+        McpServerPreset {
+            name: "GitHub",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-github"],
+            category: "Coding",
+            description: "Manage repositories, issues, and pull requests with the GitHub API.",
+            featured: true,
+        },
+        McpServerPreset {
+            name: "Sequential Thinking",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-sequential-thinking"],
+            category: "Productivity",
+            description: "Structured multi-step reasoning scratchpad for complex planning tasks.",
+            featured: true,
+        },
+        McpServerPreset {
+            name: "Git",
+            command: "npx",
+            args: &[
+                "-y",
+                "@modelcontextprotocol/server-git",
+                "--repository",
+                ".",
+            ],
+            category: "Coding",
+            description: "Inspect commits, diffs, and branches of a local git repository.",
+            featured: false,
+        },
+        McpServerPreset {
+            name: "SQLite",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-sqlite", "data.db"],
+            category: "Data",
+            description: "Run read and write SQL queries against a local SQLite database.",
+            featured: false,
+        },
+        McpServerPreset {
+            name: "PostgreSQL",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-postgres"],
+            category: "Data",
+            description: "Inspect schemas and query a PostgreSQL database in read-only mode.",
+            featured: false,
+        },
+        McpServerPreset {
+            name: "Fetch Web",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-fetch"],
+            category: "Docs & Search",
+            description: "Fetch web pages and convert their content to clean markdown.",
+            featured: false,
+        },
+        McpServerPreset {
+            name: "Memory Graph",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-memory"],
+            category: "Productivity",
+            description: "Persist notes as a knowledge graph that survives across conversations.",
+            featured: false,
+        },
+        McpServerPreset {
+            name: "Puppeteer",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-puppeteer"],
+            category: "Browser",
+            description: "Automate a browser and scrape rendered pages with Puppeteer.",
+            featured: false,
+        },
+        McpServerPreset {
+            name: "Slack",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-slack"],
+            category: "Productivity",
+            description: "Read channels and post messages in a Slack workspace.",
+            featured: false,
         },
     ]
 }
@@ -307,14 +396,28 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["servers"], json!([]));
         let presets = value["presets"].as_array().unwrap();
-        assert_eq!(presets.len(), 3);
+        assert_eq!(presets.len(), 12);
         assert_eq!(presets[0]["name"], "Playwright Browser");
         assert_eq!(presets[0]["command"], "npx");
+        assert_eq!(presets[0]["category"], "Browser");
+        assert!(
+            presets[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Chromium")
+        );
+        assert_eq!(presets[0]["featured"], true);
         assert_eq!(
             presets[0]["args"],
             json!(["-y", "@playwright/mcp", "--headless"])
         );
         assert_eq!(presets[1]["name"], "Context7 Docs");
         assert_eq!(presets[2]["name"], "Filesystem");
+        for preset in presets {
+            assert!(preset["name"].is_string());
+            assert!(preset["category"].is_string());
+            assert!(preset["description"].is_string());
+            assert!(preset["featured"].is_boolean());
+        }
     }
 }

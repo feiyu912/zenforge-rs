@@ -1,21 +1,106 @@
 import SwiftUI
 import ZenForgeKit
 
-/// Two-tab Extensions hub: installed agent Skills and stdio MCP servers.
-/// Embedded by MacSettingsView's Extensions destination.
+/// Extensions hub: a Qoder/DSH-style Discover grid of curated Skills and MCP
+/// servers, plus Installed tabs. Embedded by MacSettingsView's Extensions
+/// destination.
 struct MacExtensionsView: View {
     let client: ZenForgeClient
 
     enum HubTab: String, CaseIterable, Identifiable {
-        case skills, mcp
+        case discover, skills, mcp
         var id: String { rawValue }
-        var title: String { self == .skills ? "Skills" : "MCP Servers" }
+        var title: String {
+            switch self {
+            case .discover: return "Discover"
+            case .skills: return "Installed Skills"
+            case .mcp: return "Installed MCP"
+            }
+        }
+    }
+
+    enum CardKind: Hashable {
+        case skill
+        case mcp
+    }
+
+    /// Unified row in the Discover grid: either a curated skill or an MCP preset.
+    enum DiscoverItem: Identifiable {
+        case skill(SkillCatalogItem)
+        case mcp(McpPreset)
+
+        var id: String {
+            switch self {
+            case .skill(let s): return "skill:\(s.id)"
+            case .mcp(let p): return "mcp:\(p.name)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .skill(let s): return s.name
+            case .mcp(let p): return p.name
+            }
+        }
+
+        var category: String {
+            switch self {
+            case .skill(let s): return s.category
+            case .mcp(let p): return p.category
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .skill(let s): return s.description
+            case .mcp(let p): return p.descriptionText
+            }
+        }
+
+        var featured: Bool {
+            switch self {
+            case .skill(let s): return s.featured
+            case .mcp(let p): return p.featured
+            }
+        }
+
+        var kind: CardKind {
+            switch self {
+            case .skill: return .skill
+            case .mcp: return .mcp
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .skill(let s):
+                switch s.category.lowercased() {
+                case "coding": return "chevron.left.forwardslash.chevron.right"
+                case "research": return "magnifyingglass"
+                case "data": return "cylinder.split.1x2"
+                case "productivity": return "checklist"
+                case "workflow": return "arrow.triangle.branch"
+                default: return "book.closed"
+                }
+            case .mcp(let p):
+                switch p.category.lowercased() {
+                case "browser": return "globe"
+                case "docs & search": return "doc.text.magnifyingglass"
+                case "coding": return "hammer"
+                case "data": return "cylinder.split.1x2"
+                case "productivity": return "sparkles"
+                default: return "puzzlepiece.extension"
+                }
+            }
+        }
     }
 
     @Environment(ThemeManager.self) private var themeManager
 
-    @State private var tab: HubTab = .skills
+    @State private var tab: HubTab = .discover
+    @State private var categoryFilter: String = "All"
     @State private var search = ""
+    @State private var showCustomMenu = false
     @State private var showInstallSkill = false
     @State private var showCustomMcp = false
     @State private var mcpName = ""
@@ -23,14 +108,48 @@ struct MacExtensionsView: View {
     @State private var mcpArgs = ""
     @State private var busySkill: String?
     @State private var busyServer: String?
+    @State private var busyCatalogSkill: String?
     @State private var busyPreset: String?
     @State private var status: String?
     @State private var errorMessage: String?
+    @State private var didLoad = false
 
-    private let presets = McpPreset.builtIns
     private var palette: Theme.Palette { themeManager.palette }
 
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+    /// Filters offered as horizontal pills in the Discover tab.
+    private let categoryFilters = [
+        "All", "Featured", "Coding", "Browser", "Docs & Search", "Data", "Productivity", "Workflow",
+    ]
+
+    /// Catalog skills come from the server; fall back to none when offline.
+    private var catalogSkills: [SkillCatalogItem] { client.skillCatalog }
+
+    /// MCP presets come from the server when available, else the built-in list.
+    private var presets: [McpPreset] {
+        client.mcpPresets.isEmpty ? McpPreset.builtIns : client.mcpPresets
+    }
+
+    private var allDiscoverItems: [DiscoverItem] {
+        catalogSkills.map(DiscoverItem.skill) + presets.map(DiscoverItem.mcp)
+    }
+
+    private var filteredDiscoverItems: [DiscoverItem] {
+        allDiscoverItems.filter { item in
+            if categoryFilter == "Featured" {
+                guard item.featured else { return false }
+            } else if categoryFilter != "All" {
+                guard item.category.caseInsensitiveCompare(categoryFilter) == .orderedSame else {
+                    return false
+                }
+            }
+            guard !query.isEmpty else { return true }
+            return item.title.lowercased().contains(query)
+                || item.detail.lowercased().contains(query)
+                || item.category.lowercased().contains(query)
+        }
+    }
 
     private var filteredSkills: [SkillItem] {
         guard !query.isEmpty else { return client.skills }
@@ -59,6 +178,7 @@ struct MacExtensionsView: View {
                 banner(status, icon: "checkmark.circle", tint: Color(hex: 0x34C759))
             }
             switch tab {
+            case .discover: discoverTab
             case .skills: skillsTab
             case .mcp: mcpTab
             }
@@ -68,52 +188,160 @@ struct MacExtensionsView: View {
                 .environment(themeManager)
         }
         .task {
-            if client.skills.isEmpty { _ = try? await client.listSkills() }
-            if client.mcpServers.isEmpty { _ = try? await client.listMcpServers() }
+            guard !didLoad else { return }
+            didLoad = true
+            if client.skills.isEmpty || client.skillCatalog.isEmpty {
+                _ = try? await client.listSkills()
+            }
+            if client.mcpServers.isEmpty || client.mcpPresets.isEmpty {
+                _ = try? await client.listMcpServers()
+            }
         }
     }
 
     // MARK: - Chrome
 
     private var header: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 2) {
-                ForEach(HubTab.allCases) { item in
-                    let active = tab == item
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    ForEach(HubTab.allCases) { item in
+                        let active = tab == item
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) { tab = item }
+                        } label: {
+                            Text(item.title)
+                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(active ? palette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 7))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHandCursor()
+                    }
+                }
+                .padding(3)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 9))
+                .hairline(palette.border, radius: 9)
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.textMuted)
+                    TextField(searchPlaceholder, text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                .padding(.horizontal, 10)
+                .frame(width: 190, height: 28)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .hairline(palette.border, radius: 8)
+
+                customMenuButton
+            }
+
+            if tab == .discover {
+                categoryPills
+            }
+        }
+    }
+
+    private var searchPlaceholder: String {
+        switch tab {
+        case .discover: return "Search skills and servers…"
+        case .skills: return "Search skills…"
+        case .mcp: return "Search servers…"
+        }
+    }
+
+    private var customMenuButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showCustomMenu.toggle() }
+        } label: {
+            Label("Custom", systemImage: "plus")
+        }
+        .buttonStyle(ThemeSecondaryButton())
+        .pointingHandCursor()
+        .popover(isPresented: $showCustomMenu, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                customMenuRow("Install Skill from Git URL", icon: "link") {
+                    showCustomMenu = false
+                    showInstallSkill = true
+                }
+                customMenuRow("Create SKILL.md", icon: "square.and.pencil") {
+                    showCustomMenu = false
+                    showInstallSkill = true
+                }
+                customMenuRow("Add Custom MCP Server", icon: "puzzlepiece.extension") {
+                    showCustomMenu = false
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        tab = .mcp
+                        showCustomMcp = true
+                    }
+                }
+            }
+            .padding(6)
+            .frame(width: 230)
+            .background(palette.sidebar)
+            .environment(themeManager)
+        }
+    }
+
+    private func customMenuRow(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+    }
+
+    private var categoryPills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(categoryFilters, id: \.self) { category in
+                    let active = categoryFilter == category
                     Button {
-                        withAnimation(.easeOut(duration: 0.15)) { tab = item }
+                        withAnimation(.easeOut(duration: 0.15)) { categoryFilter = category }
                     } label: {
-                        Text(item.title)
-                            .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                            .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                        Text(category)
+                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? palette.onAccent : palette.textSecondary)
                             .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(active ? palette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
+                            .frame(height: 24)
+                            .background(
+                                active ? palette.accentFill : palette.surface,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    active ? Color.clear : palette.border,
+                                    lineWidth: 1
+                                )
+                            )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .pointingHandCursor()
                 }
             }
-            .padding(3)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 9))
-            .hairline(palette.border, radius: 9)
-
-            Spacer(minLength: 0)
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(palette.textMuted)
-                TextField(tab == .skills ? "Search skills…" : "Search servers…", text: $search)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(palette.textPrimary)
-            }
-            .padding(.horizontal, 10)
-            .frame(width: 210, height: 28)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
-            .hairline(palette.border, radius: 8)
+            .padding(.vertical, 1)
         }
     }
 
@@ -142,7 +370,128 @@ struct MacExtensionsView: View {
         }
     }
 
-    // MARK: - Skills
+    // MARK: - Discover
+
+    private var discoverTab: some View {
+        let items = filteredDiscoverItems
+        return Group {
+            if items.isEmpty {
+                emptyState(
+                    icon: "sparkles",
+                    title: allDiscoverItems.isEmpty ? "Nothing to Discover Yet" : "No Matching Extensions",
+                    detail: allDiscoverItems.isEmpty
+                        ? "Connect to the server to load the curated catalog."
+                        : "Try a different category or search."
+                )
+            } else {
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                        spacing: 12
+                    ) {
+                        ForEach(items) { item in
+                            discoverCard(item)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+            }
+        }
+    }
+
+    private func discoverCard(_ item: DiscoverItem) -> some View {
+        let installed = isInstalled(item)
+        let busy = isBusy(item)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: item.symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(palette.surfaceHover, in: RoundedRectangle(cornerRadius: 8))
+                    .hairline(palette.border, radius: 8)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
+                    categoryPill(item.category, kind: item.kind)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Text(item.detail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Spacer(minLength: 0)
+                if installed {
+                    Label("Installed", systemImage: "checkmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0x34C759))
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(Color(hex: 0x34C759).opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                } else if busy {
+                    ProgressView().controlSize(.small)
+                        .frame(height: 26)
+                } else {
+                    Button {
+                        Task { await install(item) }
+                    } label: {
+                        Label("Install", systemImage: "plus")
+                    }
+                    .buttonStyle(ThemePrimaryButton())
+                    .pointingHandCursor()
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hairline(palette.border, radius: 12)
+    }
+
+    private func categoryPill(_ category: String, kind: CardKind) -> some View {
+        let tint = kind == .skill ? palette.accentBlue : palette.textSecondary
+        return Text(category.isEmpty ? (kind == .skill ? "Skill" : "MCP") : category.uppercased())
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .frame(height: 16)
+            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    private func isInstalled(_ item: DiscoverItem) -> Bool {
+        switch item {
+        case .skill(let skill):
+            let target = skill.name.lowercased()
+            let id = skill.id.lowercased()
+            return client.skills.contains {
+                $0.name.lowercased() == target || $0.name.lowercased() == id
+            }
+        case .mcp(let preset):
+            return client.mcpServers.contains {
+                $0.name.caseInsensitiveCompare(preset.name) == .orderedSame
+            }
+        }
+    }
+
+    private func isBusy(_ item: DiscoverItem) -> Bool {
+        switch item {
+        case .skill(let skill): return busyCatalogSkill == skill.id
+        case .mcp(let preset): return busyPreset == preset.name
+        }
+    }
+
+    // MARK: - Installed Skills
 
     private var skillsTab: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -161,7 +510,7 @@ struct MacExtensionsView: View {
                     icon: "book.closed",
                     title: client.skills.isEmpty ? "No Skills Installed" : "No Matching Skills",
                     detail: client.skills.isEmpty
-                        ? "Install a skill from a Git URL or create a SKILL.md."
+                        ? "Install a skill from the Discover tab, a Git URL, or create a SKILL.md."
                         : "Try a different search."
                 )
             } else {
@@ -216,17 +565,10 @@ struct MacExtensionsView: View {
             .background((isUser ? palette.accentBlue : palette.textMuted).opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
     }
 
-    // MARK: - MCP
+    // MARK: - Installed MCP
 
     private var mcpTab: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("Presets")
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 8)], spacing: 8) {
-                    ForEach(presets) { presetCard($0) }
-                }
-            }
-
             VStack(alignment: .leading, spacing: 8) {
                 sectionTitle("Servers", trailing: AnyView(
                     Button {
@@ -245,7 +587,7 @@ struct MacExtensionsView: View {
                         icon: "puzzlepiece.extension",
                         title: client.mcpServers.isEmpty ? "No MCP Servers" : "No Matching Servers",
                         detail: client.mcpServers.isEmpty
-                            ? "Add a preset above or register a custom stdio server."
+                            ? "Install a preset from Discover or register a custom stdio server."
                             : "Try a different search."
                     )
                 } else {
@@ -253,47 +595,6 @@ struct MacExtensionsView: View {
                 }
             }
         }
-    }
-
-    private func presetCard(_ preset: McpPreset) -> some View {
-        let installed = client.mcpServers.contains { $0.name.caseInsensitiveCompare(preset.name) == .orderedSame }
-        let busy = busyPreset == preset.name
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(preset.name)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                if installed {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color(hex: 0x34C759))
-                } else if busy {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(palette.accentBlue)
-                }
-            }
-            Text(preset.summary)
-                .font(.system(size: 11))
-                .foregroundStyle(palette.textSecondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 9))
-        .hairline(palette.border, radius: 9)
-        .contentShape(Rectangle())
-        .pointingHandCursor()
-        .onTapGesture {
-            guard !installed, !busy else { return }
-            Task { await addPreset(preset) }
-        }
-        .opacity(installed ? 0.75 : 1)
     }
 
     private func serverRow(_ server: McpServerItem) -> some View {
@@ -380,6 +681,28 @@ struct MacExtensionsView: View {
     }
 
     // MARK: - Actions
+
+    private func install(_ item: DiscoverItem) async {
+        errorMessage = nil
+        switch item {
+        case .skill(let skill):
+            busyCatalogSkill = skill.id
+            defer { busyCatalogSkill = nil }
+            do {
+                _ = try await client.createSkill(
+                    name: skill.id,
+                    description: skill.description,
+                    body: skill.content
+                )
+                status = "Installed \(skill.name)"
+                _ = try? await client.listSkills()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        case .mcp(let preset):
+            await addPreset(preset)
+        }
+    }
 
     private func deleteSkill(_ skill: SkillItem) async {
         errorMessage = nil
