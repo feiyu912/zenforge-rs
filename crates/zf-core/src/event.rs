@@ -35,6 +35,12 @@ pub enum Event {
     ModelDelta {
         content: String,
     },
+    /// One incremental slice of the model's hidden reasoning (thinking)
+    /// stream, kept separate from [`Event::ModelDelta`] so clients can render
+    /// it as its own live trace and never mix it into the assistant answer.
+    ReasoningDelta {
+        content: String,
+    },
     ToolCall {
         call_id: String,
         name: String,
@@ -81,6 +87,7 @@ impl Event {
             Event::ModelRequest { .. } => "model_request",
             Event::ModelResponse { .. } => "model_response",
             Event::ModelDelta { .. } => "model_delta",
+            Event::ReasoningDelta { .. } => "reasoning_delta",
             Event::ToolCall { .. } => "tool_call",
             Event::ToolResult { .. } => "tool_result",
             Event::RunCompleted { .. } => "run_completed",
@@ -204,6 +211,28 @@ mod tests {
         assert_eq!(back, record);
         match back.event {
             Event::ModelDelta { content } => assert_eq!(content, "partial"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_delta_roundtrips_with_type_name() {
+        let record = EventRecord::new(
+            9,
+            Event::ReasoningDelta {
+                content: "thinking...".into(),
+            },
+        );
+        assert_eq!(record.event.type_name(), "reasoning_delta");
+
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.contains("\"type\":\"reasoning_delta\""));
+        assert!(line.contains("\"content\":\"thinking...\""));
+
+        let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+        match back.event {
+            Event::ReasoningDelta { content } => assert_eq!(content, "thinking..."),
             other => panic!("unexpected event: {other:?}"),
         }
     }

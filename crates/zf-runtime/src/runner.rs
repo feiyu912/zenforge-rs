@@ -13,7 +13,7 @@ use zf_core::{
     ToolSpec, ZfError,
 };
 use zf_hooks::{Engine, HookDecision, ToolHook, run_tool_hook};
-use zf_model::{CompletionRequest, ModelClient};
+use zf_model::{CompletionRequest, ModelClient, StreamDelta};
 use zf_policy::Decision as PolicyDecision;
 use zf_redact::{Redactor, redact_json};
 use zf_store::{Checkpoint, CheckpointState, CheckpointStore, EventLog};
@@ -599,7 +599,9 @@ impl Runner {
                     // Drive the streamed call and the delta forwarding together so
                     // cancellation still interrupts the model future, while each
                     // delta is recorded in arrival order before the response.
-                    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                    // Visible text becomes `ModelDelta`, hidden reasoning becomes
+                    // `ReasoningDelta`, so live clients can render them apart.
+                    let (tx, mut rx) = mpsc::unbounded_channel::<StreamDelta>();
                     let model_fut = self.model.complete_streamed(request, Some(tx));
                     tokio::pin!(model_fut);
                     let result = loop {
@@ -613,8 +615,7 @@ impl Runner {
                                 }
                             }
                             Some(delta) = rx.recv() => {
-                                self.emit(seq, run_id, Event::ModelDelta { content: delta })
-                                    .await?;
+                                self.emit(seq, run_id, delta_event(delta)).await?;
                             }
                             result = &mut model_fut => break result,
                         }
@@ -623,8 +624,7 @@ impl Runner {
                     // buffered so the deltas keep their order ahead of the
                     // response.
                     while let Ok(delta) = rx.try_recv() {
-                        self.emit(seq, run_id, Event::ModelDelta { content: delta })
-                            .await?;
+                        self.emit(seq, run_id, delta_event(delta)).await?;
                     }
                     result
                 } else {
@@ -1497,6 +1497,14 @@ fn prompt_excerpt(prompt: &str) -> String {
     }
 }
 
+/// Maps one live stream slice onto the run event it is recorded as.
+fn delta_event(delta: StreamDelta) -> Event {
+    match delta {
+        StreamDelta::Text(content) => Event::ModelDelta { content },
+        StreamDelta::Reasoning(content) => Event::ReasoningDelta { content },
+    }
+}
+
 /// Returns a copy of `event` with sensitive values removed, keeping the
 /// redaction focused on the two fields that carry free-form text a tool or
 /// model could leak a credential through.
@@ -1533,6 +1541,9 @@ fn redact_event(event: &Event, redactor: &Redactor) -> Event {
             args: redact_json(args),
         },
         Event::ModelDelta { content } => Event::ModelDelta {
+            content: redactor.redact_str(content),
+        },
+        Event::ReasoningDelta { content } => Event::ReasoningDelta {
             content: redactor.redact_str(content),
         },
         Event::RunCompleted { content } => Event::RunCompleted {
@@ -2216,6 +2227,76 @@ mod tests {
         );
         match &events[2].event {
             Event::ModelDelta { content } => assert_eq!(content, "streamed ok"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// A model whose streamed call sends one reasoning slice then one text
+    /// slice, so the runner's event mapping for both delta kinds is exercised.
+    struct ReasoningThenTextModel;
+
+    #[async_trait::async_trait]
+    impl ModelClient for ReasoningThenTextModel {
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> zf_core::Result<CompletionResponse> {
+            Ok(CompletionResponse::text("answer"))
+        }
+
+        async fn complete_streamed(
+            &self,
+            _request: CompletionRequest,
+            delta: Option<mpsc::UnboundedSender<StreamDelta>>,
+        ) -> zf_core::Result<CompletionResponse> {
+            if let Some(tx) = delta {
+                let _ = tx.send(StreamDelta::Reasoning("hmm".into()));
+                let _ = tx.send(StreamDelta::Text("answer".into()));
+            }
+            Ok(CompletionResponse::text("answer"))
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_records_reasoning_delta_separately_from_model_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Arc::new(
+            Runner::new(
+                Arc::new(ReasoningThenTextModel),
+                ToolRegistry::new(),
+                event_log.clone(),
+                Arc::new(MemoryCheckpointStore::default()),
+                Config {
+                    max_steps: 4,
+                    workspace_root: dir.path().to_path_buf(),
+                },
+            )
+            .with_streaming(true),
+        );
+
+        let outcome = runner.run("go").await.unwrap();
+        assert_eq!(outcome.content, "answer");
+
+        let events = event_log.read_all(&outcome.run_id).await.unwrap();
+        let types: Vec<&str> = events.iter().map(|e| e.event.type_name()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "run_started",
+                "model_request",
+                "reasoning_delta",
+                "model_delta",
+                "model_response",
+                "run_completed",
+            ]
+        );
+        match &events[2].event {
+            Event::ReasoningDelta { content } => assert_eq!(content, "hmm"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[3].event {
+            Event::ModelDelta { content } => assert_eq!(content, "answer"),
             other => panic!("unexpected event: {other:?}"),
         }
     }

@@ -2374,3 +2374,168 @@ fn webui_includes_the_workspace_picker_and_clean_sidebar() {
         assert!(!html.contains(removed), "webui still has `{removed}`");
     }
 }
+
+// ---- built UI directory serving & dev CORS --------------------------------
+
+/// Builds a tiny `ui_dir` with `index.html` and an `assets/app.js`.
+fn write_ui_dir(root: &Path) {
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        "<!doctype html><title>Built UI</title><script src=\"/assets/app.js\"></script>",
+    )
+    .unwrap();
+    std::fs::write(root.join("assets").join("app.js"), "console.log('built');").unwrap();
+}
+
+#[tokio::test]
+async fn ui_dir_serves_index_and_assets_over_the_embedded_console() {
+    let dir = tempfile::tempdir().unwrap();
+    let ui = dir.path().join("dist");
+    write_ui_dir(&ui);
+    let app = build_router(demo_state(dir.path()).with_ui_dir(&ui));
+
+    let response = app.clone().oneshot(get_request("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"),
+        "index must be served as HTML"
+    );
+    let body = response_text(response).await;
+    assert!(body.contains("Built UI"), "{body}");
+    assert!(
+        !body.contains("Zenforge Console"),
+        "embedded console must not win"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/assets/app.js"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/javascript"),
+        "unexpected JS content-type: {content_type}"
+    );
+    assert_eq!(response_text(response).await, "console.log('built');");
+
+    // Traversal and missing assets answer 404, not files outside the dir.
+    std::fs::write(dir.path().join("secret.txt"), "top secret").unwrap();
+    let response = app
+        .clone()
+        .oneshot(get_request("/assets/../../secret.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .oneshot(get_request("/assets/missing.js"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn without_ui_dir_root_keeps_the_embedded_console() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+    let response = app.oneshot(get_request("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response_text(response).await.contains("Zenforge Console"));
+}
+
+#[tokio::test]
+async fn dev_cors_allows_vite_origin_and_answers_options_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    // Preflight from the vite dev server.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/workspace/diff")
+                .header("origin", "http://localhost:5173")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "authorization")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "http://localhost:5173"
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-methods")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("GET")
+    );
+
+    // A normal request from the same origin carries the allow-origin header.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "http://127.0.0.1:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "http://127.0.0.1:5173"
+    );
+
+    // Unknown origins get no CORS grant.
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+}

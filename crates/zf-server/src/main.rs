@@ -70,6 +70,25 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
+/// Auto-detects a built desktop UI: `apps/desktop/dist` relative to the
+/// current directory, or relative to the executable's ancestors so a binary
+/// run from `target/debug` still finds the repo checkout.
+fn detect_default_ui_dir() -> Option<PathBuf> {
+    let relative = Path::new("apps").join("desktop").join("dist");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(&relative));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            candidates.push(ancestor.join(&relative));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.join("index.html").is_file())
+}
+
 /// Command-line arguments for the server binary.
 struct Args {
     addr: String,
@@ -97,6 +116,9 @@ struct Args {
     /// Whether the desktop computer-use tools (`desktop_screenshot` /
     /// `desktop_action`) are registered and the kill switch is armed.
     computer_use: bool,
+    /// Built UI directory served from `GET /` and `GET /assets/{*path}`;
+    /// `None` keeps the embedded console.
+    ui_dir: Option<PathBuf>,
 }
 
 impl Args {
@@ -123,6 +145,7 @@ impl Args {
         let mut subagents = false;
         let mut require_auth = false;
         let mut computer_use = false;
+        let mut ui_dir: Option<PathBuf> = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--addr" => {
@@ -170,6 +193,12 @@ impl Args {
                 "--browser" => browser = true,
                 "--require-auth" => require_auth = true,
                 "--computer-use" => computer_use = true,
+                "--ui-dir" => {
+                    ui_dir = Some(PathBuf::from(
+                        args.next()
+                            .ok_or_else(|| "--ui-dir requires a value".to_string())?,
+                    ));
+                }
                 "--mcp" => {
                     // The command runs to the next `--` separator (swallowed)
                     // or the end of the arguments; a leading `--` after
@@ -197,13 +226,17 @@ impl Args {
                     return Err(format!(
                         "unknown argument `{other}`\nusage: zf-server [--addr <host:port>] [--data-dir <path>] \
 [--provider fake|openai|anthropic|opencode] [--policy <file>] [--approve-auto] [--no-sandbox] \
-[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--browser] [--computer-use] [--mcp [--] <cmd> [args...] [-- ...]]"
+[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--browser] [--computer-use] \
+[--ui-dir <path>] [--mcp [--] <cmd> [args...] [-- ...]]"
                     ));
                 }
             }
         }
         if browser {
             mcp.push(playwright_mcp_command());
+        }
+        if ui_dir.is_none() {
+            ui_dir = detect_default_ui_dir();
         }
         Ok(Self {
             addr,
@@ -220,6 +253,7 @@ impl Args {
             subagents,
             require_auth,
             computer_use,
+            ui_dir,
         })
     }
 }
@@ -701,7 +735,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_session_meta(session_meta)
     .with_devices(devices)
     .with_auth(args.require_auth)
-    .with_checkpoints(checkpoints))
+    .with_checkpoints(checkpoints)
+    .with_optional_ui_dir(args.ui_dir.clone()))
 }
 
 #[cfg(test)]
@@ -745,6 +780,16 @@ mod tests {
         let args = parse(&["--computer-use", "--subagents"]).unwrap();
         assert!(args.computer_use);
         assert!(args.subagents);
+    }
+
+    #[test]
+    fn ui_dir_flag_parses_and_is_optional() {
+        let args = parse(&["--ui-dir", "/tmp/built-ui"]).unwrap();
+        assert_eq!(args.ui_dir, Some(PathBuf::from("/tmp/built-ui")));
+        // Without the flag the auto-detected default is used: `None` when no
+        // `apps/desktop/dist` exists near the cwd or executable.
+        assert_eq!(parse(&[]).unwrap().ui_dir, detect_default_ui_dir());
+        assert!(parse(&["--ui-dir"]).is_err());
     }
 
     #[test]
