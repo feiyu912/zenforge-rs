@@ -1,0 +1,23 @@
+[package]
+name = "zf-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zenforge-rs"
+path = "src/main.rs"
+
+[dependencies]
+zf-core.workspace = true
+zf-store.workspace = true
+zf-model.workspace = true
+zf-tools.workspace = true
+zf-runtime.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
