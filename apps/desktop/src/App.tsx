@@ -440,7 +440,7 @@ export function App() {
           onOpenSettings={() => setSettingsOpen(true)}
           onClear={handleClear}
           activeWorkspace={activeWorkspace}
-          gitBranch={null}
+          gitBranch={runtimeConfig?.git_branch ?? null}
           modelConfig={modelConfig}
           onModelConfigChange={handleModelConfigChange}
           sandboxMode={sandboxMode}
