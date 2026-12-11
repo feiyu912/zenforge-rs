@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use zf_core::{Role, RunId};
+use zf_core::{Event, EventRecord, Message, Role, RunId};
 use zf_store::{Checkpoint, CheckpointState};
 
 use crate::{AppState, RunStatus};
@@ -164,6 +164,42 @@ pub struct HistoryMessage {
     pub content: String,
 }
 
+/// One tool call and its matched result inside a turn's assistant reply.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryToolStep {
+    pub id: String,
+    pub name: String,
+    pub args: serde_json::Value,
+    pub output: Option<String>,
+    pub is_error: bool,
+    /// Text the assistant emitted alongside this tool call (e.g. "Your lucky
+    /// number is 42." before calling `memory_save`), shown as a note on the
+    /// step rather than as a separate reply bubble.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<String>,
+}
+
+/// One user prompt paired with its unified assistant response: the hidden
+/// reasoning streamed during the turn, the tool steps it performed, and the
+/// single final answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryTurn {
+    pub user: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<HistoryToolStep>,
+    pub answer: String,
+}
+
+/// Session-wide token usage aggregated from the persisted event log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HistoryUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+}
+
 /// Last-activity time of one run: the newest mtime of its event log file,
 /// else the given fallback time when no on-disk trace exists.
 fn updated_at_of(
@@ -224,11 +260,16 @@ fn status_of(checkpoint: &Checkpoint) -> &'static str {
 }
 
 /// The user/assistant transcript of a checkpoint, tool plumbing dropped.
+///
+/// Intermediate assistant messages that requested tool calls are skipped so
+/// legacy consumers never see the same prompt as two assistant replies: only
+/// the final answer (an assistant message with no tool calls) is kept.
 fn transcript_of(checkpoint: &Checkpoint) -> Vec<HistoryMessage> {
     checkpoint
         .messages
         .iter()
         .filter(|message| matches!(message.role, Role::User | Role::Assistant))
+        .filter(|message| !(message.role == Role::Assistant && !message.tool_calls.is_empty()))
         .filter(|message| !(message.role == Role::Assistant && message.content.trim().is_empty()))
         .map(|message| HistoryMessage {
             role: match message.role {
@@ -238,6 +279,156 @@ fn transcript_of(checkpoint: &Checkpoint) -> Vec<HistoryMessage> {
             content: message.content.clone(),
         })
         .collect()
+}
+
+/// Groups the checkpoint messages of one turn (starting with `user`) into
+/// tool steps and the single final answer.
+///
+/// Each assistant message carrying `tool_calls` contributes one step per
+/// call; its non-empty text becomes the `preamble` of the first step so the
+/// intermediate narration stays visible without looking like a separate
+/// answer. `Role::Tool` messages are matched to calls by `tool_call_id`.
+/// The last assistant message without tool calls is the turn's `answer`.
+fn turn_of(user: &Message, rest: &[Message]) -> HistoryTurn {
+    let mut steps: Vec<HistoryToolStep> = Vec::new();
+    let mut answer = String::new();
+
+    for message in rest {
+        match message.role {
+            Role::Assistant => {
+                if message.tool_calls.is_empty() {
+                    answer = message.content.clone();
+                    continue;
+                }
+                let preamble =
+                    Some(message.content.trim().to_string()).filter(|text| !text.is_empty());
+                for (index, call) in message.tool_calls.iter().enumerate() {
+                    steps.push(HistoryToolStep {
+                        id: call.call_id.clone(),
+                        name: call.name.clone(),
+                        args: call.args.clone(),
+                        output: None,
+                        is_error: false,
+                        preamble: if index == 0 { preamble.clone() } else { None },
+                    });
+                }
+            }
+            Role::Tool => {
+                if let Some(call_id) = message.tool_call_id.as_deref()
+                    && let Some(step) = steps.iter_mut().find(|step| step.id == call_id)
+                {
+                    step.output = Some(message.content.clone());
+                    step.is_error = message.is_error;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    HistoryTurn {
+        user: user.content.clone(),
+        thinking: None,
+        steps,
+        answer,
+    }
+}
+
+/// Splits `checkpoint.messages` into turns: every `Role::User` message opens
+/// a new turn containing the messages up to the next user prompt.
+fn turns_of(checkpoint: &Checkpoint) -> Vec<HistoryTurn> {
+    let mut turns: Vec<HistoryTurn> = Vec::new();
+    let mut index = 0usize;
+    while index < checkpoint.messages.len() {
+        let message = &checkpoint.messages[index];
+        if message.role != Role::User {
+            index += 1;
+            continue;
+        }
+        let next_user = checkpoint.messages[index + 1..]
+            .iter()
+            .position(|m| m.role == Role::User)
+            .map_or(checkpoint.messages.len(), |offset| index + 1 + offset);
+        turns.push(turn_of(message, &checkpoint.messages[index + 1..next_user]));
+        index = next_user;
+    }
+    turns
+}
+
+/// Per-turn reasoning and session usage derived from the persisted event log.
+#[derive(Debug, Default)]
+struct EventInsights {
+    thinking: Vec<String>,
+    usage: HistoryUsage,
+}
+
+/// Reads `events.jsonl` for `run_id` and splits its `ReasoningDelta` stream
+/// by turn boundaries (`RunStarted`/`RunResumed` opens a turn). Usage is the
+/// sum of every `ModelResponse`'s provider usage.
+async fn event_insights(state: &AppState, run_id: &str) -> EventInsights {
+    let path = state.event_log.events_path(&RunId(run_id.to_string()));
+    let Ok(text) = tokio::fs::read_to_string(&path).await else {
+        return EventInsights::default();
+    };
+    let records: Vec<EventRecord> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    insights_from_records(&records)
+}
+
+fn insights_from_records(records: &[EventRecord]) -> EventInsights {
+    let mut thinking: Vec<String> = Vec::new();
+    let mut usage = HistoryUsage::default();
+
+    for record in records {
+        match &record.event {
+            Event::RunStarted { .. } | Event::RunResumed { .. } => {
+                thinking.push(String::new());
+            }
+            Event::ReasoningDelta { content } => {
+                if thinking.is_empty() {
+                    thinking.push(String::new());
+                }
+                if let Some(slot) = thinking.last_mut() {
+                    slot.push_str(content);
+                }
+            }
+            Event::ModelResponse {
+                usage: Some(provider_usage),
+                ..
+            } => {
+                usage.input_tokens = usage
+                    .input_tokens
+                    .saturating_add(provider_usage.input_tokens);
+                usage.output_tokens = usage
+                    .output_tokens
+                    .saturating_add(provider_usage.output_tokens);
+            }
+            _ => {}
+        }
+    }
+    usage.total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+    EventInsights { thinking, usage }
+}
+
+/// Applies `events.jsonl` insights to the checkpoint turns: per-turn thinking
+/// streams are matched by turn index.
+fn merge_insights(turns: &mut [HistoryTurn], insights: &EventInsights) {
+    for (index, turn) in turns.iter_mut().enumerate() {
+        if let Some(thinking) = insights.thinking.get(index)
+            && !thinking.trim().is_empty()
+        {
+            turn.thinking = Some(thinking.clone());
+        }
+    }
+}
+
+/// Test hook exposing the pure event-log reducer for unit assertions.
+#[cfg(test)]
+pub(crate) fn insights_for_tests(records: &[EventRecord]) -> (Vec<String>, HistoryUsage) {
+    let insights = insights_from_records(records);
+    (insights.thinking, insights.usage)
 }
 
 /// Lists every conversation: durable checkpoints first, newest first, then
@@ -329,6 +520,9 @@ pub(crate) async fn history(
         .unwrap_or_else(|| status_of(&checkpoint));
 
     let workspace = workspace_of(&state, &run_id);
+    let insights = event_insights(&state, &run_id).await;
+    let mut turns = turns_of(&checkpoint);
+    merge_insights(&mut turns, &insights);
     Json(serde_json::json!({
         "run_id": run_id,
         "title": title_of(&checkpoint),
@@ -338,6 +532,8 @@ pub(crate) async fn history(
         "workspace": workspace,
         "workspace_name": workspace.as_deref().map(workspace_name),
         "messages": transcript_of(&checkpoint),
+        "turns": turns,
+        "usage": insights.usage,
     }))
     .into_response()
 }
