@@ -1,0 +1,80 @@
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use zf_core::{Message, Result, RunId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointState {
+    Created,
+    ModelTurn,
+    ToolTurn,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub run_id: RunId,
+    pub seq: u64,
+    pub state: CheckpointState,
+    pub messages: Vec<Message>,
+}
+
+#[async_trait]
+pub trait CheckpointStore: Send + Sync {
+    async fn save(&self, checkpoint: &Checkpoint) -> Result<()>;
+    async fn load(&self, run_id: &RunId) -> Result<Option<Checkpoint>>;
+}
+
+#[derive(Default)]
+pub struct MemoryCheckpointStore {
+    inner: Mutex<HashMap<RunId, Checkpoint>>,
+}
+
+#[async_trait]
+impl CheckpointStore for MemoryCheckpointStore {
+    async fn save(&self, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner
+            .lock()
+            .await
+            .insert(checkpoint.run_id.clone(), checkpoint.clone());
+        Ok(())
+    }
+
+    async fn load(&self, run_id: &RunId) -> Result<Option<Checkpoint>> {
+        Ok(self.inner.lock().await.get(run_id).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_core::Message;
+
+    #[tokio::test]
+    async fn save_then_load_roundtrips_and_overwrites() {
+        let store = MemoryCheckpointStore::default();
+        let run_id = RunId::new();
+        let first = Checkpoint {
+            run_id: run_id.clone(),
+            seq: 1,
+            state: CheckpointState::Created,
+            messages: vec![Message::user("hi")],
+        };
+        store.save(&first).await.unwrap();
+        assert_eq!(store.load(&run_id).await.unwrap(), Some(first));
+
+        let second = Checkpoint {
+            run_id: run_id.clone(),
+            seq: 5,
+            state: CheckpointState::Completed,
+            messages: vec![Message::user("hi"), Message::assistant("done")],
+        };
+        store.save(&second).await.unwrap();
+        assert_eq!(store.load(&run_id).await.unwrap(), Some(second));
+        assert_eq!(store.load(&RunId::new()).await.unwrap(), None);
+    }
+}
