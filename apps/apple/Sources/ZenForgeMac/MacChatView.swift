@@ -152,16 +152,28 @@ struct MacChatView: View {
                 }
             }
 
-            if thread.messages.isEmpty && (thread.live?.events.isEmpty ?? true) {
+            let live = runId.flatMap { client.liveRun($0) }
+            let liveWorkItems = live.map { activityItems(from: $0.events) } ?? []
+            let showLiveAssistant: Bool = {
+                guard let live else { return false }
+                if !live.isEOF { return !live.assistantText.isEmpty || !liveWorkItems.isEmpty }
+                // After completion, only show live text if persisted history hasn't included it yet.
+                return !live.assistantText.isEmpty && thread.messages.last?.role != "assistant"
+            }()
+
+            if thread.messages.isEmpty && !showLiveAssistant && liveWorkItems.isEmpty {
                 emptyState
             }
 
             ForEach(Array(thread.messages.enumerated()), id: \.offset) { index, message in
-                if thread.liveIndices.contains(index) {
-                    // Live assistant turn: work log + streamed text.
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let live = thread.live, !live.events.isEmpty {
-                            WorkSummaryGroup(items: activityItems(from: live.events))
+                if message.role == "user" {
+                    UserMessageRow(content: message.content)
+                        .id("turn-\(index)")
+                        .turnEntrance()
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if index == thread.messages.count - 1 && !showLiveAssistant && !liveWorkItems.isEmpty {
+                            WorkSummaryGroup(items: liveWorkItems)
                         }
                         AssistantBlock(
                             content: message.content,
@@ -170,18 +182,23 @@ struct MacChatView: View {
                         )
                     }
                     .turnEntrance()
-                } else if message.role == "user" {
-                    UserMessageRow(content: message.content)
-                        .id("turn-\(index)")
-                        .turnEntrance()
-                } else {
-                    AssistantBlock(
-                        content: message.content,
-                        artifacts: parseArtifactImages(from: message.content),
-                        artifactURL: { client.artifactURL(id: $0) }
-                    )
-                    .turnEntrance()
                 }
+            }
+
+            if showLiveAssistant, let live {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !liveWorkItems.isEmpty {
+                        WorkSummaryGroup(items: liveWorkItems)
+                    }
+                    if !live.assistantText.isEmpty {
+                        AssistantBlock(
+                            content: live.assistantText,
+                            artifacts: parseArtifactImages(from: live.assistantText),
+                            artifactURL: { client.artifactURL(id: $0) }
+                        )
+                    }
+                }
+                .id("live-turn")
             }
 
             if isStreaming {
@@ -456,13 +473,7 @@ struct MacChatView: View {
         }
         do {
             let history = try await client.openRun(runId)
-            var messages = history.messages
-            var liveIndices = Set<Int>()
-            if let text = client.liveRun(runId)?.assistantText, !text.isEmpty {
-                messages.append(HistoryMessage(role: "assistant", content: text))
-                liveIndices.insert(messages.count - 1)
-            }
-            thread = ChatThread(messages: messages, live: client.liveRun(runId), liveIndices: liveIndices)
+            thread = ChatThread(messages: history.messages, live: client.liveRun(runId), liveIndices: [])
         } catch {
             errorMessage = "Could not load run: \(error.localizedDescription)"
         }

@@ -794,9 +794,19 @@ public final class ZenForgeClient {
             guard var live = liveStreams[id] else { return }
             if !live.events.contains(where: { $0.seq == record.seq }) {
                 live.events.append(record)
-                if record.type == "model_delta" || record.type == "model_response" {
+                if record.type == "model_delta" {
                     if let chunk = record.raw["content"]?.stringValue, !chunk.isEmpty {
                         live.assistantText += chunk
+                        live.images = parseArtifactImages(from: live.assistantText)
+                    }
+                } else if record.type == "model_response" {
+                    if let full = record.raw["content"]?.stringValue, !full.isEmpty {
+                        live.assistantText = full
+                        live.images = parseArtifactImages(from: live.assistantText)
+                    }
+                } else if record.type == "run_completed" {
+                    if live.assistantText.isEmpty, let full = record.raw["content"]?.stringValue, !full.isEmpty {
+                        live.assistantText = full
                         live.images = parseArtifactImages(from: live.assistantText)
                     }
                 }
