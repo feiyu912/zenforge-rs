@@ -281,9 +281,13 @@ fn spawn_run(
                 }
             }
             if terminal && !fresh {
-                let eof = serde_json::json!({ "op": "eof", "id": id, "stream": "run" });
-                let _ = tx.send(eof.to_string()).await;
-                return;
+                if matches!(state.run_status(&run_id), Some(crate::RunStatus::Running)) {
+                    terminal = false;
+                } else {
+                    let eof = serde_json::json!({ "op": "eof", "id": id, "stream": "run" });
+                    let _ = tx.send(eof.to_string()).await;
+                    return;
+                }
             }
             tokio::time::sleep(RUN_POLL).await;
         }
