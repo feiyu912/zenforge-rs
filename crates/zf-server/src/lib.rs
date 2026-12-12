@@ -1238,7 +1238,7 @@ struct ListMemoriesParams {
     scope: String,
     #[serde(default)]
     project: String,
-    #[serde(default)]
+    #[serde(default, alias = "q")]
     query: Option<String>,
 }
 
@@ -1299,7 +1299,12 @@ async fn list_memories(
                     .into_response();
             }
         };
-        match memories.list(scope, &params.project).await {
+        let project = if scope == zf_memory::Scope::Project && params.project.trim().is_empty() {
+            state.current_workspace().unwrap_or_default()
+        } else {
+            params.project.clone()
+        };
+        match memories.list(scope, &project).await {
             Ok(entries) => entries,
             Err(error) => {
                 return (
@@ -1406,10 +1411,15 @@ async fn create_memory(
                 .into_response();
         }
     };
+    let project = if scope == zf_memory::Scope::Project && body.project.trim().is_empty() {
+        state.current_workspace().unwrap_or_default()
+    } else {
+        body.project
+    };
     let entry = zf_memory::Entry {
-        id: zf_memory::id(scope, &body.project, &body.text),
+        id: zf_memory::id(scope, &project, &body.text),
         tags: body.tags,
-        project: body.project,
+        project,
         ..zf_memory::Entry::new(scope, body.text)
     };
     match memories.save_deduped(entry.clone()).await {
