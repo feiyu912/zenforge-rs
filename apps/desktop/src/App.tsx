@@ -21,7 +21,7 @@ import RightPanel, { type RightTab } from './components/RightPanel';
 import ExtensionsView from './components/ExtensionsView';
 import BotsView from './components/BotsView';
 import TeamsView from './components/TeamsView';
-import SettingsModal from './components/SettingsModal';
+import SettingsModal, { type SettingsSectionId } from './components/SettingsModal';
 
 const THEME_KEY = 'zf_theme';
 const THEMES: ThemeId[] = ['warm-cream', 'obsidian', 'midnight', 'pure-light'];
@@ -48,6 +48,11 @@ export function App() {
   const [theme, setThemeState] = useState<ThemeId>(readTheme);
   const [section, setSection] = useState<NavSection>('chat');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('appearance');
+  const openSettings = useCallback((section: SettingsSectionId = 'appearance') => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -481,7 +486,8 @@ export function App() {
           onSubmit={(prompt) => void handleSubmit(prompt)}
           onStop={handleStop}
           onNewConversation={handleNewConversation}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettings('appearance')}
+          onManageModels={() => openSettings('models')}
           onClear={handleClear}
           activeWorkspace={activeWorkspace}
           gitBranch={runtimeConfig?.git_branch ?? null}
@@ -548,6 +554,8 @@ export function App() {
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
+        initialSection={settingsSection}
+        onModelConfigChange={setModelConfig}
         theme={theme}
         onThemeChange={setTheme}
         deviceToken={deviceToken}

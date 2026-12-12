@@ -140,10 +140,74 @@ export interface ComputerStatus {
   platform: string;
 }
 
-export interface ModelConfig {
-  profiles: Array<Record<string, unknown>>;
+export interface ModelProfile {
+  id: string;
+  name?: string;
+  provider: string;
+  base_url: string;
+  model: string;
+  api_key_set?: boolean;
+  active?: boolean;
+}
+
+export interface ModelConfigDocument {
+  provider: string;
+  base_url: string;
+  model: string;
+  api_key_set: boolean;
+  active_profile: string;
+  reasoning_effort: string;
+  supported_efforts: string[];
+  profiles: ModelProfile[];
+}
+
+export type ModelConfig = ModelConfigDocument;
+
+export interface ModelProfileInput {
+  id: string;
+  name?: string;
+  provider: string;
+  base_url: string;
+  model: string;
+  api_key?: string;
+}
+
+export interface ModelConfigUpdate {
+  profiles?: ModelProfileInput[];
   active_profile?: string;
   reasoning_effort?: string;
+}
+
+export interface ModelProbeRequest {
+  profile_id?: string;
+  provider?: string;
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+}
+
+export interface ModelProbeResponse {
+  ok: boolean;
+  reply?: string;
+  error?: string;
+}
+
+export function modelProfileLabel(profile?: Partial<ModelProfile> | null): string {
+  if (!profile) return 'default';
+  return profile.model || profile.name || profile.id || 'default';
+}
+
+export function effortLabel(value: string): string {
+  const labels: Record<string, string> = {
+    'off': 'Off',
+    'auto': 'Auto',
+    'low': 'Low',
+    'medium': 'Medium',
+    'high': 'High',
+    'xhigh': 'Extra High',
+    'max': 'Max',
+  };
+  return labels[value.toLowerCase()] ?? value;
 }
 
 export interface WebConfig {
@@ -353,12 +417,10 @@ export const api = {
     post<{ ok: boolean; artifact_id?: string; url?: string }>('/computer/screenshot'),
   computerKill: () => post<{ ok: boolean }>('/computer/kill'),
   computerResume: () => post<{ ok: boolean }>('/computer/resume'),
-  getModelConfig: () => get<ModelConfig>('/config/model'),
-  setModelConfig: (cfg: ModelConfig) => post<ModelConfig>('/config/model', cfg),
-  testModelConfig: (profileId?: string) =>
-    post<{ ok: boolean; reply?: string; error?: string }>('/config/model/test', {
-      profile_id: profileId,
-    }),
+  getModelConfig: () => get<ModelConfigDocument>('/config/model'),
+  setModelConfig: (cfg: ModelConfigUpdate) => post<ModelConfigDocument>('/config/model', cfg),
+  testModelConfig: (probe: ModelProbeRequest = {}) =>
+    post<ModelProbeResponse>('/config/model/test', probe),
   getWebConfig: () => get<WebConfig>('/config/web'),
   setWebConfig: (cfg: WebConfig) => post<WebConfig>('/config/web', cfg),
   getRuntimeConfig: () => get<RuntimeConfig>('/config/runtime'),
