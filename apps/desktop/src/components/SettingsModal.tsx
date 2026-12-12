@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Brain } from 'lucide-react';
 import {
   api,
   getToken,
   setToken,
+  type MemoryEntry,
+  type MemoryPolicy,
   type ModelConfig,
   type PairingInfo,
   type ThemeId,
@@ -18,7 +21,7 @@ export interface SettingsModalProps {
   onDeviceTokenChange?: (token: string) => void;
 }
 
-type SectionId = 'appearance' | 'models' | 'web-search' | 'devices';
+type SectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'devices';
 
 const THEME_KEY = 'zf_theme';
 
@@ -43,11 +46,42 @@ const REASONING_EFFORTS: Array<{ value: string; label: string }> = [
   { value: 'max', label: 'Max' },
 ];
 
-const NAV: Array<{ id: SectionId; label: string }> = [
+const NAV: Array<{ id: SectionId; label: string; icon?: typeof Brain }> = [
   { id: 'appearance', label: 'Appearance' },
   { id: 'models', label: 'Models' },
+  { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'web-search', label: 'Web Search' },
   { id: 'devices', label: 'Devices' },
+];
+
+const MEMORY_POLICIES: Array<{
+  id: MemoryPolicy;
+  label: string;
+  description: string;
+  badge?: string;
+}> = [
+  {
+    id: 'explicit_only',
+    label: 'Explicit Only',
+    badge: 'Recommended',
+    description: 'Only save when you explicitly ask ZenForge to remember something.',
+  },
+  {
+    id: 'auto',
+    label: 'Auto',
+    description: 'Allow ZenForge to proactively save durable preferences and project decisions.',
+  },
+  {
+    id: 'off',
+    label: 'Off',
+    description: 'Disable cross-conversation memory injection and tools.',
+  },
+];
+
+const MEMORY_SCOPES: Array<{ id: string; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'user', label: 'User' },
+  { id: 'project', label: 'Project' },
 ];
 
 interface ProfileDraft {
@@ -130,6 +164,19 @@ export function SettingsModal({
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
   const [pairingLoading, setPairingLoading] = useState(false);
 
+  const [memoryPolicy, setMemoryPolicyState] = useState<MemoryPolicy>('explicit_only');
+  const [memoryPolicySaving, setMemoryPolicySaving] = useState(false);
+  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [memoriesLoading, setMemoriesLoading] = useState(false);
+  const [memoryScope, setMemoryScope] = useState('all');
+  const [memoryQuery, setMemoryQuery] = useState('');
+  const [addingMemory, setAddingMemory] = useState(false);
+  const [newMemoryText, setNewMemoryText] = useState('');
+  const [newMemoryScope, setNewMemoryScope] = useState('user');
+  const [memoryCreating, setMemoryCreating] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
+  const memoryLoadedRef = useRef(false);
+
   const currentProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0],
     [profiles, activeProfileId]
@@ -137,6 +184,7 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
+    memoryLoadedRef.current = false;
     setError(null);
     setNotice(null);
     setTokenInput(deviceToken ?? getToken());
@@ -175,6 +223,38 @@ export function SettingsModal({
     void loadModels();
     void loadWeb();
   }, [open, deviceToken]);
+
+  const fetchMemories = async (scope: string, q: string) => {
+    setMemoriesLoading(true);
+    try {
+      const res = await api.memories(scope, q);
+      setMemories(Array.isArray(res.memories) ? res.memories : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMemoriesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || section !== 'memory' || memoryLoadedRef.current) return;
+    memoryLoadedRef.current = true;
+    api
+      .getRuntimeConfig()
+      .then((cfg) => {
+        if (cfg.memory_policy) setMemoryPolicyState(cfg.memory_policy);
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    void fetchMemories('all', '');
+  }, [open, section]);
+
+  useEffect(() => {
+    if (!open || section !== 'memory' || !memoryLoadedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void fetchMemories(memoryScope, memoryQuery.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [open, section, memoryScope, memoryQuery]);
 
   if (!open) return null;
 
@@ -267,6 +347,67 @@ export function SettingsModal({
     setNotice(tokenInput.trim() ? 'Device token saved.' : 'Device token cleared.');
   };
 
+  const selectMemoryPolicy = async (policy: MemoryPolicy) => {
+    const prev = memoryPolicy;
+    setMemoryPolicyState(policy);
+    setMemoryPolicySaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.setRuntimeConfig({ memory_policy: policy });
+      setNotice('Memory policy saved.');
+    } catch (err) {
+      setMemoryPolicyState(prev);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMemoryPolicySaving(false);
+    }
+  };
+
+  const createMemory = async () => {
+    const text = newMemoryText.trim();
+    if (!text) return;
+    setMemoryCreating(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.createMemory({ text, scope: newMemoryScope });
+      const created = res.memory;
+      const shape = memoryScope === 'all' || memoryScope === newMemoryScope;
+      const matchesQuery =
+        !memoryQuery.trim() ||
+        text.toLowerCase().includes(memoryQuery.trim().toLowerCase());
+      if (created) {
+        if (shape && matchesQuery) {
+          setMemories((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+        }
+      } else {
+        await fetchMemories(memoryScope, memoryQuery.trim());
+      }
+      setNewMemoryText('');
+      setAddingMemory(false);
+      setNotice('Memory saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMemoryCreating(false);
+    }
+  };
+
+  const deleteMemory = async (id: string) => {
+    setDeletingMemoryId(id);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.deleteMemory(id);
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingMemoryId(null);
+    }
+  };
+
   const qrSvg = typeof pairing?.qr_svg === 'string' ? pairing.qr_svg : null;
   // Render the server-provided SVG as an image source rather than raw HTML
   // so untrusted markup/scripts can never execute inside the renderer.
@@ -301,19 +442,23 @@ export function SettingsModal({
           >
             Settings
           </div>
-          {NAV.map((item) => (
-            <button
-              key={item.id}
-              className={`zf-modal-nav-item ${section === item.id ? 'active' : ''}`}
-              onClick={() => {
-                setSection(item.id);
-                setNotice(null);
-                setError(null);
-              }}
-            >
-              {item.label}
-            </button>
-          ))}
+          {NAV.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                className={`zf-modal-nav-item ${section === item.id ? 'active' : ''}`}
+                onClick={() => {
+                  setSection(item.id);
+                  setNotice(null);
+                  setError(null);
+                }}
+              >
+                {Icon && <Icon size={14} strokeWidth={2} />}
+                {item.label}
+              </button>
+            );
+          })}
           <div className="zf-rail-spacer" />
           <button className="zf-modal-nav-item" onClick={onClose}>
             Close
@@ -515,6 +660,389 @@ export function SettingsModal({
                     </button>
                   </div>
                 </>
+              )}
+            </>
+          )}
+
+          {section === 'memory' && (
+            <>
+              <h2 className="zf-modal-title">Memory</h2>
+              <p
+                style={{
+                  fontSize: 12.5,
+                  color: 'var(--text-secondary)',
+                  margin: '0 0 14px',
+                }}
+              >
+                Control how ZenForge stores memory across conversations, and review
+                or prune what it has saved.
+              </p>
+
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  color: 'var(--text-muted)',
+                  margin: '0 0 8px',
+                }}
+              >
+                Memory Policy
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                  gap: 10,
+                  marginBottom: 20,
+                }}
+              >
+                {MEMORY_POLICIES.map((p) => {
+                  const active = memoryPolicy === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      className={`zf-theme-card ${active ? 'active' : ''}`}
+                      onClick={() => void selectMemoryPolicy(p.id)}
+                      disabled={memoryPolicySaving}
+                      style={{
+                        textAlign: 'left',
+                        alignItems: 'flex-start',
+                        flexDirection: 'column',
+                        gap: 6,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          width: '100%',
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{p.label}</span>
+                        {p.badge && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              background: 'var(--accent-soft)',
+                              color: 'var(--accent)',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {p.badge}
+                          </span>
+                        )}
+                        {active && (
+                          <span
+                            style={{
+                              marginLeft: 'auto',
+                              fontSize: 10.5,
+                              color: 'var(--accent)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            Active
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 11.5,
+                          lineHeight: 1.45,
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {p.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    letterSpacing: '0.06em',
+                    textTransform: 'uppercase',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  Saved Memories
+                </div>
+                <button
+                  className="zf-btn"
+                  onClick={() => setAddingMemory((v) => !v)}
+                >
+                  {addingMemory ? 'Cancel' : '+ Add Memory'}
+                </button>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginBottom: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {MEMORY_SCOPES.map((s) => {
+                    const active = memoryScope === s.id;
+                    return (
+                      <button
+                        key={s.id}
+                        onClick={() => setMemoryScope(s.id)}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 999,
+                          fontSize: 12,
+                          fontWeight: 500,
+                          border: `1px solid ${active ? 'var(--accent)' : 'var(--border-color)'}`,
+                          background: active ? 'var(--accent-soft)' : 'var(--surface-bg)',
+                          color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {s.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  value={memoryQuery}
+                  onChange={(e) => setMemoryQuery(e.target.value)}
+                  placeholder="Search memories…"
+                  style={{
+                    flex: 1,
+                    minWidth: 140,
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    color: 'var(--text-primary)',
+                    fontSize: 12.5,
+                    outline: 'none',
+                  }}
+                />
+              </div>
+
+              {addingMemory && (
+                <div
+                  style={{
+                    display: 'flex',
+                    gap: 8,
+                    alignItems: 'center',
+                    padding: 10,
+                    borderRadius: 10,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    marginBottom: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <input
+                    value={newMemoryText}
+                    onChange={(e) => setNewMemoryText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !memoryCreating && newMemoryText.trim()) {
+                        e.preventDefault();
+                        void createMemory();
+                      }
+                    }}
+                    placeholder="Something to remember…"
+                    autoFocus
+                    style={{
+                      flex: 1,
+                      minWidth: 180,
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--canvas-bg)',
+                      color: 'var(--text-primary)',
+                      fontSize: 12.5,
+                      outline: 'none',
+                    }}
+                  />
+                  <select
+                    value={newMemoryScope}
+                    onChange={(e) => setNewMemoryScope(e.target.value)}
+                    style={{
+                      padding: '6px 8px',
+                      borderRadius: 8,
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--canvas-bg)',
+                      color: 'var(--text-primary)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <option value="user">user</option>
+                    <option value="project">project</option>
+                  </select>
+                  <button
+                    className="zf-btn primary"
+                    disabled={memoryCreating || !newMemoryText.trim()}
+                    onClick={() => void createMemory()}
+                  >
+                    {memoryCreating ? 'Saving…' : 'Save'}
+                  </button>
+                </div>
+              )}
+
+              {memoriesLoading ? (
+                <p style={{ color: 'var(--text-secondary)', fontSize: 12.5 }}>
+                  Loading memories…
+                </p>
+              ) : memories.length === 0 ? (
+                <div
+                  style={{
+                    padding: '24px 16px',
+                    borderRadius: 12,
+                    border: '1px dashed var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    textAlign: 'center',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: 36,
+                      height: 36,
+                      borderRadius: 10,
+                      background: 'var(--accent-soft)',
+                      color: 'var(--accent)',
+                      marginBottom: 8,
+                    }}
+                  >
+                    <Brain size={18} strokeWidth={2} />
+                  </div>
+                  <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                    No saved memories
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {memoryQuery.trim()
+                      ? 'No memories match your search.'
+                      : 'Ask ZenForge to remember something, or add one manually above.'}
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {memories.map((entry) => {
+                    const isDeleting = deletingMemoryId === entry.id;
+                    return (
+                      <div
+                        key={entry.id}
+                        style={{
+                          display: 'flex',
+                          gap: 10,
+                          alignItems: 'flex-start',
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-color)',
+                          background: 'var(--surface-bg)',
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              color: 'var(--text-primary)',
+                              lineHeight: 1.45,
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                            }}
+                          >
+                            {entry.text}
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: 5,
+                              marginTop: 6,
+                              alignItems: 'center',
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                padding: '1px 7px',
+                                borderRadius: 999,
+                                textTransform: 'uppercase',
+                                letterSpacing: '0.03em',
+                                background: 'var(--accent-soft)',
+                                color: 'var(--accent)',
+                              }}
+                            >
+                              {entry.scope}
+                            </span>
+                            {entry.project && (
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  border: '1px solid var(--border-color)',
+                                  color: 'var(--text-secondary)',
+                                  background: 'var(--canvas-bg)',
+                                }}
+                              >
+                                {entry.project}
+                              </span>
+                            )}
+                            {Array.isArray(entry.tags) &&
+                              entry.tags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    color: 'var(--text-muted)',
+                                    background: 'var(--canvas-bg)',
+                                    border: '1px solid var(--border-color)',
+                                  }}
+                                >
+                                  #{tag}
+                                </span>
+                              ))}
+                          </div>
+                        </div>
+                        <button
+                          className="zf-btn"
+                          disabled={isDeleting}
+                          onClick={() => void deleteMemory(entry.id)}
+                          style={{
+                            flexShrink: 0,
+                            color: 'var(--diff-del-text)',
+                            borderColor: 'var(--border-color)',
+                          }}
+                        >
+                          {isDeleting ? '…' : 'Delete'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </>
           )}
