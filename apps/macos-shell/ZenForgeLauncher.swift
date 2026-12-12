@@ -1,0 +1,488 @@
+import Cocoa
+import WebKit
+
+// MARK: - Server lifecycle
+
+final class ZfServerProcess {
+    private(set) var process: Process?
+    private(set) var port: Int = 8787
+    private(set) var logURL: URL?
+
+    var baseURL: URL? {
+        URL(string: "http://127.0.0.1:\(port)")
+    }
+
+    static func logFileURL() -> URL {
+        let logs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/ZenForge", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        return logs.appendingPathComponent("zf-server.log")
+    }
+
+    /// Picks the port to bind: prefers `preferred` (8787) when free, otherwise
+    /// asks the kernel for an ephemeral loopback port by binding port 65535.
+    static func pickPort(preferred: Int = 8787) -> Int {
+        func bindLoopback(_ port: Int) -> Int32 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return -1 }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_port = in_port_t(port).bigEndian
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc != 0 {
+                close(fd)
+                return -1
+            }
+            return fd
+        }
+
+        func holds(fd: Int32) -> Bool {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &len)
+                }
+            }
+            return rc == 0
+        }
+
+        // Preferred port: probe with a short-lived listener.
+        let probeFD = bindLoopback(preferred)
+        if probeFD >= 0 {
+            close(probeFD)
+            return preferred
+        }
+
+        // Otherwise let the kernel choose, then release it.
+        let ephemeralFD = bindLoopback(0)
+        var chosen = 18787
+        if ephemeralFD >= 0 {
+            if holds(fd: ephemeralFD) {
+                var addr = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        getsockname(ephemeralFD, $0, &len)
+                    }
+                }
+                if rc == 0 {
+                    let port = Int(UInt16(bigEndian: addr.sin_port))
+                    if port > 0 { chosen = port }
+                }
+            }
+            close(ephemeralFD)
+        }
+        return chosen
+    }
+
+    func start(resources: URL) {
+        let binURL = resources.appendingPathComponent("bin/zf-server")
+        let uiURL = resources.appendingPathComponent("ui")
+        let fm = FileManager.default
+
+        guard fm.isExecutableFile(atPath: binURL.path) else {
+            // Delegate shows the alert on the main thread.
+            NotificationCenter.default.post(name: .zfServerFailedToStart, object: "Missing bundled zf-server at \(binURL.path)")
+            return
+        }
+
+        port = Self.pickPort()
+        let logURL = Self.logFileURL()
+        self.logURL = logURL
+        fm.createFile(atPath: logURL.path, contents: nil)
+        let logHandle = try? FileHandle(forWritingTo: logURL)
+        logHandle?.seekToEndOfFile()
+
+        let proc = Process()
+        proc.executableURL = binURL
+        proc.arguments = [
+            "--addr", "127.0.0.1:\(port)",
+            "--ui-dir", uiURL.path,
+            "--subagents",
+            "--computer-use",
+        ]
+        var env = ProcessInfo.processInfo.environment
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"] {
+            env.removeValue(forKey: key)
+        }
+        env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+        proc.environment = env
+        if let logHandle {
+            proc.standardOutput = logHandle
+            proc.standardError = logHandle
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            NotificationCenter.default.post(name: .zfServerFailedToStart, object: "Failed to launch zf-server: \(error.localizedDescription)")
+            return
+        }
+        self.process = proc
+    }
+
+    /// Polls `GET /health` with a proxy-bypassing socket probe until healthy or timeout.
+    func waitUntilHealthy(timeout: TimeInterval = 6.1, completion: @escaping (Bool) -> Void) {
+        let deadline = Date().addingTimeInterval(timeout)
+        let port = self.port
+        DispatchQueue.global(qos: .userInitiated).async {
+            while Date() < deadline {
+                if Self.probeHealth(port: port) {
+                    DispatchQueue.main.async { completion(true) }
+                    return
+                }
+                usleep(50_000)
+            }
+            DispatchQueue.main.async { completion(false) }
+        }
+    }
+
+    /// Raw-socket HTTP GET on loopback — no Foundation proxy resolution involved.
+    private static func probeHealth(port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 0, tv_usec: 400_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = in_port_t(port).bigEndian
+
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connectRC == 0 else { return false }
+
+        let request = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        let bytes = Array(request.utf8)
+        let sent = bytes.withUnsafeBytes { raw in
+            send(fd, raw.baseAddress, bytes.count, 0)
+        }
+        guard sent > 0 else { return false }
+
+        var buffer = [UInt8](repeating: 0, count: 512)
+        let n = recv(fd, &buffer, buffer.count, 0)
+        guard n > 0 else { return false }
+        let response = String(decoding: buffer[0..<n], as: UTF8.self)
+        return response.hasPrefix("HTTP/1.1 200") || response.hasPrefix("HTTP/1.0 200")
+    }
+
+    func stop() {
+        guard let process else { return }
+        self.process = nil
+        if process.isRunning {
+            let pid = process.processIdentifier
+            process.terminate()
+            let deadline = Date().addingTimeInterval(1.5)
+            while process.isRunning && Date() < deadline {
+                usleep(20_000)
+            }
+            if process.isRunning {
+                kill(pid, SIGKILL)
+            }
+            process.waitUntilExit()
+        }
+    }
+}
+
+extension Notification.Name {
+    static let zfServerFailedToStart = Notification.Name("zfServerFailedToStart")
+}
+
+// MARK: - Application delegate
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    private var window: NSWindow!
+    private var webView: WKWebView!
+    private var server = ZfServerProcess()
+    private var booted = false
+
+    // MARK: Lifecycle
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        buildMenu()
+        buildWindow()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onServerFailed(_:)),
+            name: .zfServerFailedToStart,
+            object: nil
+        )
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+
+        guard let resources = Bundle.main.resourceURL else {
+            showStartupFailure("Bundle resources directory is missing.")
+            return
+        }
+        server.start(resources: resources)
+        guard server.process != nil else { return }
+        server.waitUntilHealthy { [weak self] healthy in
+            guard let self else { return }
+            if healthy, let base = self.server.baseURL {
+                self.booted = true
+                var request = URLRequest(url: base)
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                self.webView.load(request)
+            } else {
+                self.showStartupFailure(
+                    "zf-server did not become healthy within 6 seconds.\nLog: \(self.server.logURL?.path ?? "unavailable")"
+                )
+            }
+        }
+    }
+
+    @objc private func onServerFailed(_ note: Notification) {
+        let message = (note.object as? String) ?? "zf-server could not be started."
+        showStartupFailure(message)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        server.stop()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
+    // MARK: Window + WebView
+
+    private func buildWindow() {
+        let config = WKWebViewConfiguration()
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        config.websiteDataStore = .default()
+
+        let frame = NSRect(x: 0, y: 301, width: 1280, height: 860)
+        window = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "ZenForge"
+        window.minSize = NSSize(width: 860, height: 600)
+        window.center()
+        window.setFrameAutosaveName("ZenForgeMainWindow")
+        window.delegate = self
+        window.isReleasedWhenClosed = true
+        window.collectionBehavior = [.fullScreenPrimary]
+
+        webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsMagnification = false
+        webView.autoresizingMask = [.width, .height]
+
+        window.contentView?.addSubview(webView)
+    }
+
+    private func showStartupFailure(_ message: String) {
+        // Show the alert without tearing down the call stack first.
+        DispatchQueue.main.async { [weak self] in
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "ZenForge couldn't start"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            _ = self?.window
+            alert.runModal()
+            NSApp.terminate(nil)
+        }
+    }
+
+    // MARK: Menu bar
+
+    private func buildMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appItem.submenu = appMenu
+        appMenu.addItem(withTitle: "About ZenForge", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide ZenForge", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit ZenForge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        NSApp.mainMenu = mainMenu
+
+        // Edit menu — required for native text editing & copy/paste in WKWebView.
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editItem.submenu = editMenu
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let emoji = editMenu.addItem(withTitle: "Emoji & Symbols", action: #selector(NSApplication.orderFrontCharacterPalette(_:)), keyEquivalent: "")
+        emoji.keyEquivalentModifierMask = [.command, .control]
+
+        // View menu
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "View")
+        viewItem.submenu = viewMenu
+        let reload = viewMenu.addItem(withTitle: "Reload", action: #selector(reloadPage(_:)), keyEquivalent: "r")
+        reload.target = self
+        viewMenu.addItem(.separator())
+        let actual = viewMenu.addItem(withTitle: "Actual Size", action: #selector(actualSize(_:)), keyEquivalent: "0")
+        actual.target = self
+        let zoomIn = viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomInPage(_:)), keyEquivalent: "+")
+        zoomIn.target = self
+        let zoomOut = viewMenu.addItem(withTitle: "Zoom Out", action: #selector(zoomOutPage(_:)), keyEquivalent: "-")
+        zoomOut.target = self
+        viewMenu.addItem(.separator())
+        let fullScreen = viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.target = self
+
+        // Window menu
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowItem.submenu = windowMenu
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        NSApp.windowsMenu = windowMenu
+    }
+
+    @objc private func reloadPage(_ sender: Any?) {
+        guard booted else { return }
+        webView.reload()
+    }
+
+    @objc private func actualSize(_ sender: Any?) {
+        webView.pageZoom = 1.0
+    }
+
+    @objc private func zoomInPage(_ sender: Any?) {
+        webView.pageZoom = min(3.0, webView.pageZoom * 1.1)
+    }
+
+    @objc private func zoomOutPage(_ sender: Any?) {
+        webView.pageZoom = max(0.5, webView.pageZoom / 1.1)
+    }
+
+    @objc private func toggleFullScreen(_ sender: Any?) {
+        window.toggleFullScreen(sender)
+    }
+
+    // MARK: WKNavigationDelegate
+
+    private func isLocal(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if navigationAction.targetFrame?.isMainFrame == true, !isLocal(url) {
+            if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain,
+           nsError.code == NSURLErrorCannotConnectToHost,
+           let base = server.baseURL, booted {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.webView.load(URLRequest(url: base))
+            }
+        }
+    }
+
+    // MARK: WKUIDelegate
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "ZenForge"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window, completionHandler: { _ in completionHandler() })
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Confirm"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window, completionHandler: { response in
+            completionHandler(response == .alertFirstButtonReturn)
+        })
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.canChooseFiles = true
+        panel.beginSheetModal(for: window) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+}
+
+// MARK: - Entry point
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
