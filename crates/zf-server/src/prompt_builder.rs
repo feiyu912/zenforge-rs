@@ -1,0 +1,336 @@
+//! Dynamic per-run system prompt assembly.
+//!
+//! A run's system prompt is rebuilt from live inputs whenever a new run
+//! starts: the current policy, the workspace-root instruction files
+//! (`AGENTS.md` / `CLAUDE.md`) and the user- and project-scoped memory digest.
+//! Nothing here is frozen at boot, so saving a memory or editing a workspace
+//! instruction file changes the next run's prompt without a restart.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use zf_memory::{Entry, FileStore, Scope, Store};
+use zf_runtime::SystemPromptProvider;
+
+use crate::runtime_config::{MemoryPolicy, RuntimeConfigManager};
+
+/// Cap for a single instruction file (or the merged instruction block).
+pub const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
+/// Cap for the scoped memory digest appended to the prompt.
+pub const MAX_MEMORY_DIGEST_BYTES: usize = 4 * 1024;
+
+/// Base persona: a concise, general engineering assistant. Deliberately says
+/// nothing about memory; the policy block owns that.
+pub const BASE_PROMPT: &str = "You are a careful, concise software engineering assistant. \
+Work inside the current workspace, follow its instructions, verify changes with tests or \
+builds, and explain what you changed. Prefer doing the work over asking questions unless a \
+decision is genuinely ambiguous.";
+
+/// Sources the prompt builder reads on every run.
+pub struct PromptSources {
+    pub data_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub runtime_config: Option<RuntimeConfigManager>,
+    pub memories: Arc<FileStore>,
+}
+
+impl PromptSources {
+    pub fn new(
+        data_dir: impl Into<PathBuf>,
+        workspace_root: impl Into<PathBuf>,
+        memories: Arc<FileStore>,
+    ) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            workspace_root: workspace_root.into(),
+            runtime_config: None,
+            memories,
+        }
+    }
+
+    pub fn with_runtime_config(mut self, manager: RuntimeConfigManager) -> Self {
+        self.runtime_config = Some(manager);
+        self
+    }
+
+    /// The live memory policy (`ExplicitOnly` when unmanaged).
+    pub fn policy(&self) -> MemoryPolicy {
+        self.runtime_config
+            .as_ref()
+            .map(|manager| manager.snapshot().memory_policy)
+            .unwrap_or_default()
+    }
+
+    /// The live workspace root, preferring the runtime config when present.
+    pub fn workspace(&self) -> PathBuf {
+        if let Some(manager) = &self.runtime_config {
+            let root = manager.snapshot().workspace_root;
+            if !root.trim().is_empty() {
+                return PathBuf::from(root);
+            }
+        }
+        self.workspace_root.clone()
+    }
+}
+
+/// Builds a [`SystemPromptProvider`] that assembles a fresh prompt for every
+/// new run from `sources`.
+pub fn provider(sources: PromptSources) -> SystemPromptProvider {
+    let sources = Arc::new(sources);
+    Arc::new(move || {
+        let sources = Arc::clone(&sources);
+        Box::pin(async move { build(&sources).await })
+    })
+}
+
+/// Assembles one system prompt from the live sources.
+pub async fn build(sources: &PromptSources) -> String {
+    let workspace = sources.workspace();
+    let policy = sources.policy();
+    let mut sections: Vec<String> = vec![BASE_PROMPT.to_string()];
+
+    let instructions = load_instructions(&sources.data_dir, &workspace);
+    if !instructions.trim().is_empty() {
+        sections.push(instructions);
+    }
+
+    sections.push(policy_instructions(policy));
+
+    if policy != MemoryPolicy::Off {
+        let digest = memory_digest(&sources.memories, &workspace).await;
+        if !digest.trim().is_empty() {
+            sections.push(digest);
+        }
+    }
+
+    sections
+        .into_iter()
+        .filter(|section| !section.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Reads the instruction files visible to a run: `<data_dir>/AGENTS.md` (the
+/// user-global layer) and the workspace's `AGENTS.md` or `CLAUDE.md` (the
+/// project layer). Each file is capped at [`MAX_INSTRUCTION_BYTES`].
+///
+/// Later sections (project) take precedence over earlier (global). Missing
+/// files are skipped silently.
+pub fn load_instructions(data_dir: &Path, workspace: &Path) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    if let Some(content) = read_capped(&data_dir.join("AGENTS.md")) {
+        blocks.push(format!(
+            "# User instructions ({})\n\n{}",
+            data_dir.join("AGENTS.md").display(),
+            content.trim()
+        ));
+    }
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let candidate = workspace.join(name);
+        if let Some(content) = read_capped(&candidate) {
+            blocks.push(format!(
+                "# Workspace instructions ({})\n\n{}\n\
+                 More specific workspace instructions take precedence over broader ones. \
+                 They do not override system, developer, or direct user instructions.",
+                candidate.display(),
+                content.trim()
+            ));
+            // First existing workspace file wins, mirroring Codex discovery.
+            break;
+        }
+    }
+    blocks.join("\n\n")
+}
+
+/// Reads one file capped at [`MAX_INSTRUCTION_BYTES`] on a UTF-8 boundary.
+fn read_capped(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(truncate_bytes(&text, MAX_INSTRUCTION_BYTES))
+}
+
+/// Truncates `text` to at most `max` bytes without splitting a char.
+fn truncate_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated]", &text[..end])
+}
+
+/// Renders the strict memory-policy instructions for the model.
+pub fn policy_instructions(policy: MemoryPolicy) -> String {
+    match policy {
+        MemoryPolicy::ExplicitOnly => "# Long-term memory\n\n\
+            Long-term memory is in explicit-only mode. ONLY call `save_memory` when the user \
+            explicitly asks you to remember or save something for future conversations. NEVER \
+            save casual chat, one-off numbers, or temporary test inputs. NEVER call \
+            `search_memory` when the answer is already in the current conversation or the \
+            injected memory digest. Use `forget_memory` only when the user asks to forget \
+            something or corrects a stale memory."
+            .to_string(),
+        MemoryPolicy::Auto => "# Long-term memory\n\n\
+            You may call `save_memory` for genuinely durable user preferences or architectural \
+            decisions that will still be true in later conversations. Do NOT save ephemeral \
+            chat, one-off numbers, or temporary test inputs. Do NOT call `search_memory` for \
+            facts already in the current conversation or the injected memory digest. Use \
+            `forget_memory` when the user asks to forget something."
+            .to_string(),
+        MemoryPolicy::Off => "# Long-term memory\n\n\
+            Long-term memory is disabled in settings. Do not call `save_memory`, \
+            `search_memory`, or `forget_memory`."
+            .to_string(),
+    }
+}
+
+/// Renders a compact, token-budgeted digest of user- and workspace-scoped
+/// memories, newest last.
+async fn memory_digest(memories: &Arc<FileStore>, workspace: &Path) -> String {
+    let workspace_str = workspace.to_string_lossy().into_owned();
+    let mut entries: Vec<Entry> = memories.list(Scope::User, "").await.unwrap_or_default();
+    if !workspace_str.is_empty()
+        && let Ok(project_entries) = memories.list(Scope::Project, &workspace_str).await
+    {
+        entries.extend(
+            project_entries
+                .into_iter()
+                .filter(|entry| entry.scope == Scope::Project),
+        );
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Memory digest\n\nSaved facts from previous conversations (already in your context; \
+         do not repeat search calls for them):",
+    );
+    for entry in &entries {
+        let tag = match entry.scope {
+            Scope::User => "user",
+            Scope::Project => "project",
+        };
+        let bullet = format!("\n- [{}] {}", tag, zf_memory::single_line(&entry.text));
+        if out.len() + bullet.len() > MAX_MEMORY_DIGEST_BYTES {
+            out.push_str("\n- [more memories omitted]");
+            break;
+        }
+        out.push_str(&bullet);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_config::RuntimeConfig;
+
+    fn manager(dir: &Path, workspace: &Path, policy: MemoryPolicy) -> RuntimeConfigManager {
+        let mut config = RuntimeConfig::new(workspace);
+        config.memory_policy = policy;
+        RuntimeConfigManager::new(config, dir)
+    }
+
+    #[tokio::test]
+    async fn prompt_reflects_new_memories_and_workspace_instructions_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        let runtime = manager(&data_dir, &workspace, MemoryPolicy::ExplicitOnly);
+        let sources = Arc::new(
+            PromptSources::new(&data_dir, &workspace, Arc::clone(&memories))
+                .with_runtime_config(runtime),
+        );
+
+        let first = build(&sources).await;
+        assert!(first.contains(BASE_PROMPT), "{first}");
+        assert!(first.contains("explicit-only mode"), "{first}");
+        assert!(first.contains("NEVER save casual chat"), "{first}");
+        assert!(!first.contains("Memory digest"), "{first}");
+
+        // Save a memory and write workspace instructions AFTER the first build.
+        memories
+            .save_deduped(Entry::new(Scope::User, "Prefer terse replies"))
+            .await
+            .unwrap();
+        memories
+            .save_deduped(Entry {
+                scope: Scope::Project,
+                project: workspace.to_string_lossy().into_owned(),
+                ..Entry::new(Scope::Project, "Run cargo test offline")
+            })
+            .await
+            .unwrap();
+        memories
+            .save_deduped(Entry {
+                scope: Scope::Project,
+                project: "/other/workspace".to_string(),
+                ..Entry::new(Scope::Project, "Other workspace secret")
+            })
+            .await
+            .unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "Always run clippy.").unwrap();
+        std::fs::write(data_dir.join("AGENTS.md"), "User-global rule.").unwrap();
+
+        // Rebuilding the prompt picks up both without restarting anything.
+        let second = build(&sources).await;
+        assert!(second.contains("Prefer terse replies"), "{second}");
+        assert!(second.contains("Run cargo test offline"), "{second}");
+        assert!(!second.contains("Other workspace secret"), "{second}");
+        assert!(second.contains("Always run clippy."), "{second}");
+        assert!(second.contains("User-global rule."), "{second}");
+        assert!(second.contains("[user]"), "{second}");
+        assert!(second.contains("[project]"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn off_policy_omits_memory_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        memories
+            .save_deduped(Entry::new(Scope::User, "Prefer terse replies"))
+            .await
+            .unwrap();
+        let runtime = manager(&data_dir, &workspace, MemoryPolicy::Off);
+        let sources =
+            PromptSources::new(&data_dir, &workspace, memories).with_runtime_config(runtime);
+
+        let prompt = build(&sources).await;
+        assert!(prompt.contains("disabled in settings"), "{prompt}");
+        assert!(!prompt.contains("Memory digest"), "{prompt}");
+        assert!(!prompt.contains("Prefer terse replies"), "{prompt}");
+    }
+
+    #[test]
+    fn instruction_files_are_capped_and_claude_md_is_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("CLAUDE.md"),
+            "x".repeat(MAX_INSTRUCTION_BYTES + 100),
+        )
+        .unwrap();
+        let rendered = load_instructions(dir.path(), &workspace);
+        assert!(rendered.contains("CLAUDE.md"), "{rendered}");
+        assert!(rendered.contains("[truncated]"), "{rendered}");
+        assert!(
+            rendered.len() < MAX_INSTRUCTION_BYTES + 300,
+            "{}",
+            rendered.len()
+        );
+    }
+}

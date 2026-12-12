@@ -52,6 +52,7 @@ pub mod cycling_model;
 pub mod mcp_api;
 pub mod memory_tools;
 pub mod model_config;
+pub mod prompt_builder;
 mod qr;
 pub mod runtime_config;
 pub mod sessions;
@@ -67,7 +68,9 @@ pub use model_config::{
     ModelConfig, ModelConfigManager, ModelProfile, OPENCODE_BASE_URL, OPENCODE_MODEL, ProviderKind,
     ReasoningEffort, StoredConfig,
 };
-pub use runtime_config::{ApprovalMode, RuntimeConfig, RuntimeConfigManager, SandboxMode};
+pub use runtime_config::{
+    ApprovalMode, MemoryPolicy, RuntimeConfig, RuntimeConfigManager, SandboxMode,
+};
 pub use web_config::WebConfigManager;
 
 /// How often the SSE endpoint checks `events.jsonl` for newly appended bytes.
@@ -391,6 +394,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/goals/{goal_id}", get(get_goal))
         .route("/schedules", get(list_schedules).post(create_schedule))
         .route("/memories", get(list_memories).post(create_memory))
+        .route(
+            "/memories/{memory_id}",
+            axum::routing::delete(delete_memory),
+        )
         .route(
             "/config/model",
             get(model_config::get_config).post(model_config::set_config),
@@ -1239,6 +1246,8 @@ struct ListMemoriesParams {
 /// case-insensitive substring of `query`.
 ///
 /// `?scope=project&project=<name>&query=<text>`; the scope defaults to `user`.
+/// `?scope=all` returns every user memory plus every project memory (scoped
+/// to `project` when given, or to the current workspace root otherwise).
 async fn list_memories(
     State(state): State<AppState>,
     Query(params): Query<ListMemoriesParams>,
@@ -1250,38 +1259,102 @@ async fn list_memories(
         )
             .into_response();
     };
-    let scope = match zf_memory::parse_scope(&params.scope) {
-        Ok(scope) => scope,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": error.to_string() })),
-            )
-                .into_response();
+    let entries = if params.scope.trim().eq_ignore_ascii_case("all") {
+        let project = if params.project.trim().is_empty() {
+            state.current_workspace().unwrap_or_default()
+        } else {
+            params.project.clone()
+        };
+        let mut all = match memories.list(zf_memory::Scope::User, "").await {
+            Ok(entries) => entries,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": error.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        let mut projects = match memories.list(zf_memory::Scope::Project, &project).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": error.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        projects.retain(|entry| entry.scope == zf_memory::Scope::Project);
+        all.extend(projects);
+        all
+    } else {
+        let scope = match zf_memory::parse_scope(&params.scope) {
+            Ok(scope) => scope,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": error.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        match memories.list(scope, &params.project).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": error.to_string() })),
+                )
+                    .into_response();
+            }
         }
     };
-    match memories.list(scope, &params.project).await {
-        Ok(entries) => {
-            let needle = params
-                .query
-                .as_deref()
-                .map(|query| query.trim().to_lowercase())
-                .filter(|query| !query.is_empty());
-            let filtered: Vec<zf_memory::Entry> = match needle {
-                None => entries,
-                Some(needle) => entries
-                    .into_iter()
-                    .filter(|entry| {
-                        entry.text.to_lowercase().contains(&needle)
-                            || entry
-                                .tags
-                                .iter()
-                                .any(|tag| tag.to_lowercase().contains(&needle))
-                    })
-                    .collect(),
-            };
-            Json(serde_json::json!({ "memories": filtered })).into_response()
-        }
+    let needle = params
+        .query
+        .as_deref()
+        .map(|query| query.trim().to_lowercase())
+        .filter(|query| !query.is_empty());
+    let filtered: Vec<zf_memory::Entry> = match needle {
+        None => entries,
+        Some(needle) => entries
+            .into_iter()
+            .filter(|entry| {
+                entry.text.to_lowercase().contains(&needle)
+                    || entry
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&needle))
+            })
+            .collect(),
+    };
+    Json(serde_json::json!({ "memories": filtered })).into_response()
+}
+
+/// `DELETE /memories/{id}`: removes one stored memory and refreshes the
+/// summary. `200 { "deleted": true, "id": ... }` or `404` when absent.
+async fn delete_memory(
+    State(state): State<AppState>,
+    UrlPath(memory_id): UrlPath<String>,
+) -> Response {
+    let Some(memories) = state.memories.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "memories are not configured" })),
+        )
+            .into_response();
+    };
+    match memories.delete(&memory_id).await {
+        Ok(true) => Json(serde_json::json!({
+            "deleted": true,
+            "id": memory_id,
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown memory `{memory_id}`") })),
+        )
+            .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": error.to_string() })),
@@ -1339,11 +1412,14 @@ async fn create_memory(
         project: body.project,
         ..zf_memory::Entry::new(scope, body.text)
     };
-    match memories.append(vec![entry.clone()]).await {
-        Ok(0) => Json(serde_json::json!({ "memory": entry, "inserted": false })).into_response(),
-        Ok(_) => (
+    match memories.save_deduped(entry.clone()).await {
+        Ok((id, false)) => {
+            Json(serde_json::json!({ "memory": entry, "id": id, "inserted": false }))
+                .into_response()
+        }
+        Ok((id, true)) => (
             StatusCode::CREATED,
-            Json(serde_json::json!({ "memory": entry })),
+            Json(serde_json::json!({ "memory": entry, "id": id })),
         )
             .into_response(),
         Err(error) => (

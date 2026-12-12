@@ -27,4 +27,6 @@ pub trait Store: Send + Sync {
     async fn list(&self, scope: Scope, project: &str) -> Result<Vec<Entry>>;
     /// Returns the text injected into a run's instructions.
     async fn summary(&self, project: &str) -> Result<String>;
+    /// Removes the entry with `id`, returning whether one existed.
+    async fn delete(&self, id: &str) -> Result<bool>;
 }

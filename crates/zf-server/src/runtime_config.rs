@@ -42,6 +42,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "todo",
     "save_memory",
     "search_memory",
+    "forget_memory",
 ];
 
 /// How much the shell tool is confined to.
@@ -110,12 +111,53 @@ impl ApprovalMode {
     }
 }
 
+/// How freely the agent may save long-term memories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPolicy {
+    /// Only save when the user explicitly asks to remember something, and
+    /// never search when the answer is already in context (default).
+    #[default]
+    ExplicitOnly,
+    /// Allow saving genuinely durable user preferences or architectural
+    /// decisions, still forbidding ephemeral chat.
+    Auto,
+    /// Memory is disabled: tools refuse and no digest is injected.
+    Off,
+}
+
+impl MemoryPolicy {
+    /// Parses the wire/storage name; `None` for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "explicit_only" => Some(Self::ExplicitOnly),
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitOnly => "explicit_only",
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+}
+
+fn default_memory_policy() -> MemoryPolicy {
+    MemoryPolicy::default()
+}
+
 /// Persisted runtime configuration document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub workspace_root: String,
     pub sandbox_mode: SandboxMode,
     pub approval_mode: ApprovalMode,
+    #[serde(default = "default_memory_policy")]
+    pub memory_policy: MemoryPolicy,
 }
 
 impl RuntimeConfig {
@@ -125,6 +167,7 @@ impl RuntimeConfig {
             workspace_root: workspace_root.into().to_string_lossy().into_owned(),
             sandbox_mode: SandboxMode::default(),
             approval_mode: ApprovalMode::default(),
+            memory_policy: MemoryPolicy::default(),
         }
     }
 }
@@ -198,11 +241,17 @@ impl RuntimeConfigManager {
                 .ok_or_else(|| format!("unknown approval_mode `{value}`"))?,
             None => previous.approval_mode,
         };
+        let memory_policy = match update.memory_policy.as_deref() {
+            Some(value) => MemoryPolicy::parse(value)
+                .ok_or_else(|| format!("unknown memory_policy `{value}`"))?,
+            None => previous.memory_policy,
+        };
 
         let next = RuntimeConfig {
             workspace_root,
             sandbox_mode,
             approval_mode,
+            memory_policy,
         };
         self.persist(&next).await?;
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
@@ -270,6 +319,8 @@ pub struct RuntimeConfigUpdate {
     pub sandbox_mode: Option<String>,
     #[serde(default)]
     pub approval_mode: Option<String>,
+    #[serde(default)]
+    pub memory_policy: Option<String>,
 }
 
 /// Current git branch of `workspace_root`, or `None` when it is not a git
@@ -807,6 +858,14 @@ mod tests {
         assert_eq!(ApprovalMode::parse("auto"), Some(ApprovalMode::Auto));
         assert_eq!(ApprovalMode::parse("deny_all"), Some(ApprovalMode::DenyAll));
         assert_eq!(ApprovalMode::parse("maybe"), None);
+        assert_eq!(
+            MemoryPolicy::parse("explicit_only"),
+            Some(MemoryPolicy::ExplicitOnly)
+        );
+        assert_eq!(MemoryPolicy::parse("AUTO"), Some(MemoryPolicy::Auto));
+        assert_eq!(MemoryPolicy::parse("off"), Some(MemoryPolicy::Off));
+        assert_eq!(MemoryPolicy::parse("sometimes"), None);
+        assert_eq!(MemoryPolicy::default(), MemoryPolicy::ExplicitOnly);
     }
 
     #[test]
@@ -817,6 +876,7 @@ mod tests {
                 workspace_root: dir.path().display().to_string(),
                 sandbox_mode: SandboxMode::ReadOnly,
                 approval_mode: ApprovalMode::Ask,
+                memory_policy: MemoryPolicy::ExplicitOnly,
             },
             dir.path(),
         );

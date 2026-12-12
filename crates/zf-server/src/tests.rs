@@ -859,6 +859,102 @@ async fn memory_endpoints_report_404_without_a_store() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn memory_endpoints_scope_all_delete_and_dedupe() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let base = demo_state(dir.path());
+    let memories = Arc::new(zf_memory::FileStore::new(dir.path().join("memories")));
+    let runtime =
+        crate::RuntimeConfigManager::new(crate::RuntimeConfig::new(&workspace), dir.path());
+    let app = build_router(
+        base.with_memories(Arc::clone(&memories))
+            .with_runtime_config(runtime),
+    );
+
+    // One user memory and one project memory (scoped to the workspace) are
+    // both returned by ?scope=all.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/memories",
+            serde_json::json!({ "text": "Always run tests offline", "scope": "user" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let user_created = response_json(response).await;
+    let user_id = user_created["id"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/memories",
+            serde_json::json!({
+                "text": "Project uses rustls",
+                "scope": "project",
+                "project": workspace.to_string_lossy(),
+                "tags": ["net"]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // Re-posting the same user text is an update, not a duplicate.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/memories",
+            serde_json::json!({ "text": "always   run tests offline", "scope": "user" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let dup = response_json(response).await;
+    assert_eq!(dup["inserted"], false);
+    assert_eq!(dup["id"], user_id.as_str());
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/memories?scope=all"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let all = response_json(response).await;
+    let entries = all["memories"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{all}");
+    let scopes: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["scope"].as_str().unwrap())
+        .collect();
+    assert!(
+        scopes.contains(&"user") && scopes.contains(&"project"),
+        "{scopes:?}"
+    );
+
+    // Delete removes the memory; deleting again reports 404.
+    let del_request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/memories/{user_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(del_request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let deleted = response_json(response).await;
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["id"], user_id.as_str());
+
+    let del_again = Request::builder()
+        .method("DELETE")
+        .uri(format!("/memories/{user_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(del_again).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 /// Parses every SSE data frame of `body` into (id, event name, EventRecord).
 ///
 /// The endpoint emits one `id:` line, one `event:` line and one `data:` line
@@ -2070,6 +2166,51 @@ async fn runtime_config_get_and_post_persists_and_validates() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn runtime_config_memory_policy_defaults_updates_and_validates() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(runtime_state(dir.path()));
+
+    let initial = response_json(
+        app.clone()
+            .oneshot(get_request("/config/runtime"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(initial["memory_policy"], "explicit_only");
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({ "memory_policy": "auto" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await["memory_policy"], "auto");
+
+    let saved = crate::RuntimeConfigManager::load(dir.path())
+        .unwrap()
+        .expect("runtime config persisted");
+    assert_eq!(saved.memory_policy, crate::MemoryPolicy::Auto);
+
+    // Unknown memory policy values are rejected without overwriting.
+    let response = app
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({ "memory_policy": "always" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let still = crate::RuntimeConfigManager::load(dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.memory_policy, crate::MemoryPolicy::Auto);
 }
 
 #[tokio::test]

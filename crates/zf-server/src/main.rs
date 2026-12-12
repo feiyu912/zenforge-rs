@@ -560,6 +560,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
             } else {
                 zf_server::ApprovalMode::Ask
             },
+            memory_policy: zf_server::MemoryPolicy::default(),
         },
     };
     let runtime_config_manager = RuntimeConfigManager::new(runtime_config, &args.data_dir);
@@ -583,18 +584,25 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     }
 
     // Every server-driven run gets the planner's `todo` tool and durable
-    // cross-conversation memory tools (`save_memory` / `search_memory`).
+    // cross-conversation memory tools (`save_memory` / `search_memory` /
+    // `forget_memory`), all sharing the live policy and workspace defaults.
     let memories = Arc::new(zf_memory::FileStore::new(args.data_dir.join("memories")));
+    let memory_ctx = zf_server::memory_tools::MemoryToolContext::new(Arc::clone(&memories))
+        .with_runtime_config(runtime_config_manager.clone())
+        .with_default_project(workspace.to_string_lossy().into_owned());
     tools.register(Arc::new(zf_planner::TodoTool::new(
         zf_core::RunId::new().0,
         Arc::new(zf_planner::MemoryManager::default()),
     )));
-    tools.register(Arc::new(zf_server::memory_tools::SaveMemoryTool::new(
-        Arc::clone(&memories),
-    )));
-    tools.register(Arc::new(zf_server::memory_tools::SearchMemoryTool::new(
-        Arc::clone(&memories),
-    )));
+    tools.register(Arc::new(
+        zf_server::memory_tools::SaveMemoryTool::with_context(memory_ctx.clone()),
+    ));
+    tools.register(Arc::new(
+        zf_server::memory_tools::SearchMemoryTool::with_context(memory_ctx.clone()),
+    ));
+    tools.register(Arc::new(
+        zf_server::memory_tools::ForgetMemoryTool::with_context(memory_ctx),
+    ));
 
     // Every MCP server's binary tool output (browser screenshots included)
     // persists here instead of flooding the model context with base64.
@@ -674,26 +682,47 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     if args.streaming {
         runner = runner.with_streaming(true);
     }
-    let mut system_sections: Vec<String> = vec![
-        "You are a helpful agent with durable cross-conversation memory. \
-         Use `save_memory` whenever the user asks you to remember a preference, fact, or decision, \
-         and use `search_memory` to recall previously saved memories across conversations."
-            .to_string(),
-    ];
-    if let Ok(summary) = zf_memory::Store::summary(memories.as_ref(), "").await
-        && !summary.trim().is_empty()
-    {
-        system_sections.push(summary);
-    }
-    if let Some(dir) = &args.skills {
-        match zf_skills::load_system_prompt(dir)
+    let skills_prompt = match &args.skills {
+        Some(dir) => match zf_skills::load_system_prompt(dir)
             .map_err(|error| std::io::Error::other(format!("load skills: {error}")))?
         {
-            Some(prompt) => system_sections.push(prompt),
-            None => eprintln!("--skills {}: no skills found", dir.display()),
+            Some(prompt) => Some(prompt),
+            None => {
+                eprintln!("--skills {}: no skills found", dir.display());
+                None
+            }
+        },
+        None => None,
+    };
+    // The system prompt is rebuilt at the start of every new run so newly
+    // saved memories, edited AGENTS.md / CLAUDE.md files and policy changes
+    // take effect without restarting the server.
+    let prompt_sources = zf_server::prompt_builder::PromptSources::new(
+        &args.data_dir,
+        workspace,
+        Arc::clone(&memories),
+    )
+    .with_runtime_config(runtime_config_manager.clone());
+    let provider = zf_server::prompt_builder::provider(prompt_sources);
+    let provider: zf_runtime::SystemPromptProvider = match skills_prompt {
+        Some(skills) => {
+            let dynamic = Arc::clone(&provider);
+            Arc::new(move || {
+                let dynamic = Arc::clone(&dynamic);
+                let skills = skills.clone();
+                Box::pin(async move {
+                    let mut prompt = dynamic().await;
+                    if !prompt.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(&skills);
+                    prompt
+                })
+            })
         }
-    }
-    runner = runner.with_system_prompt(system_sections.join("\n\n"));
+        None => provider,
+    };
+    runner = runner.with_system_prompt_provider(provider);
 
     let goals: Arc<dyn zf_goals::GoalStore> = Arc::new(
         zf_goals::JsonlGoalStore::open(args.data_dir.join("goals.jsonl"))
