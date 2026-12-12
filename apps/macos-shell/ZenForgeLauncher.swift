@@ -104,6 +104,7 @@ final class ZfServerProcess {
 
         let proc = Process()
         proc.executableURL = binURL
+        proc.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         proc.arguments = [
             "--addr", "127.0.0.1:\(port)",
             "--ui-dir", uiURL.path,

@@ -161,18 +161,29 @@ export function App() {
       if (finishingRef.current) return;
       finishingRef.current = true;
       try {
-        await loadHistory(runId);
-        await refreshRuns();
+        let nextHistory: HistoryEvent | null = null;
+        try {
+          nextHistory = await api.runHistory(runId);
+        } catch {
+          nextHistory = null;
+        }
         if (activeRunIdRef.current === runId) {
+          if (nextHistory) {
+            setHistory(nextHistory);
+            if (typeof nextHistory.last_seq === 'number') {
+              lastSeqRef.current = nextHistory.last_seq;
+            }
+          }
           setLiveState(emptyLiveState(runId));
           setStreamingRunId(null);
           wsRef.current?.unsubscribeRun();
         }
+        void refreshRuns();
       } finally {
         finishingRef.current = false;
       }
     },
-    [loadHistory, refreshRuns],
+    [refreshRuns],
   );
 
   const handlerRef = useRef<(frame: WsMuxFrame) => void>(() => {});
