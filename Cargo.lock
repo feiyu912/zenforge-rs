@@ -2744,6 +2744,7 @@ dependencies = [
  "tower",
  "uuid",
  "zf-approval",
+ "zf-compaction",
  "zf-core",
  "zf-goals",
  "zf-jobs",

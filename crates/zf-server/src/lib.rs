@@ -383,6 +383,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs", post(create_run).get(sessions::list))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/history", get(sessions::history))
+        .route("/runs/{run_id}/compact", post(sessions::compact))
         .route("/runs/{run_id}/messages", post(continue_run_endpoint))
         .route("/runs/{run_id}/events", get(run_events))
         .route("/runs/{run_id}/cancel", post(cancel_run))

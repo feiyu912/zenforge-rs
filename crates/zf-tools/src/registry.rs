@@ -26,6 +26,20 @@ impl ToolRegistry {
         names.sort_unstable();
         names
     }
+
+    /// Every registered tool as protocol definitions for the model, sorted
+    /// by name so serialized schemas are stable across runs.
+    pub fn specs(&self) -> Vec<zf_core::ToolSpec> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| self.tools.get(name))
+            .map(|tool| zf_core::ToolSpec {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters_schema(),
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
