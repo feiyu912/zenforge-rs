@@ -1,3 +1,5 @@
+> 📚 **学习指南总目录**：[docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md) — 四章架构 · 工具 · 记忆 · Benchmark 路线图
+
 # zenforge-rs
 
 Rust 重写版 ZenForge agent runtime（学习工程，Rust 原生重新设计）。
