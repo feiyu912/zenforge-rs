@@ -537,6 +537,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   <div class="modal-tabs">
     <button class="modal-tab active" data-mtab="models">Models</button>
     <button class="modal-tab" data-mtab="workspace">Workspace &amp; Sandbox</button>
+    <button class="modal-tab" data-mtab="web">Web Search</button>
   </div>
   <div class="modal-body">
     <div class="tab-pane active" id="pane-models">
@@ -596,6 +597,35 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <button class="btn primary" id="rtSave">Save Runtime Config</button>
       </div>
     </div>
+    <div class="tab-pane" id="pane-web">
+      <label>SearXNG URL
+        <input class="field" id="wsSearxng" placeholder="https://searx.example (self-hosted, free)" />
+      </label>
+      <div class="hint">Self-hosted SearXNG is tried first. When empty the router falls back to DuckDuckGo HTML then Wikipedia.</div>
+      <label>Exa API Key
+        <input class="field" id="wsExa" type="password" placeholder="exa key — blank keeps existing" />
+      </label>
+      <label>Tavily API Key
+        <input class="field" id="wsTavily" type="password" placeholder="tavily key — blank keeps existing" />
+      </label>
+      <label>Brave API Key
+        <input class="field" id="wsBrave" type="password" placeholder="brave key — blank keeps existing" />
+      </label>
+      <label style="flex-direction:row; align-items:center; gap:8px">
+        <input type="checkbox" id="wsJina" />
+        <span>Jina Reader fallback (L2) for short JS-shell pages</span>
+      </label>
+      <label style="flex-direction:row; align-items:center; gap:8px">
+        <input type="checkbox" id="wsRrf" />
+        <span>Merge providers in parallel with Reciprocal Rank Fusion (RRF)</span>
+      </label>
+      <div class="hint" id="wsKeyState">Loading key state...</div>
+      <div class="btn-row">
+        <button class="btn primary" id="wsSave">Save Web Config</button>
+        <button class="btn" id="wsTest">Test Search</button>
+      </div>
+      <div class="muted" id="wsTestResult"></div>
+    </div>
   </div>
   <div class="modal-foot">
     <span class="muted" id="cfgStatus">Loading...</span>
@@ -626,6 +656,7 @@ let sse = null;
 let approvalsCache = [];
 let modelDoc = null;
 let runtimeCfg = null;
+let webCfg = null;
 // Running session token totals (cumulative across the active conversation).
 let sessionUsage = { input: 0, output: 0, cached: 0, context: 0 };
 const CONTEXT_WINDOW = 128000;
@@ -1402,6 +1433,76 @@ async function saveRuntimeConfig() {
   }
 }
 
+// ---- web retrieval config -----------------------------------------------
+async function loadWebConfig() {
+  try {
+    const cfg = await api('/config/web');
+    webCfg = cfg;
+    $('wsSearxng').value = cfg.searxng_url || '';
+    $('wsJina').checked = !!cfg.jina_fallback;
+    $('wsRrf').checked = !!cfg.rrf_merge;
+    $('wsExa').placeholder = cfg.exa_api_key_set ? 'key set — blank keeps it' : 'enter key';
+    $('wsTavily').placeholder = cfg.tavily_api_key_set ? 'key set — blank keeps it' : 'enter key';
+    $('wsBrave').placeholder = cfg.brave_api_key_set ? 'key set — blank keeps it' : 'enter key';
+    const set = (v, label) => `${label}: ${v ? 'set' : 'not set'}`;
+    $('wsKeyState').textContent = [
+      set(cfg.exa_api_key_set, 'Exa'),
+      set(cfg.tavily_api_key_set, 'Tavily'),
+      set(cfg.brave_api_key_set, 'Brave'),
+    ].join(' · ');
+  } catch (e) {
+    $('wsKeyState').textContent = `Web config unavailable: ${e.message}`;
+  }
+}
+
+function collectWebConfig() {
+  const body = {
+    searxng_url: $('wsSearxng').value.trim(),
+    jina_fallback: $('wsJina').checked,
+    rrf_merge: $('wsRrf').checked,
+  };
+  const exa = $('wsExa').value.trim();
+  const tavily = $('wsTavily').value.trim();
+  const brave = $('wsBrave').value.trim();
+  if (exa) body.exa_api_key = exa;
+  if (tavily) body.tavily_api_key = tavily;
+  if (brave) body.brave_api_key = brave;
+  return body;
+}
+
+async function saveWebConfig() {
+  $('cfgStatus').textContent = 'Saving web config...';
+  try {
+    const cfg = await api('/config/web', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(collectWebConfig()),
+    });
+    webCfg = cfg;
+    $('wsExa').value = ''; $('wsTavily').value = ''; $('wsBrave').value = '';
+    await loadWebConfig();
+    $('cfgStatus').textContent = 'Web config saved';
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function testWebSearch() {
+  $('wsTestResult').textContent = 'Testing search...';
+  try {
+    const res = await api('/config/web/test', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(collectWebConfig()),
+    });
+    if (res.ok) {
+      $('wsTestResult').textContent = `OK: ${res.hits} result(s) · provider: ${res.provider || (res.providers || []).join(', ') || 'none'} · ${res.latency_ms} ms`;
+    } else {
+      $('wsTestResult').textContent = `Failed after ${res.latency_ms} ms: ${res.error || 'unknown error'}`;
+    }
+  } catch (e) {
+    $('wsTestResult').textContent = `Error: ${e.message}`;
+  }
+}
+
 async function renderDrawer() {
   const body = $('drawerBody');
   try {
@@ -1575,11 +1676,13 @@ function showModalTab(tab) {
   document.querySelectorAll('.modal-tab').forEach((b) => b.classList.toggle('active', b.dataset.mtab === tab));
   $('pane-models').classList.toggle('active', tab === 'models');
   $('pane-workspace').classList.toggle('active', tab === 'workspace');
+  $('pane-web').classList.toggle('active', tab === 'web');
 }
 
 const openModal = () => {
   loadModelConfig();
   loadRuntimeConfig();
+  loadWebConfig();
   showModalTab(modalTab);
   $('settingsModal').showModal();
 };
@@ -1599,6 +1702,8 @@ $('npProvider').onchange = () => {
   if (p) { $('npBaseUrl').value = p.base_url; $('npModel').value = p.model; }
 };
 $('rtSave').onclick = saveRuntimeConfig;
+$('wsSave').onclick = saveWebConfig;
+$('wsTest').onclick = testWebSearch;
 
 $('reasoningSelect').onchange = async () => {
   const effort = $('reasoningSelect').value;
@@ -1614,6 +1719,7 @@ $('reasoningSelect').onchange = async () => {
 
 loadModelConfig();
 loadRuntimeConfig();
+loadWebConfig();
 loadRuns();
 refreshApprovals();
 renderTokenMeter();
