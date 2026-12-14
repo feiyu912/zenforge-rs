@@ -257,6 +257,101 @@ fn policy_check_prints_the_evaluation_as_json() {
 }
 
 #[test]
+fn run_with_skills_puts_the_rendered_block_in_the_model_request() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    let skill_dir = dir.path().join("skills/demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: A demo skill\n---\nFollow the demo instructions.\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .args(["run", "read hello.txt and finish", "--skills", "skills"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = latest_run_events(dir.path());
+    let request = events
+        .lines()
+        .find(|line| line.contains("\"type\":\"model_request\""))
+        .expect("a model request must be recorded");
+    assert!(request.contains("demo-skill"), "{request}");
+    assert!(
+        request.contains("Follow the demo instructions."),
+        "{request}"
+    );
+}
+
+#[test]
+fn run_with_streaming_records_a_delta_between_request_and_response() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .args(["run", "read hello.txt and finish", "--streaming"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("content: task complete"), "{stdout}");
+
+    let events = latest_run_events(dir.path());
+    let lines: Vec<&str> = events.lines().collect();
+    // The fake model answers with its whole content as one delta, so the final
+    // turn must read request, delta, response in that order.
+    let delta = lines
+        .iter()
+        .position(|line| {
+            line.contains("\"type\":\"model_delta\"") && line.contains("task complete")
+        })
+        .expect("the streamed turn must record its delta");
+    assert!(delta > 0, "a delta always follows its request");
+    assert!(
+        lines[delta - 1].contains("\"type\":\"model_request\""),
+        "delta at {delta} must follow the request: {}",
+        lines[delta - 1]
+    );
+    assert!(
+        lines[delta + 1].contains("\"type\":\"model_response\""),
+        "delta at {delta} must precede the response: {}",
+        lines[delta + 1]
+    );
+}
+
+#[test]
+fn run_help_advertises_the_wiring_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .args(["run", "--help"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in ["--skills", "--streaming", "--subagents", "--mcp"] {
+        assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
+    }
+}
+
+#[test]
 fn workflow_runs_a_definition_on_the_builtin_tools() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
