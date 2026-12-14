@@ -383,3 +383,200 @@ fn workflow_runs_a_definition_on_the_builtin_tools() {
     assert!(stdout.contains("list: completed"), "{stdout}");
     assert!(stdout.contains("workflow: completed"), "{stdout}");
 }
+
+#[test]
+fn checkpoints_lists_history_and_rewind_branches_a_new_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let run = Command::new(bin)
+        .args(["run", "read hello.txt and finish", "--data-dir", "zfdata"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_id = field(&String::from_utf8_lossy(&run.stdout), "run_id");
+
+    let listing = Command::new(bin)
+        .args(["checkpoints", &run_id, "--data-dir", "zfdata"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        listing.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    let listing_stdout = String::from_utf8_lossy(&listing.stdout);
+    // The first line is `seq N state messages=M`; take its seq as the rewind
+    // target.
+    let seq = listing_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("seq "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no checkpoint rows in:\n{listing_stdout}"));
+
+    let rewind = Command::new(bin)
+        .args(["rewind", &run_id, "--seq", seq, "--data-dir", "zfdata"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        rewind.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rewind.stderr)
+    );
+    let rewind_stdout = String::from_utf8_lossy(&rewind.stdout);
+    assert!(rewind_stdout.contains(&format!("source: {run_id}@{seq}")));
+    let branch_id = field(&rewind_stdout, "run_id");
+    assert_ne!(branch_id, run_id, "a rewind starts a new run");
+    assert_eq!(field(&rewind_stdout, "content"), "rewind done");
+}
+
+#[test]
+fn rewinding_an_unknown_seq_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let run = Command::new(bin)
+        .args(["run", "read hello.txt and finish", "--data-dir", "zfdata"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    let run_id = field(&String::from_utf8_lossy(&run.stdout), "run_id");
+
+    let rewind = Command::new(bin)
+        .args(["rewind", &run_id, "--seq", "9999", "--data-dir", "zfdata"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!rewind.status.success(), "an unknown seq must fail");
+    assert!(
+        String::from_utf8_lossy(&rewind.stderr).contains("no checkpoint at seq 9999"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rewind.stderr)
+    );
+}
+
+#[test]
+fn commands_lists_and_expands_custom_slash_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let command_dir = dir.path().join(".zenforge/commands");
+    std::fs::create_dir_all(&command_dir).unwrap();
+    std::fs::write(
+        command_dir.join("review.md"),
+        "---\ndescription: Review the change\nargument-hint: <path>\n---\nReview $ARGUMENTS now.",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let listing = Command::new(bin)
+        .args(["commands"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        listing.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    assert!(String::from_utf8_lossy(&listing.stdout).contains("/review"));
+
+    let expanded = Command::new(bin)
+        .args(["commands", "review", "src/lib.rs"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(expanded.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&expanded.stdout).trim(),
+        "Review src/lib.rs now."
+    );
+}
+
+#[test]
+fn memory_lists_seeded_entries_with_a_query_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory_dir = dir.path().join("mem");
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    // The raw store is plain markdown; seed two user memories in its format.
+    std::fs::write(
+        memory_dir.join("raw_memories.md"),
+        "## mem_aaaaaaaaaaaaaaaa\n- scope: user\n- text: Always run tests offline\n\
+         \n## mem_bbbbbbbbbbbbbbbb\n- scope: user\n- text: Prefer rustls\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let all = Command::new(bin)
+        .args(["memory", "--dir", "mem"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        all.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    let all_stdout = String::from_utf8_lossy(&all.stdout);
+    assert!(
+        all_stdout.contains("Always run tests offline"),
+        "{all_stdout}"
+    );
+    assert!(all_stdout.contains("Prefer rustls"), "{all_stdout}");
+
+    let filtered = Command::new(bin)
+        .args(["memory", "--dir", "mem", "--query", "rustls"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(filtered.status.success());
+    let filtered_stdout = String::from_utf8_lossy(&filtered.stdout);
+    assert!(
+        filtered_stdout.contains("Prefer rustls"),
+        "{filtered_stdout}"
+    );
+    assert!(
+        !filtered_stdout.contains("Always run tests offline"),
+        "{filtered_stdout}"
+    );
+}
+
+#[test]
+fn review_reports_no_changes_for_a_clean_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+    let bin = env!("CARGO_BIN_EXE_zenforge-rs");
+
+    let output = Command::new(bin)
+        .args(["review"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("no workspace changes to review"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("decision: comment"), "{stdout}");
+}

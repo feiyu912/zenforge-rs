@@ -177,6 +177,81 @@ enum Commands {
         #[arg(last = true, required = true, num_args = 1..)]
         server: Vec<String>,
     },
+    /// List or expand the custom slash commands a workspace and user define
+    #[command(name = "commands")]
+    Cmd {
+        /// Command name to expand, e.g. `review` or `git:commit`; omitting it
+        /// lists every discovered command
+        name: Option<String>,
+        /// Arguments substituted for `$ARGUMENTS` when expanding
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Workspace whose `.zenforge/commands` catalog is loaded
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Run a structured zf-review over the workspace's uncommitted changes
+    Review {
+        /// Task the review judges the changes against
+        #[arg(default_value = "Review the uncommitted workspace changes.")]
+        task: String,
+        /// Workspace to diff and review
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Model provider that produces the verdict (fake replays a scripted
+        /// review)
+        #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
+        provider: ProviderName,
+    },
+    /// Read and search durable memories
+    Memory {
+        /// Scope to read from (`user` or `project`)
+        #[arg(long, default_value = "user")]
+        scope: String,
+        /// Project name for project-scoped memories
+        #[arg(long, default_value = "")]
+        project: String,
+        /// Case-insensitive substring to search for; omitting it lists all
+        #[arg(long)]
+        query: Option<String>,
+        /// Memory directory (holds raw_memories.md)
+        #[arg(long, default_value = ".zenforge-memory")]
+        dir: PathBuf,
+    },
+    /// List a run's SQLite checkpoint history
+    Checkpoints {
+        /// Run id whose checkpoint_history is listed
+        run_id: String,
+        /// Data directory (checkpoints in <data-dir>/zenforge.db)
+        #[arg(long, default_value = ".zenforge-rs")]
+        data_dir: PathBuf,
+    },
+    /// Rewind a run to a historical checkpoint and continue it as a new run
+    Rewind {
+        /// Source run id whose history holds the target state
+        run_id: String,
+        /// Checkpoint sequence to restore
+        #[arg(long)]
+        seq: u64,
+        /// Data directory (checkpoints in <data-dir>/zenforge.db)
+        #[arg(long, default_value = ".zenforge-rs")]
+        data_dir: PathBuf,
+        /// Maximum loop steps for the continuation
+        #[arg(long, default_value_t = 16)]
+        max_steps: u32,
+        /// Model provider for the continuation (fake replays a scripted close)
+        #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
+        provider: ProviderName,
+        /// Policy rule file consulted before every tool call
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Approve every approval request automatically
+        #[arg(long)]
+        approve_auto: bool,
+        /// Run shell commands without a sandbox backend (debugging only)
+        #[arg(long)]
+        no_sandbox: bool,
+    },
 }
 
 #[tokio::main]
@@ -305,6 +380,101 @@ async fn main() -> anyhow::Result<()> {
             for tool in client.list_tools().await? {
                 println!("{}: {}", tool.name, tool.description.unwrap_or_default());
             }
+        }
+        Commands::Cmd {
+            name,
+            args,
+            workspace,
+        } => {
+            let workspace = workspace.canonicalize()?;
+            let home = zf_cli::user_home();
+            match name {
+                None => {
+                    let listing = zf_cli::list_commands(&workspace, home.as_deref())?;
+                    if listing.is_empty() {
+                        println!("no custom commands under {}", workspace.display());
+                    } else {
+                        println!("{listing}");
+                    }
+                }
+                Some(name) => {
+                    let expanded = zf_cli::expand_command(
+                        &workspace,
+                        home.as_deref(),
+                        &name,
+                        &zf_cli::join_args(&args),
+                    )?;
+                    println!("{expanded}");
+                }
+            }
+        }
+        Commands::Review {
+            task,
+            workspace,
+            provider,
+        } => {
+            let workspace = workspace.canonicalize()?;
+            let model = build_model(provider)?;
+            let review = zf_cli::review_workspace(&workspace, model, &task).await?;
+            if review.report.is_empty() {
+                println!("decision: {}", review.decision.as_str());
+            } else {
+                println!("{}", review.report);
+                println!("decision: {}", review.decision.as_str());
+            }
+        }
+        Commands::Memory {
+            scope,
+            project,
+            query,
+            dir,
+        } => {
+            let scope = zf_memory::parse_scope(&scope)?;
+            let store = zf_cli::memory_store(&dir);
+            let entries = match &query {
+                Some(query) => zf_cli::search_memories(&store, scope, &project, query).await?,
+                None => zf_cli::list_memories(&store, scope, &project).await?,
+            };
+            if entries.is_empty() {
+                println!("no memories");
+            }
+            for entry in entries {
+                println!("[{}] {}", entry.scope, entry.text);
+            }
+        }
+        Commands::Checkpoints { run_id, data_dir } => {
+            let store = SqliteStore::open(data_dir.join("zenforge.db"))?;
+            let rows = zf_cli::list_checkpoints(&store, &run_id).await?;
+            if rows.is_empty() {
+                println!("no checkpoints for run {run_id}");
+            }
+            for row in rows {
+                println!("seq {} {} messages={}", row.seq, row.state, row.messages);
+            }
+        }
+        Commands::Rewind {
+            run_id,
+            seq,
+            data_dir,
+            max_steps,
+            provider,
+            policy,
+            approve_auto,
+            no_sandbox,
+        } => {
+            let workspace = std::env::current_dir()?;
+            let model = build_continuation_model(provider, "rewind done")?;
+            let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let context = build_context(&data_dir, &workspace, max_steps)?;
+            let tools = builtin_registry_at(&workspace, !no_sandbox)?;
+            // Rewind reads and writes the very store the runner resumes from,
+            // so the seeded checkpoint is the one the continuation extends.
+            let store = context.checkpoints.clone();
+            let (runner, event_log) = assemble_runner(model, tools, context, gates, None, false)?;
+
+            let outcome = zf_cli::rewind_run(&runner, &store, &run_id, seq).await?;
+            println!("source: {run_id}@{seq}");
+            print_outcome(&outcome, &event_log).await?;
         }
     }
     Ok(())
@@ -456,8 +626,9 @@ fn build_context(data_dir: &Path, workspace: &Path, max_steps: u32) -> anyhow::R
     })
 }
 
-/// Builds the tool registry one `run` uses: the builtins, then the optional
-/// `task` subagent tool, then one bridge per `--mcp` server.
+/// Builds the tool registry one `run` uses: the builtins, the `todo` planner
+/// tool, then the optional `task` subagent tool, then one bridge per `--mcp`
+/// server.
 ///
 /// `sandboxed` routes shell commands through the platform sandbox backend;
 /// it is the default and `--no-sandbox` is the explicit escape hatch.
@@ -469,7 +640,13 @@ async fn build_run_registry(
     model: Arc<dyn ModelClient>,
     mcp_servers: &[Vec<String>],
 ) -> anyhow::Result<ToolRegistry> {
-    let base = builtin_registry_at(workspace, sandboxed)?;
+    let mut base = builtin_registry_at(workspace, sandboxed)?;
+    // Every run gets the planner's `todo` tool bound to a fresh plan store, so
+    // the model can lay out and track a structured plan through tool calls.
+    base.register(Arc::new(zf_planner::TodoTool::new(
+        RunId::new().0,
+        Arc::new(zf_planner::MemoryManager::default()),
+    )));
     let mut registry = if subagents {
         with_task_tool(base, model, context)?
     } else {
