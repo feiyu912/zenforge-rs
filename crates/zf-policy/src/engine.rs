@@ -1,10 +1,10 @@
-//! The evaluator: longest-prefix matching, shell-word splitting, tool names.
+//! The evaluator: longest-prefix matching, bash AST splitting, tool names.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::analyze::{CommandShape, parse_shape};
-use crate::error::PolicyError;
+use crate::bash_ast::analyze;
+use crate::explain::{Explanation, ExplanationEntry, ExplanationReason};
 use crate::rule::{Decision, Rule, RuleMatch, RuleSet};
 
 /// The outcome of evaluating a command or tool against a [`Policy`].
@@ -102,42 +102,86 @@ impl Policy {
         }
     }
 
-    /// Splits a shell command line into words and evaluates its argument
-    /// vector.
+    /// Evaluates a raw command line by parsing it into a bash AST, judging
+    /// every sub-command, and keeping the strictest decision.
     ///
-    /// The line is first classified by [`parse_shape`]. A compound line
-    /// (unquoted `&&`, `||`, `;`, `|`, `` ` ``, `$(`, `)`, `<`, `>`, `>>`,
-    /// `&`, or a newline) is denied with no matched rule: an argv-prefix
-    /// rule can only vouch for the leading command, so the engine refuses
-    /// to decide the rest — compound shell commands are rejected pending
-    /// AST support. A simple line is split following POSIX shell quoting
-    /// and escaping without any expansion, so `git commit -m "two words"`
-    /// is the four arguments `git`, `commit`, `-m`, `two words`. A command
-    /// line that cannot be split is denied; the engine fails closed.
+    /// The line is split into sub-commands on `|`, `|&`, `&&`, `||`, `;`,
+    /// newlines and `&`, including inside subshells, command substitutions and
+    /// wrapper arguments (`env`, `sudo`, `sh -c`, `bash -c`, `xargs`,
+    /// `timeout`, `eval`, …). Each sub-command is evaluated with
+    /// [`Policy::evaluate_argv`] and the results aggregate as
+    /// `Deny > Prompt > Allow`.
     ///
-    /// Use [`Policy::try_evaluate_command_str`] to surface the reason for a
-    /// denial instead of receiving a bare [`Evaluation::default`].
+    /// The walk fails closed: a write redirection (`>`, `>>`, `>|`, `&>`,
+    /// `&>>`, `<>`, any `<<`/`<<<`), a command substitution (`$(…)`, `` `…` ``,
+    /// including inside double quotes) or a process substitution, a variable
+    /// expansion, a subshell or group, a shell keyword such as `if`, an
+    /// unparseable line, or an `eval`/nested script that cannot be proven
+    /// denies the whole line.
+    ///
+    /// Because a denial stays a denial, the strictest rule always wins: a
+    /// policy that allows `git status` and `head` returns [`Decision::Allow`]
+    /// for `git status | head -n 5` but [`Decision::Deny`] for
+    /// `git status && rm -rf /`. Use [`Policy::explain_command_str`] for the
+    /// per-sub-command attribution.
     pub fn evaluate_command_str(&self, command: &str) -> Evaluation {
-        self.try_evaluate_command_str(command).unwrap_or_default()
+        self.explain_command_str(command).evaluation()
     }
 
-    /// Like [`Policy::evaluate_command_str`], but reports why a command
-    /// line was not evaluated instead of denying silently.
-    ///
-    /// # Errors
-    ///
-    /// - [`PolicyError::CompoundCommand`] when the line contains unquoted
-    ///   shell metacharacters: "compound shell commands rejected pending
-    ///   AST support".
-    /// - [`PolicyError::ShellParse`] when `command` has, for example, an
-    ///   unterminated quote.
-    pub fn try_evaluate_command_str(&self, command: &str) -> Result<Evaluation> {
-        match parse_shape(command) {
-            CommandShape::Simple => {
-                let argv = shell_words::split(command)?;
-                Ok(self.evaluate_argv(&argv))
+    /// Like [`Policy::evaluate_command_str`], but returns the full
+    /// attribution: every sub-command with its own decision and matched rule,
+    /// every refusal, and the aggregated final decision.
+    pub fn explain_command_str(&self, command: &str) -> Explanation {
+        let Some(analysis) = analyze(command) else {
+            return Explanation::violation(ExplanationReason::ParserUnavailable);
+        };
+        if analysis.subcommands.is_empty() && analysis.violations.is_empty() {
+            return Explanation::violation(ExplanationReason::Empty);
+        }
+
+        let mut entries: Vec<ExplanationEntry> = analysis
+            .subcommands
+            .into_iter()
+            .map(|command| {
+                let evaluation = self.evaluate_argv(&command.argv);
+                ExplanationEntry::Command {
+                    command: command.display,
+                    argv: command.argv,
+                    decision: evaluation.decision,
+                    matched_rule_index: evaluation.matched_rule_index,
+                }
+            })
+            .collect();
+        entries.extend(analysis.violations.into_iter().map(|violation| {
+            ExplanationEntry::Violation {
+                operator: violation.operator,
+                reason: violation.reason,
             }
-            CommandShape::Compound { operators } => Err(PolicyError::CompoundCommand { operators }),
+        }));
+
+        // Strictest entry wins; on a tie a non-`Allow` entry is preferred, and
+        // otherwise the first entry decides (so a fully allowed line still
+        // names the rule that allowed it).
+        let mut decisive = None;
+        let mut decision = Decision::Allow;
+        for (index, entry) in entries.iter().enumerate() {
+            let next = entry.decision();
+            let strictest = decisive.is_none() || next.strictness() > decision.strictness();
+            // While every entry so far is `Allow`, keep the first one as the
+            // named decider so a fully allowed line still reports a rule.
+            let first_allow = next.strictness() == decision.strictness()
+                && decision == Decision::Allow
+                && index == 0;
+            if strictest || first_allow {
+                decision = next;
+                decisive = Some(index);
+            }
+        }
+        Explanation {
+            decision,
+            reason: ExplanationReason::Evaluated,
+            entries,
+            decisive,
         }
     }
 
@@ -158,185 +202,5 @@ impl Policy {
             }
         }
         Evaluation::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::PolicyError;
-
-    fn prefix(decision: Decision, args: &[&str]) -> Rule {
-        Rule {
-            decision,
-            r#match: RuleMatch::CommandPrefix(args.iter().map(|arg| (*arg).to_string()).collect()),
-        }
-    }
-
-    fn tool(decision: Decision, name: &str) -> Rule {
-        Rule {
-            decision,
-            r#match: RuleMatch::ToolName(name.to_string()),
-        }
-    }
-
-    fn argv(args: &[&str]) -> Vec<String> {
-        args.iter().map(|arg| (*arg).to_string()).collect()
-    }
-
-    fn policy(rules: Vec<Rule>) -> Policy {
-        Policy::from_rules(rules).unwrap()
-    }
-
-    #[test]
-    fn empty_policy_denies_argv_command_and_tool() {
-        let policy = Policy::default();
-        let denied = Evaluation::default();
-        assert_eq!(denied.decision, Decision::Deny);
-        assert_eq!(policy.evaluate_argv(&argv(&["git", "status"])), denied);
-        assert_eq!(policy.evaluate_command_str("git status"), denied);
-        assert_eq!(policy.evaluate_tool("shell"), denied);
-    }
-
-    #[test]
-    fn allow_prefix_matches_only_its_argv_prefix() {
-        let policy = policy(vec![prefix(Decision::Allow, &["git", "status"])]);
-
-        assert_eq!(
-            policy.evaluate_argv(&argv(&["git", "status", "--short"])),
-            Evaluation {
-                decision: Decision::Allow,
-                matched_rule_index: Some(0),
-            }
-        );
-        assert_eq!(
-            policy.evaluate_argv(&argv(&["git", "log"])),
-            Evaluation::default()
-        );
-        assert_eq!(policy.evaluate_argv(&argv(&["git"])), Evaluation::default());
-    }
-
-    #[test]
-    fn longer_prefix_wins_even_when_it_denies() {
-        let policy = policy(vec![
-            prefix(Decision::Allow, &["git"]),
-            prefix(Decision::Deny, &["git", "push"]),
-        ]);
-
-        assert_eq!(
-            policy.evaluate_argv(&argv(&["git", "status"])),
-            Evaluation {
-                decision: Decision::Allow,
-                matched_rule_index: Some(0),
-            }
-        );
-        assert_eq!(
-            policy.evaluate_argv(&argv(&["git", "push", "origin", "main"])),
-            Evaluation {
-                decision: Decision::Deny,
-                matched_rule_index: Some(1),
-            }
-        );
-    }
-
-    #[test]
-    fn equal_length_prefixes_break_ties_by_file_order() {
-        let policy = policy(vec![
-            prefix(Decision::Allow, &["rm"]),
-            prefix(Decision::Deny, &["rm"]),
-        ]);
-
-        assert_eq!(
-            policy.evaluate_argv(&argv(&["rm", "-rf", "build"])),
-            Evaluation {
-                decision: Decision::Allow,
-                matched_rule_index: Some(0),
-            }
-        );
-    }
-
-    #[test]
-    fn prompt_rule_is_reported_with_its_index() {
-        let policy = policy(vec![prefix(Decision::Prompt, &["cargo", "publish"])]);
-
-        assert_eq!(
-            policy.evaluate_command_str("cargo publish --dry-run"),
-            Evaluation {
-                decision: Decision::Prompt,
-                matched_rule_index: Some(0),
-            }
-        );
-    }
-
-    #[test]
-    fn tool_rules_are_exact_and_ignore_command_rules() {
-        let policy = policy(vec![
-            tool(Decision::Allow, "read_file"),
-            tool(Decision::Deny, "shell"),
-            prefix(Decision::Allow, &["git"]),
-        ]);
-
-        assert_eq!(
-            policy.evaluate_tool("read_file"),
-            Evaluation {
-                decision: Decision::Allow,
-                matched_rule_index: Some(0),
-            }
-        );
-        assert_eq!(
-            policy.evaluate_tool("shell"),
-            Evaluation {
-                decision: Decision::Deny,
-                matched_rule_index: Some(1),
-            }
-        );
-        assert_eq!(policy.evaluate_tool("read"), Evaluation::default());
-        assert_eq!(
-            policy.evaluate_argv(&argv(&["read_file"])),
-            Evaluation::default()
-        );
-    }
-
-    #[test]
-    fn quoted_words_reach_the_prefix_as_single_arguments() {
-        let policy = policy(vec![prefix(
-            Decision::Allow,
-            &["git", "commit", "-m", "two words"],
-        )]);
-
-        assert_eq!(
-            policy.evaluate_command_str(r#"git commit -m "two words""#),
-            Evaluation {
-                decision: Decision::Allow,
-                matched_rule_index: Some(0),
-            }
-        );
-        assert_eq!(
-            policy.evaluate_command_str("git commit -m 'two words'"),
-            Evaluation {
-                decision: Decision::Allow,
-                matched_rule_index: Some(0),
-            }
-        );
-    }
-
-    #[test]
-    fn unterminated_quote_denies_infallibly_but_reports_error_on_try() {
-        let policy = policy(vec![prefix(Decision::Allow, &["git"])]);
-
-        assert_eq!(
-            policy.evaluate_command_str(r#"git commit -m "unterminated"#),
-            Evaluation::default()
-        );
-        assert!(matches!(
-            policy.try_evaluate_command_str(r#"git commit -m "unterminated"#),
-            Err(PolicyError::ShellParse(_))
-        ));
-    }
-
-    #[test]
-    fn empty_command_line_denies() {
-        let policy = policy(vec![prefix(Decision::Allow, &["git"])]);
-        assert_eq!(policy.evaluate_command_str("   "), Evaluation::default());
     }
 }

@@ -18,14 +18,18 @@
 //!   Metacharacters in argv entries are ordinary arguments: `evaluate_argv`
 //!   judges an already-tokenised vector and never re-interprets it as shell
 //!   syntax.
-//! - [`Policy::evaluate_command_str`] first scans the line for unquoted shell
-//!   metacharacters with [`parse_shape`]. A compound line (`&&`, `||`, `;`,
-//!   `|`, `` ` ``, `$(`, `)`, `<`, `>`, `>>`, `&`, or a newline) is denied
-//!   pending AST support, because a prefix rule can only vouch for the
-//!   leading command. A simple line is split with shell word rules (quotes
-//!   and escapes are honoured, nothing is expanded) and then evaluated by
-//!   [`Policy::evaluate_argv`]. A command that cannot be split is denied:
-//!   the engine fails closed.
+//! - [`Policy::evaluate_command_str`] parses the line with `tree-sitter-bash`
+//!   into a real AST, splits it into sub-commands (`|`, `&&`, `||`, `;`,
+//!   newlines, subshells, substitutions and wrapper arguments), evaluates
+//!   each sub-command with [`Policy::evaluate_argv`], and keeps the strictest
+//!   decision (`Deny > Prompt > Allow`). Write redirections, command and
+//!   process substitutions, variable expansions, subshells, shell keywords
+//!   and unparseable lines deny the whole line: the engine fails closed. A
+//!   line of safe read-only commands whose every sub-command is allowed is
+//!   allowed, e.g. `git status | head -n 5`.
+//! - [`Policy::explain_command_str`] returns the same decision with full
+//!   attribution: each sub-command's argv, matched rule and decision, every
+//!   refusal, and the decisive entry.
 //! - [`Policy::evaluate_tool`] matches `tool_name` rules by exact name. Tool
 //!   names are not prefix-matched, so the first rule naming the tool wins.
 //!
@@ -40,14 +44,16 @@
 //! (`policy/file.go`) established the deny-by-default allowlist and the
 //! approval-as-a-third-outcome shape this crate mirrors.
 
-pub mod analyze;
+mod analyze;
+mod bash_ast;
 mod engine;
 mod error;
+mod explain;
 mod rule;
 
-pub use analyze::{CommandShape, parse_shape};
 pub use engine::{Evaluation, Policy};
 pub use error::PolicyError;
+pub use explain::{Explanation, ExplanationEntry, ExplanationReason};
 pub use rule::{Decision, Rule, RuleMatch, RuleSet};
 
 /// Result type for policy parsing and configuration.
