@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -850,4 +850,224 @@ async fn memory_endpoints_report_404_without_a_store() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// Parses every SSE data frame of `body` into (id, event name, EventRecord).
+///
+/// The endpoint emits one `id:` line, one `event:` line and one `data:` line
+/// per frame, so walking the lines in order is enough.
+fn sse_records(body: &str) -> Vec<(u64, String, EventRecord)> {
+    let mut out = Vec::new();
+    let mut id: Option<u64> = None;
+    let mut name: Option<String> = None;
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("id: ") {
+            id = Some(rest.trim().parse().expect("frame id is a seq"));
+        } else if let Some(rest) = line.strip_prefix("event: ") {
+            name = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("data: ") {
+            let record: EventRecord = serde_json::from_str(rest).unwrap();
+            let id = id.take().expect("data frame carries an id");
+            let name = name.take().expect("data frame carries a name");
+            assert_eq!(id, record.seq, "SSE id must equal the record seq");
+            out.push((id, name, record));
+        }
+    }
+    out
+}
+
+/// Starts one run through the router and waits until its log is terminal.
+async fn start_and_finish_run(app: &axum::Router, event_log: &Arc<JsonlEventLog>) -> String {
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = RunId(run_id.clone());
+    let path = event_log.events_path(&id);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if path.exists()
+                && let Ok(events) = event_log.read_all(&id).await
+                && events
+                    .iter()
+                    .any(|record| record.event.type_name() == "run_completed")
+            {
+                break;
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("run should finish within the timeout");
+    run_id
+}
+
+fn events_request(run_id: &str, last_event_id: Option<&str>, query: &str) -> Request<Body> {
+    let mut builder = Request::builder().uri(format!("/runs/{run_id}/events{query}"));
+    if let Some(id) = last_event_id {
+        builder = builder.header("last-event-id", id);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn every_sse_frame_carries_an_id_matching_its_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = demo_state(dir.path());
+    let event_log = state.event_log.clone();
+    let app = build_router(state);
+    let run_id = start_and_finish_run(&app, &event_log).await;
+
+    let response = app
+        .oneshot(events_request(&run_id, None, ""))
+        .await
+        .unwrap();
+    let body = tokio::time::timeout(TEST_TIMEOUT, response_text(response))
+        .await
+        .expect("SSE stream should finish");
+    let records = sse_records(&body);
+    assert!(records.len() >= 2, "expected a full replay: {body}");
+    let seqs: Vec<u64> = records.iter().map(|(id, _, _)| *id).collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "seqs must ascend: {seqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn last_event_id_resumes_exactly_after_the_consumed_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = demo_state(dir.path());
+    let event_log = state.event_log.clone();
+    let app = build_router(state);
+    let run_id = start_and_finish_run(&app, &event_log).await;
+
+    let full = app
+        .clone()
+        .oneshot(events_request(&run_id, None, ""))
+        .await
+        .unwrap();
+    let full = tokio::time::timeout(TEST_TIMEOUT, response_text(full))
+        .await
+        .unwrap();
+    let all = sse_records(&full);
+    assert!(all.len() >= 3, "need at least three events to cut: {full}");
+    let cutoff = all[1].0;
+
+    let resumed = app
+        .oneshot(events_request(&run_id, Some(&cutoff.to_string()), ""))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let resumed = tokio::time::timeout(TEST_TIMEOUT, response_text(resumed))
+        .await
+        .unwrap();
+    let tail = sse_records(&resumed);
+
+    let expected: Vec<(u64, String, EventRecord)> = all
+        .into_iter()
+        .filter(|(seq, _, _)| *seq > cutoff)
+        .collect();
+    assert_eq!(
+        tail, expected,
+        "resume must replay only events after the cursor"
+    );
+    assert!(
+        tail.iter().all(|(seq, _, _)| *seq > cutoff),
+        "the consumed seq must not be re-sent"
+    );
+}
+
+#[tokio::test]
+async fn after_seq_query_also_resumes_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = demo_state(dir.path());
+    let event_log = state.event_log.clone();
+    let app = build_router(state);
+    let run_id = start_and_finish_run(&app, &event_log).await;
+
+    let full = app
+        .clone()
+        .oneshot(events_request(&run_id, None, ""))
+        .await
+        .unwrap();
+    let full = tokio::time::timeout(TEST_TIMEOUT, response_text(full))
+        .await
+        .unwrap();
+    let all = sse_records(&full);
+    let cutoff = all[0].0;
+
+    let resumed = app
+        .oneshot(events_request(
+            &run_id,
+            None,
+            &format!("?after_seq={cutoff}"),
+        ))
+        .await
+        .unwrap();
+    let resumed = tokio::time::timeout(TEST_TIMEOUT, response_text(resumed))
+        .await
+        .unwrap();
+    let tail = sse_records(&resumed);
+    assert_eq!(
+        tail.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(),
+        all.iter()
+            .map(|(seq, _, _)| *seq)
+            .filter(|seq| *seq > cutoff)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn malformed_last_event_id_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .oneshot(events_request("any-run", Some("not-a-number"), ""))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value = response_json(response).await;
+    assert!(value["error"].as_str().unwrap().contains("cursor"));
+}
+
+#[tokio::test]
+async fn root_serves_the_embedded_console() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app.oneshot(get_request("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/html"),
+        "content-type: {content_type}"
+    );
+    let body = response_text(response).await;
+    for needle in [
+        "<!doctype html>",
+        "Zenforge Console",
+        "/runs",
+        "/events",
+        "/approvals",
+        "/jobs",
+        "/goals",
+        "/schedules",
+        "/memories",
+    ] {
+        assert!(body.contains(needle), "console missing `{needle}`");
+    }
 }

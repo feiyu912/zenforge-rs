@@ -2578,6 +2578,7 @@ dependencies = [
  "zf-store",
  "zf-subagent",
  "zf-tools",
+ "zf-wire",
 ]
 
 [[package]]
@@ -2646,6 +2647,15 @@ dependencies = [
  "tokio",
  "zf-core",
  "zf-sandbox",
+]
+
+[[package]]
+name = "zf-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
