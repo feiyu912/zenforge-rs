@@ -1,14 +1,29 @@
-//! Minimal MCP (Model Context Protocol) stdio client.
+//! MCP (Model Context Protocol) client and server.
 //!
-//! Scope for milestone M8, part one: JSON-RPC frames, a stdio transport that
-//! is newline delimited, and just enough of the client lifecycle to
-//! initialize, list tools, and call a tool. SSE/HTTP transports, resource and
-//! prompt APIs, and the server side are intentionally out of scope.
+//! * [`client`] drives the stdio client lifecycle: initialize, list tools,
+//!   call a tool.
+//! * [`bridge`] exposes a remote server's tools through a [`zf_tools::ToolRegistry`].
+//! * [`server`] serves a [`zf_tools::ToolRegistry`] back to an MCP client
+//!   (`tools/list` + `tools/call`) and drives server→client notifications,
+//!   progress, sampling, and elicitation.
+//! * [`jsonrpc`] and [`transport`] are the wire frame types and the stdio /
+//!   in-memory channel transports shared by both halves.
 
 pub mod bridge;
 pub mod client;
+pub mod elicit;
 pub mod jsonrpc;
+pub mod notifications;
+pub mod protocol;
+pub mod sampling;
+pub mod server;
 pub mod transport;
+
+pub use elicit::{ElicitRequest, ElicitationAction, ElicitationResult};
+pub use notifications::{NotificationSink, ProgressReporter};
+pub use protocol::{CallToolResult, Capabilities, ContentBlock};
+pub use sampling::{SamplingMessage, SamplingRequest, SamplingResult, SamplingRole};
+pub use server::{ClientHandler, McpServer, ServerConfig};
 
 /// Errors produced by the MCP client or its transports.
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +56,15 @@ pub enum McpError {
         /// Text content the tool returned with the error flag.
         message: String,
     },
+    /// An operation needed a capability the peer did not advertise.
+    #[error("mcp peer did not advertise the `{0}` capability")]
+    Unsupported(&'static str),
+    /// A server-initiated request needs a stream that no one is serving.
+    #[error("mcp server is not serving a stream")]
+    NotServing,
+    /// The stream ended before the client answered a server request.
+    #[error("mcp stream closed before the client answered")]
+    StreamClosed,
 }
 
 /// Convenience alias for MCP client results.
