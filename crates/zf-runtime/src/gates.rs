@@ -45,6 +45,14 @@ pub struct Gates {
     pub grants: Option<Arc<GrantStore>>,
     /// How long a submitted request may stay pending before it is denied.
     pub approval_timeout: Duration,
+    /// When `true`, a shell command the sandbox profile denied is escalated to
+    /// one [`zf_approval::ApprovalKind::SandboxEscalation`] request and, if
+    /// approved, retried outside the sandbox. Off by default: a denial then
+    /// stands as a normal tool error.
+    pub escalate_on_denial: bool,
+    /// The unsandboxed `shell` tool an approved escalation runs the command
+    /// through. Required for escalation to apply.
+    pub escalation_tool: Option<Arc<dyn zf_tools::Tool>>,
 }
 
 impl Default for Gates {
@@ -54,6 +62,8 @@ impl Default for Gates {
             approval: None,
             grants: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            escalate_on_denial: false,
+            escalation_tool: None,
         }
     }
 }
@@ -78,6 +88,7 @@ mod tests {
             approval: Some(Arc::new(ApprovalBroker::new())),
             grants: Some(Arc::new(GrantStore::new())),
             approval_timeout: Duration::from_millis(5),
+            ..Gates::default()
         };
         let clone = gates.clone();
         assert!(Arc::ptr_eq(
