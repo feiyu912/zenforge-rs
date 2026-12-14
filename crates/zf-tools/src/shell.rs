@@ -1,21 +1,25 @@
-//! A minimal shell tool that runs a command via `sh -c` inside the workspace
-//! root.
+//! A shell tool that runs a command inside the workspace root.
 //!
 //! # Security
 //!
-//! This tool is **not sandboxed**. Until M6 lands it is only meant for
-//! trusted commands. Timeouts and output truncation *are* implemented here:
-//! a command is killed once the requested timeout elapses (default 10 s,
-//! capped at 120 s), and the combined stdout/stderr stream is capped at
-//! 64 KiB with a trailing `[output truncated]` marker.
+//! By default the command is executed via `sh -c` **without** a sandbox, and
+//! is only meant for trusted commands. When a [`zf_sandbox::Sandbox`] backend
+//! is configured with [`ShellTool::with_sandbox`], the command is passed
+//! through `prepare()` first (prechecks + platform argv rewriting) and the
+//! rewritten argv is executed instead. Timeouts and output truncation are
+//! always enforced: a command is killed once the requested timeout elapses
+//! (default 10 s, capped at 120 s), and the combined stdout/stderr stream is
+//! capped at 64 KiB with a trailing `[output truncated]` marker.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use zf_core::{Result, ZfError};
+use zf_sandbox::Sandbox;
 
 use crate::Tool;
 use crate::paths;
@@ -29,16 +33,26 @@ pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Suffix appended when the combined output exceeds [`MAX_OUTPUT_BYTES`].
 const TRUNCATION_MARKER: &str = "\n[output truncated]";
 
-/// Run commands with `sh -c`, with the workspace root as the working
-/// directory.
+/// Run commands with the workspace root as the working directory, optionally
+/// through a sandbox backend.
 pub struct ShellTool {
     root: PathBuf,
+    sandbox: Option<Arc<dyn Sandbox>>,
 }
 
 impl ShellTool {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             root: paths::canonical_root(root)?,
+            sandbox: None,
+        })
+    }
+
+    /// Like [`ShellTool::new`] but routes every command through `sandbox`.
+    pub fn with_sandbox(root: impl AsRef<Path>, sandbox: Arc<dyn Sandbox>) -> Result<Self> {
+        Ok(Self {
+            root: paths::canonical_root(root)?,
+            sandbox: Some(sandbox),
         })
     }
 }
@@ -71,7 +85,7 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &str {
-        "Run a shell command with `sh -c` from the workspace root. Not sandboxed; trusted commands only until M6."
+        "Run a shell command from the workspace root. A sandbox backend, when configured, rewrites the argv before execution."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -97,11 +111,24 @@ impl Tool for ShellTool {
             .ok_or_else(|| ZfError::Tool("missing string field `command`".into()))?;
         let timeout_ms = requested_timeout_ms(&args);
 
-        let mut command = tokio::process::Command::new("sh");
+        let (argv, cwd) = match &self.sandbox {
+            Some(sandbox) => {
+                let prepared = sandbox
+                    .prepare(script, &self.root)
+                    .await
+                    .map_err(|error| ZfError::Tool(format!("sandbox rejected command: {error}")))?;
+                (prepared.argv, prepared.cwd)
+            }
+            None => (
+                vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+                self.root.clone(),
+            ),
+        };
+
+        let mut command = tokio::process::Command::new(&argv[0]);
         command
-            .arg("-c")
-            .arg(script)
-            .current_dir(&self.root)
+            .args(&argv[1..])
+            .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -247,5 +274,24 @@ mod tests {
             schema["properties"]["timeout_ms"]["maximum"],
             MAX_TIMEOUT_MS
         );
+    }
+
+    #[tokio::test]
+    async fn sandboxed_shell_runs_and_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = Arc::new(zf_sandbox::NoopSandbox::new());
+        let tool = ShellTool::with_sandbox(dir.path(), sandbox).unwrap();
+
+        let out = tool
+            .call(serde_json::json!({ "command": "echo sandboxed" }))
+            .await
+            .unwrap();
+        assert_eq!(out, "sandboxed\n");
+
+        let err = tool
+            .call(serde_json::json!({ "command": "rm -rf /" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("sandbox rejected"), "{err}");
     }
 }
