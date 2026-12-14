@@ -1,10 +1,11 @@
 //! Anthropic Messages API provider.
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-use zf_core::{Message, Result, Role, ToolCall, ZfError};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zf_core::{Message, Result, Role, ToolCall, ToolSpec, ZfError};
 
-use crate::provider::http_error;
+use crate::provider::send_with_retry;
 use crate::{CompletionRequest, CompletionResponse, ModelClient};
 
 /// Environment variable holding the API key. Required by [`AnthropicClient::from_env`].
@@ -70,36 +71,42 @@ impl AnthropicClient {
         format!("{}/v1/messages", self.base_url)
     }
 
-    fn build_body<'a>(&'a self, messages: &'a [Message]) -> MessagesRequest<'a> {
-        let system_parts: Vec<&str> = messages
+    /// Renders one completion request as a `POST /v1/messages` body.
+    ///
+    /// System turns are lifted to the top-level `system` string. The tool
+    /// protocol uses content blocks: an assistant turn with calls becomes
+    /// `text` (when non-empty) plus one `tool_use` block per call, and each
+    /// tool result becomes a `user` turn holding a single `tool_result` block
+    /// addressed by `tool_use_id`.
+    pub(crate) fn build_body(&self, request: &CompletionRequest) -> Value {
+        let system_parts: Vec<&str> = request
+            .messages
             .iter()
             .filter(|message| message.role == Role::System && !message.content.is_empty())
             .map(|message| message.content.as_str())
             .collect();
-        let system = if system_parts.is_empty() {
-            None
-        } else {
-            Some(system_parts.join("\n\n"))
-        };
 
-        let messages = messages
-            .iter()
-            .filter(|message| message.role != Role::System)
-            .map(|message| ApiMessage {
-                role: api_role(&message.role),
-                content: &message.content,
-            })
-            .collect();
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": request.max_tokens.unwrap_or(MAX_TOKENS),
+            "messages": request
+                .messages
+                .iter()
+                .filter(|message| message.role != Role::System)
+                .map(message_body)
+                .collect::<Vec<Value>>(),
+        });
 
-        MessagesRequest {
-            model: &self.model,
-            max_tokens: MAX_TOKENS,
-            system,
-            messages,
+        if !system_parts.is_empty() {
+            body["system"] = json!(system_parts.join("\n\n"));
         }
+        if !request.tools.is_empty() {
+            body["tools"] = json!(request.tools.iter().map(tool_body).collect::<Vec<Value>>());
+        }
+        body
     }
 
-    fn build_request(&self, body: &MessagesRequest<'_>) -> reqwest::RequestBuilder {
+    fn build_request(&self, body: &Value) -> reqwest::RequestBuilder {
         self.http
             .post(self.messages_url())
             .header("x-api-key", &self.api_key)
@@ -135,22 +142,68 @@ impl AnthropicClient {
 #[async_trait]
 impl ModelClient for AnthropicClient {
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
-        let body = self.build_body(&request.messages);
-        let response = self
-            .build_request(&body)
-            .send()
-            .await
-            .map_err(|err| ZfError::Model(format!("anthropic request failed: {err}")))?;
-        let status = response.status();
+        let body = self.build_body(&request);
+        // 429/5xx/connect errors retry inside; 400/401/403 fail at once.
+        let response = send_with_retry("anthropic", || self.build_request(&body)).await?;
         let text = response
             .text()
             .await
             .map_err(|err| ZfError::Model(format!("anthropic response read failed: {err}")))?;
-        if !status.is_success() {
-            return Err(http_error("anthropic", status, &text));
-        }
         Self::parse_body(&text)
     }
+}
+
+/// Maps one conversation turn onto the Messages API schema.
+fn message_body(message: &Message) -> Value {
+    match message.role {
+        Role::Assistant if !message.tool_calls.is_empty() => {
+            let mut blocks = Vec::with_capacity(message.tool_calls.len() + 1);
+            if !message.content.is_empty() {
+                blocks.push(json!({"type": "text", "text": message.content}));
+            }
+            blocks.extend(message.tool_calls.iter().map(|call| {
+                json!({
+                    "type": "tool_use",
+                    "id": call.call_id,
+                    "name": call.name,
+                    "input": call.args,
+                })
+            }));
+            json!({"role": "assistant", "content": blocks})
+        }
+        // Tool output rides in a user turn as a single tool_result block.
+        Role::Tool => match &message.tool_call_id {
+            Some(call_id) => json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": [{"type": "text", "text": message.content}],
+                    "is_error": message.is_error,
+                }],
+            }),
+            // A result without a call id cannot be addressed by tool_use_id;
+            // degrade to the plain text turn older conversations used.
+            None => json!({"role": "user", "content": tool_text(message)}),
+        },
+        _ => json!({"role": api_role(&message.role), "content": message.content}),
+    }
+}
+
+fn tool_text(message: &Message) -> String {
+    if message.is_error {
+        format!("[error] {}", message.content)
+    } else {
+        message.content.clone()
+    }
+}
+
+fn tool_body(spec: &ToolSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "description": spec.description,
+        "input_schema": spec.parameters,
+    })
 }
 
 /// The Messages API only knows `user` and `assistant` turns. Tool output is
@@ -162,21 +215,6 @@ fn api_role(role: &Role) -> &'static str {
         Role::Assistant => "assistant",
         Role::User | Role::Tool | Role::System => "user",
     }
-}
-
-#[derive(Debug, Serialize)]
-struct MessagesRequest<'a> {
-    model: &'a str,
-    max_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
-    messages: Vec<ApiMessage<'a>>,
-}
-
-#[derive(Debug, Serialize)]
-struct ApiMessage<'a> {
-    role: &'a str,
-    content: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,7 +317,7 @@ mod tests {
             Message::tool("result"),
         ]);
 
-        let value = serde_json::to_value(client.build_body(&request.messages)).unwrap();
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -296,11 +334,119 @@ mod tests {
     }
 
     #[test]
+    fn two_round_tool_conversation_uses_tool_use_and_tool_result_blocks() {
+        let client = client();
+        let call = ToolCall {
+            call_id: "toolu_1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path": "a.txt"}),
+        };
+        let request = CompletionRequest::new(vec![
+            Message::user("list files"),
+            Message::assistant_with_tool_calls("looking", vec![call]),
+            Message::tool_result("toolu_1", "boom", true),
+            Message::user("thanks"),
+        ]);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "model": "claude-test",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "list files"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "looking"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.txt"}}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [{"type": "text", "text": "boom"}],
+                            "is_error": true
+                        }]
+                    },
+                    {"role": "user", "content": "thanks"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn empty_assistant_content_is_dropped_from_tool_call_blocks() {
+        let client = client();
+        let call = ToolCall {
+            call_id: "toolu_1".into(),
+            name: "echo".into(),
+            args: serde_json::json!({}),
+        };
+        let request =
+            CompletionRequest::new(vec![Message::assistant_with_tool_calls("", vec![call])]);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([{
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {}}]
+            }])
+        );
+    }
+
+    #[test]
+    fn tools_are_omitted_when_empty_and_use_input_schema_when_present() {
+        let client = client();
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        assert_eq!(
+            serde_json::to_value(client.build_body(&plain)).unwrap()["tools"],
+            Value::Null
+        );
+
+        let with_tools =
+            CompletionRequest::new(vec![Message::user("hi")]).with_tools(vec![ToolSpec {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]);
+        let value = serde_json::to_value(client.build_body(&with_tools)).unwrap();
+        assert_eq!(
+            value["tools"],
+            serde_json::json!([{
+                "name": "read_file",
+                "description": "Read a file",
+                "input_schema": {"type": "object"}
+            }])
+        );
+    }
+
+    #[test]
+    fn max_tokens_defaults_and_can_be_overridden() {
+        let client = client();
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        assert_eq!(
+            serde_json::to_value(client.build_body(&plain)).unwrap()["max_tokens"],
+            serde_json::json!(MAX_TOKENS)
+        );
+
+        let capped = CompletionRequest::new(vec![Message::user("hi")]).with_max_tokens(4096);
+        assert_eq!(
+            serde_json::to_value(client.build_body(&capped)).unwrap()["max_tokens"],
+            serde_json::json!(4096)
+        );
+    }
+
+    #[test]
     fn system_field_is_omitted_without_system_messages() {
         let client = client();
         let request = CompletionRequest::new(vec![Message::user("hi")]);
 
-        let value = serde_json::to_value(client.build_body(&request.messages)).unwrap();
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -314,7 +460,7 @@ mod tests {
     #[test]
     fn request_carries_api_key_version_and_endpoint() {
         let client = client();
-        let body = client.build_body(&[]);
+        let body = client.build_body(&CompletionRequest::new(vec![]));
         let request = client.build_request(&body).build().unwrap();
 
         assert_eq!(request.method(), reqwest::Method::POST);
