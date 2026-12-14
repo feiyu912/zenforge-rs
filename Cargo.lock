@@ -373,6 +373,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures-sink"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
+
+[[package]]
 name = "futures-task"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1358,6 +1364,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1861,11 +1880,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zf-approval",
  "zf-core",
+ "zf-mcp",
  "zf-model",
+ "zf-policy",
  "zf-runtime",
+ "zf-sandbox",
  "zf-store",
  "zf-tools",
+ "zf-workflow",
 ]
 
 [[package]]
@@ -1945,12 +1969,17 @@ dependencies = [
 name = "zf-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "zf-approval",
  "zf-core",
  "zf-model",
+ "zf-policy",
+ "zf-sandbox",
  "zf-store",
  "zf-tools",
 ]
@@ -1958,6 +1987,12 @@ dependencies = [
 [[package]]
 name = "zf-sandbox"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "shell-words",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "zf-server"
@@ -2028,6 +2063,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "zf-core",
+ "zf-sandbox",
 ]
 
 [[package]]
