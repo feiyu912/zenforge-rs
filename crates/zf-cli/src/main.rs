@@ -190,6 +190,30 @@ enum Commands {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
     },
+    /// Start an interactive streaming session (TUI/REPL)
+    Chat {
+        /// Data directory (sessions under <data-dir>/sessions, checkpoints in <data-dir>/zenforge.db)
+        #[arg(long, default_value = ".zenforge-rs")]
+        data_dir: PathBuf,
+        /// Maximum loop steps per turn
+        #[arg(long, default_value_t = 16)]
+        max_steps: u32,
+        /// Model provider to call (fake replays a scripted conversation)
+        #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
+        provider: ProviderName,
+        /// Policy rule file consulted before every tool call
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Ask the session to approve every request inline (off = fail closed)
+        #[arg(long, default_value_t = true)]
+        approve_inline: bool,
+        /// Run shell commands without a sandbox backend (debugging only)
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Skills directory joined into each turn's system message
+        #[arg(long)]
+        skills: Option<PathBuf>,
+    },
     /// Run a structured zf-review over the workspace's uncommitted changes
     Review {
         /// Task the review judges the changes against
@@ -345,6 +369,66 @@ async fn main() -> anyhow::Result<()> {
             for record in events {
                 println!("{:>3} {}", record.seq, record.event.type_name());
             }
+        }
+        Commands::Chat {
+            data_dir,
+            max_steps,
+            provider,
+            policy,
+            approve_inline,
+            no_sandbox,
+            skills,
+        } => {
+            let workspace = std::env::current_dir()?;
+            let home = zf_cli::user_home();
+            // An interactive fake session answers each prompt with a canned
+            // reply so `chat` works offline; real providers build from env.
+            let model = match provider {
+                ProviderName::Fake => fake_model(vec![CompletionResponse::text(
+                    "(fake) echo: chat is wired; set a provider for real answers",
+                )]),
+                real => build_model(real)?,
+            };
+            // The session's approval broker is the one the gates consult, so a
+            // pending request surfaces inline and is answered there.
+            let broker = approve_inline.then(|| Arc::new(ApprovalBroker::new()));
+            let mut gates = Gates::default();
+            if let Some(path) = policy.as_deref() {
+                let rules = RuleSet::from_file(path)
+                    .await
+                    .with_context(|| format!("load policy rules from {}", path.display()))?;
+                gates.policy = Some(Arc::new(Policy::new(rules)));
+            }
+            gates.approval = broker.clone();
+            let gates = Some(gates);
+            let context = build_context(&data_dir, &workspace, max_steps)?;
+            // Built twice: the runner owns one registry and the session keeps
+            // its own for `/tools`, so no shared mutable registry is needed.
+            let runner_tools =
+                build_run_registry(&workspace, !no_sandbox, false, &context, model.clone(), &[])
+                    .await?;
+            let session_tools = build_run_registry(
+                &workspace,
+                !no_sandbox,
+                false,
+                &build_context(&data_dir, &workspace, max_steps)?,
+                model.clone(),
+                &[],
+            )
+            .await?;
+            let (runner, _event_log) =
+                assemble_runner(model, runner_tools, context, gates, skills.as_deref(), true)?;
+            let stdout = tokio::io::stdout();
+            zf_cli::chat::run_stdio(
+                Arc::new(runner),
+                broker,
+                session_tools,
+                zf_cli::chat::ChatOptions::new(&data_dir),
+                &workspace,
+                home.as_deref(),
+                stdout,
+            )
+            .await?;
         }
         Commands::Tools => {
             let registry = builtin_registry(true)?;
