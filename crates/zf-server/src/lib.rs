@@ -48,7 +48,7 @@ pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
 pub mod runtime_config;
-mod sessions;
+pub mod sessions;
 mod webui;
 
 pub use cycling_model::CyclingFakeModel;
@@ -115,6 +115,10 @@ pub struct AppState {
     /// Runtime workspace/sandbox/approval configuration backing
     /// `/config/runtime`; `None` answers `404`.
     pub runtime_config: Option<runtime_config::RuntimeConfigManager>,
+    /// Durable `run_id -> workspace_root` bindings grouping `GET /runs` by
+    /// workspace. The default in-memory store keeps `/runs` working
+    /// unconfigured.
+    pub(crate) session_meta: sessions::SessionMetaStore,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
@@ -155,6 +159,7 @@ impl AppState {
             model_config: None,
             checkpoints: Arc::new(MemoryCheckpointStore::default()),
             runtime_config: None,
+            session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -172,6 +177,12 @@ impl AppState {
         runtime_config: runtime_config::RuntimeConfigManager,
     ) -> Self {
         self.runtime_config = Some(runtime_config);
+        self
+    }
+
+    /// Wires the durable session-workspace bindings behind `GET /runs`.
+    pub fn with_session_meta(mut self, session_meta: sessions::SessionMetaStore) -> Self {
+        self.session_meta = session_meta;
         self
     }
 
@@ -207,6 +218,21 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(run_id, status);
+    }
+
+    /// The workspace new runs belong to: the live runtime configuration's
+    /// `workspace_root`, or `None` when the server is unconfigured.
+    pub(crate) fn current_workspace(&self) -> Option<String> {
+        self.runtime_config
+            .as_ref()
+            .map(|manager| manager.snapshot().workspace_root)
+    }
+
+    /// Records the workspace a new conversation was started in, once.
+    pub(crate) fn bind_run_workspace(&self, run_id: &str) {
+        if let Some(workspace) = self.current_workspace() {
+            self.session_meta.bind(run_id, &workspace);
+        }
     }
 
     /// Snapshot of every run this process knows, for merging into `GET /runs`.
@@ -290,6 +316,7 @@ async fn create_run(
     if params.wait {
         return match state.runner.run(&body.prompt).await {
             Ok(outcome) => {
+                state.bind_run_workspace(&outcome.run_id.0);
                 state.set_run_status(
                     outcome.run_id.0.clone(),
                     RunStatus::Completed {
@@ -311,6 +338,7 @@ async fn create_run(
     }
 
     let run_id = RunId::new();
+    state.bind_run_workspace(&run_id.0);
     state.set_run_status(run_id.0.clone(), RunStatus::Running);
     // Register the run's cancellation token before the `202` goes out. A
     // cancel that lands between the response and the spawned driver then hits
@@ -354,6 +382,9 @@ async fn continue_run_endpoint(
     Json(body): Json<CreateRunRequest>,
 ) -> Response {
     let id = RunId(run_id.clone());
+    // History from before workspace bindings existed joins the current
+    // workspace on its next message; a known conversation keeps its own.
+    state.bind_run_workspace(&run_id);
     if params.wait {
         return match state.runner.continue_run(&id, &body.prompt).await {
             Ok(outcome) => {

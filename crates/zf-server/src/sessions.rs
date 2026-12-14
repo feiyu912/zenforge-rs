@@ -6,6 +6,11 @@
 //! multi-turn user/assistant transcript from the latest checkpoint so the
 //! WebUI can restore a conversation and keep appending to it.
 
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
+
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
@@ -16,6 +21,114 @@ use zf_store::{Checkpoint, CheckpointState};
 
 use crate::{AppState, RunStatus};
 
+/// File name of the `run_id -> workspace_root` bindings inside the data dir.
+pub const SESSION_META_FILE: &str = "session-meta.json";
+
+/// Durable bindings from each conversation to the workspace it was created
+/// in, so `GET /runs` can group sessions by workspace across restarts.
+///
+/// The document is a flat `{ run_id: workspace_root }` map persisted to
+/// `<data-dir>/session-meta.json`. Values are never replaced once recorded,
+/// so a session started before a workspace switch keeps its original root.
+#[derive(Clone, Debug)]
+pub struct SessionMetaStore {
+    bindings: Arc<RwLock<BTreeMap<String, String>>>,
+    path: PathBuf,
+}
+
+impl SessionMetaStore {
+    /// Opens the store under `data_dir`; a missing file starts empty.
+    pub fn open(data_dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = data_dir.into().join(SESSION_META_FILE);
+        let bindings = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("parse {}: {error}", path.display()),
+                )
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            bindings: Arc::new(RwLock::new(bindings)),
+            path,
+        })
+    }
+
+    /// A store that keeps bindings in memory only, for unconfigured servers.
+    pub fn in_memory() -> Self {
+        Self {
+            bindings: Arc::new(RwLock::new(BTreeMap::new())),
+            path: PathBuf::new(),
+        }
+    }
+
+    /// Records `workspace_root` for `run_id` once; later calls are no-ops.
+    pub fn bind(&self, run_id: &str, workspace_root: &str) {
+        let snapshot = {
+            let mut bindings = self
+                .bindings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if bindings.contains_key(run_id) {
+                return;
+            }
+            bindings.insert(run_id.to_string(), workspace_root.to_string());
+            if self.path.as_os_str().is_empty() {
+                return;
+            }
+            bindings.clone()
+        };
+        // A failed write only loses the grouping hint across restarts; the
+        // in-memory binding above still serves this process.
+        let _ = persist(&self.path, &snapshot);
+    }
+
+    /// The recorded workspace root of `run_id`, if any.
+    pub fn workspace_of(&self, run_id: &str) -> Option<String> {
+        self.bindings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+    }
+}
+
+/// Writes `bindings` to `path` atomically (temp file + rename).
+fn persist(path: &Path, bindings: &BTreeMap<String, String>) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(bindings).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, path)
+}
+
+/// Short directory name shown in the sidebar (`/a/zenforge-rs` ->
+/// `zenforge-rs`); a root without a final component is returned unchanged.
+pub fn workspace_name(workspace_root: &str) -> String {
+    Path::new(workspace_root)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| workspace_root.to_string(), str::to_string)
+}
+
+/// The workspace a persisted run belongs to: its recorded binding, else the
+/// server's current `workspace_root`, else `None` when unconfigured.
+fn workspace_of(state: &AppState, run_id: &str) -> Option<String> {
+    state.session_meta.workspace_of(run_id).or_else(|| {
+        state
+            .runtime_config
+            .as_ref()
+            .map(|manager| manager.snapshot().workspace_root)
+    })
+}
+
 /// One row of `GET /runs`: a persisted or in-memory conversation summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct RunSummary {
@@ -24,6 +137,8 @@ pub struct RunSummary {
     pub status: String,
     pub seq: u64,
     pub turn_count: usize,
+    pub workspace: Option<String>,
+    pub workspace_name: Option<String>,
 }
 
 /// One message of the restored transcript.
@@ -111,9 +226,13 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     let mut seen: Vec<String> = Vec::with_capacity(persisted.len());
     let mut runs: Vec<RunSummary> = Vec::with_capacity(persisted.len());
     for checkpoint in &persisted {
-        seen.push(checkpoint.run_id.0.clone());
+        let run_id = checkpoint.run_id.0.clone();
+        seen.push(run_id.clone());
+        let workspace = workspace_of(&state, &run_id);
         runs.push(RunSummary {
-            run_id: checkpoint.run_id.0.clone(),
+            workspace_name: workspace.as_deref().map(workspace_name),
+            workspace,
+            run_id,
             title: title_of(checkpoint),
             status: status_of(checkpoint).to_string(),
             seq: checkpoint.seq,
@@ -130,7 +249,10 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             RunStatus::Completed { .. } => "completed",
             RunStatus::Failed { .. } => "failed",
         };
+        let workspace = workspace_of(&state, &run_id);
         runs.push(RunSummary {
+            workspace_name: workspace.as_deref().map(workspace_name),
+            workspace,
             run_id,
             title: UNTITLED.to_string(),
             status: label.to_string(),
@@ -171,12 +293,15 @@ pub(crate) async fn history(
         .map(|status| status.label())
         .unwrap_or_else(|| status_of(&checkpoint));
 
+    let workspace = workspace_of(&state, &run_id);
     Json(serde_json::json!({
         "run_id": run_id,
         "title": title_of(&checkpoint),
         "status": status,
         "last_seq": checkpoint.seq,
         "turn_count": turn_count_of(&checkpoint),
+        "workspace": workspace,
+        "workspace_name": workspace.as_deref().map(workspace_name),
         "messages": transcript_of(&checkpoint),
     }))
     .into_response()
