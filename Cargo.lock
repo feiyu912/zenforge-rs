@@ -2209,7 +2209,9 @@ dependencies = [
  "zf-policy",
  "zf-runtime",
  "zf-sandbox",
+ "zf-skills",
  "zf-store",
+ "zf-subagent",
  "zf-tools",
  "zf-workflow",
 ]
@@ -2260,6 +2262,8 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "zf-core",
+ "zf-tools",
 ]
 
 [[package]]
@@ -2333,11 +2337,16 @@ dependencies = [
  "tower",
  "zf-approval",
  "zf-core",
+ "zf-goals",
+ "zf-jobs",
+ "zf-mcp",
  "zf-model",
  "zf-policy",
  "zf-runtime",
  "zf-sandbox",
+ "zf-skills",
  "zf-store",
+ "zf-subagent",
  "zf-tools",
 ]
 
@@ -2374,8 +2383,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zf-approval",
  "zf-core",
  "zf-model",
+ "zf-policy",
  "zf-runtime",
  "zf-store",
  "zf-tools",
