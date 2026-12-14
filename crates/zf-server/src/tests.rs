@@ -1264,10 +1264,18 @@ async fn saved_config_is_reloaded_on_restart() {
 
     // A fresh manager loads exactly what was saved.
     let loaded = ModelConfigManager::load(dir.path()).unwrap().unwrap();
-    assert_eq!(loaded.provider, ProviderKind::Openai);
-    assert_eq!(loaded.base_url, "http://example.invalid/v1");
-    assert_eq!(loaded.model, "gpt-persisted");
-    assert_eq!(loaded.api_key, "sk-persisted");
+    let restored_profile = loaded
+        .profiles
+        .iter()
+        .find(|profile| profile.id == loaded.active_profile)
+        .unwrap();
+    assert_eq!(restored_profile.config.provider, ProviderKind::Openai);
+    assert_eq!(
+        restored_profile.config.base_url,
+        "http://example.invalid/v1"
+    );
+    assert_eq!(restored_profile.config.model, "gpt-persisted");
+    assert_eq!(restored_profile.config.api_key, "sk-persisted");
 
     // And a restarted server serves the restored configuration.
     let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
@@ -1282,8 +1290,17 @@ async fn saved_config_is_reloaded_on_restart() {
         },
     );
     let restored = ModelConfigManager::load(dir.path()).unwrap().unwrap();
-    let manager = ModelConfigManager::new(
-        Arc::new(SwappableModelClient::new(restored.build_client().unwrap())),
+    let restored_active = restored
+        .profiles
+        .iter()
+        .find(|profile| profile.id == restored.active_profile)
+        .unwrap()
+        .config
+        .clone();
+    let manager = ModelConfigManager::from_stored(
+        Arc::new(SwappableModelClient::new(
+            restored_active.build_client().unwrap(),
+        )),
         restored,
         dir.path(),
     );
@@ -1324,7 +1341,12 @@ async fn blank_api_key_keeps_the_persisted_key() {
     assert_eq!(value["api_key_set"], true);
 
     let loaded = ModelConfigManager::load(dir.path()).unwrap().unwrap();
-    assert_eq!(loaded.api_key, "sk-keep-me");
+    let active = loaded
+        .profiles
+        .iter()
+        .find(|profile| profile.id == loaded.active_profile)
+        .unwrap();
+    assert_eq!(active.config.api_key, "sk-keep-me");
 }
 
 #[tokio::test]
@@ -1355,29 +1377,495 @@ async fn opencode_defaults_to_the_zen_endpoint_and_public_key() {
     );
 
     let view = manager
-        .apply(model_config::ModelConfigUpdate {
-            provider: "opencode".to_string(),
-            base_url: None,
-            model: None,
-            api_key: None,
-        })
+        .apply(model_config::ModelConfigUpdate::legacy(
+            "opencode", None, None, None,
+        ))
         .await
         .unwrap();
-    assert_eq!(view.provider, "opencode");
-    assert_eq!(view.base_url, model_config::OPENCODE_BASE_URL);
-    assert_eq!(view.model, model_config::OPENCODE_MODEL);
-    assert!(view.api_key_set, "public fallback key must be set");
+    assert_eq!(view.active.provider, "opencode");
+    assert_eq!(view.active.base_url, model_config::OPENCODE_BASE_URL);
+    assert_eq!(view.active.model, model_config::OPENCODE_MODEL);
+    assert!(view.active.api_key_set, "public fallback key must be set");
+}
+
+// ---- persisted session listing and history --------------------------------
+
+use zf_store::SqliteStore;
+
+/// State like [`demo_state`] but backed by a durable SQLite checkpoint store
+/// under `dir`, so `/runs` and `/runs/{id}/history` see persisted sessions.
+fn sqlite_session_state(dir: &Path) -> (AppState, Arc<SqliteStore>) {
+    std::fs::write(dir.join("hello.txt"), "hello from disk\n").unwrap();
+    let script = vec![
+        CompletionResponse::with_tool_calls(
+            "",
+            vec![ToolCall {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                args: serde_json::json!({ "path": "hello.txt" }),
+            }],
+        ),
+        CompletionResponse::text("task complete"),
+    ];
+    let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+    let checkpoints = Arc::new(SqliteStore::open(dir.join("zenforge.db")).unwrap());
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(script)),
+        ToolRegistry::with_builtins(dir).unwrap(),
+        event_log.clone(),
+        Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>,
+        Config {
+            max_steps: 8,
+            workspace_root: dir.to_path_buf(),
+        },
+    );
+    let state =
+        AppState::new(Arc::new(runner), event_log).with_checkpoints(Arc::clone(&checkpoints) as _);
+    (state, checkpoints)
+}
+
+/// Waits for `run_id` to be readable from `GET /runs` with `completed` status.
+async fn wait_for_run_listed(app: &axum::Router, run_id: &str) -> serde_json::Value {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let response = app.clone().oneshot(get_request("/runs")).await.unwrap();
+            let value = response_json(response).await;
+            if let Some(entry) = value["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|run| run["run_id"] == run_id)
+                && entry["status"] == "completed"
+            {
+                return entry.clone();
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("run should appear as completed in GET /runs")
+}
+
+#[tokio::test]
+async fn get_runs_lists_persisted_session_after_run_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _store) = sqlite_session_state(dir.path());
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let entry = wait_for_run_listed(&app, &run_id).await;
+    assert_eq!(entry["run_id"], run_id.as_str());
+    assert_eq!(entry["title"], "read hello.txt");
+    assert_eq!(entry["status"], "completed");
+    assert_eq!(entry["turn_count"], 1);
+    assert!(entry["seq"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn get_runs_merges_in_memory_runs_before_any_checkpoint() {
+    // A run created but never checkpointed (memory store default) still shows
+    // up through the in-memory registry merge.
+    let dir = tempfile::tempdir().unwrap();
+    let base = demo_state(dir.path());
+    let event_log = base.event_log.clone();
+    let app = build_router(base);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = RunId(run_id.clone());
+
+    // Wait for the run to finish writing its log.
+    let path = event_log.events_path(&id);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if path.exists()
+                && let Ok(events) = event_log.read_all(&id).await
+                && events
+                    .iter()
+                    .any(|record| record.event.type_name() == "run_completed")
+            {
+                break;
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("run finishes");
+
+    let response = app.oneshot(get_request("/runs")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    let found = value["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["run_id"] == run_id.as_str())
+        .cloned();
+    assert!(found.is_some(), "in-memory run must be listed: {value}");
+}
+
+#[tokio::test]
+async fn get_run_history_returns_multi_turn_transcript_and_last_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _store) = sqlite_session_state(dir.path());
+    let app = build_router(state);
+
+    // First turn.
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Continue the conversation with a second user message.
+    let response = app
+        .clone()
+        .oneshot(run_request(
+            &format!("/runs/{run_id}/messages?wait=true"),
+            "follow up",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = response_json(response).await;
+    assert_eq!(history["run_id"], run_id.as_str());
+    assert_eq!(history["title"], "read hello.txt");
+    assert_eq!(history["turn_count"], 2);
+    assert!(history["last_seq"].as_u64().unwrap() > 0, "{history}");
+
+    let messages = history["messages"].as_array().unwrap();
+    let users: Vec<&str> = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, vec!["read hello.txt", "follow up"]);
+    let assistants = messages.iter().filter(|m| m["role"] == "assistant").count();
+    assert!(assistants >= 2, "expected assistant replies: {messages:?}");
+}
+
+#[tokio::test]
+async fn get_run_history_is_404_for_unknown_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .oneshot(get_request("/runs/does-not-exist/history"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+// ---- multi-profile model configuration -----------------------------------
+
+fn profile_request(body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/config/model")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn config_model_supports_multiple_profiles_and_switching() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    // Seed two profiles and activate the openai one.
+    let response = app
+        .clone()
+        .oneshot(profile_request(serde_json::json!({
+            "profiles": [
+                { "id": "p-openai", "name": "OpenAI", "provider": "openai",
+                  "base_url": "http://example.invalid/v1", "model": "gpt-a", "api_key": "sk-a" },
+                { "id": "p-fake", "name": "Fake", "provider": "fake",
+                  "base_url": "", "model": "fake" }
+            ],
+            "active_profile": "p-openai",
+            "reasoning_effort": "high"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let doc = response_json(response).await;
+    assert_eq!(doc["active_profile"], "p-openai");
+    assert_eq!(doc["provider"], "openai");
+    assert_eq!(doc["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["reasoning_effort"], "high");
+    // Keys never leak through the document.
+    let text = doc.to_string();
+    assert!(!text.contains("sk-a"), "api key leaked: {text}");
+    assert_eq!(doc["profiles"][0]["api_key_set"], true);
+
+    // Switch active profile with a bare active_profile request.
+    let response = app
+        .clone()
+        .oneshot(profile_request(
+            serde_json::json!({ "active_profile": "p-fake" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let doc = response_json(response).await;
+    assert_eq!(doc["active_profile"], "p-fake");
+    assert_eq!(doc["provider"], "fake");
+
+    let response = app.oneshot(get_request("/config/model")).await.unwrap();
+    let doc = response_json(response).await;
+    assert_eq!(doc["active_profile"], "p-fake");
+    assert_eq!(doc["profiles"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn config_model_rejects_unknown_active_profile_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    let response = app
+        .oneshot(profile_request(
+            serde_json::json!({ "active_profile": "ghost" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn config_model_reasoning_effort_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(profile_request(
+            serde_json::json!({ "reasoning_effort": "medium" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await["reasoning_effort"], "medium");
+
+    let loaded = ModelConfigManager::load(dir.path()).unwrap().unwrap();
+    assert_eq!(loaded.reasoning_effort, crate::ReasoningEffort::Medium);
+
+    // Unknown effort strings are ignored (effort stays unchanged).
+    let response = app
+        .oneshot(profile_request(
+            serde_json::json!({ "reasoning_effort": "galaxy" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await["reasoning_effort"], "medium");
+}
+
+#[tokio::test]
+async fn config_model_test_probes_active_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    // The default fake provider answers without network.
+    let response = app
+        .oneshot(post_json("/config/model/test", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["ok"], true);
+    assert!(value["reply"].as_str().unwrap().contains("fake provider"));
+}
+
+#[tokio::test]
+async fn config_model_test_reports_probe_failure_as_not_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    // An openai profile pointing at a closed port fails the probe cleanly.
+    let response = app
+        .oneshot(post_json(
+            "/config/model/test",
+            serde_json::json!({
+                "provider": "openai",
+                "base_url": "http://127.0.0.1:1/v1",
+                "model": "gpt-x",
+                "api_key": "sk-x"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].is_string(), "{value}");
+}
+
+#[tokio::test]
+async fn config_model_test_404_without_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .oneshot(post_json("/config/model/test", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+// ---- runtime workspace / sandbox configuration ---------------------------
+
+fn runtime_state(dir: &Path) -> AppState {
+    let base = demo_state(dir);
+    let manager = crate::RuntimeConfigManager::new(crate::RuntimeConfig::new(dir), dir);
+    base.with_runtime_config(manager)
+}
+
+#[tokio::test]
+async fn runtime_config_get_and_post_persists_and_validates() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let app = build_router(runtime_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/config/runtime"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let initial = response_json(response).await;
+    assert_eq!(initial["sandbox_mode"], "workspace_write");
+    assert_eq!(initial["approval_mode"], "ask");
+
+    // Valid update persists to runtime-config.json.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({
+                "workspace_root": workspace.to_string_lossy(),
+                "sandbox_mode": "read_only",
+                "approval_mode": "deny_all"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = response_json(response).await;
+    assert_eq!(updated["sandbox_mode"], "read_only");
+    assert_eq!(updated["approval_mode"], "deny_all");
+    assert_eq!(
+        updated["workspace_root"],
+        workspace.to_string_lossy().as_ref()
+    );
+
+    let saved = crate::RuntimeConfigManager::load(dir.path())
+        .unwrap()
+        .expect("runtime config persisted");
+    assert_eq!(saved.sandbox_mode, crate::SandboxMode::ReadOnly);
+    assert_eq!(saved.approval_mode, crate::ApprovalMode::DenyAll);
+    assert_eq!(saved.workspace_root, workspace.to_string_lossy());
+
+    // Non-existent workspace is rejected with 400 and does not overwrite.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({ "workspace_root": "/definitely/not/a/directory/xyz" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Unknown mode strings are rejected.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({ "sandbox_mode": "yolo" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .oneshot(post_json(
+            "/config/runtime",
+            serde_json::json!({ "approval_mode": "perhaps" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn runtime_config_404_without_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/config/runtime"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .oneshot(post_json("/config/runtime", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[test]
-fn webui_includes_the_model_provider_card() {
+fn webui_includes_the_settings_and_session_controls() {
     let html = webui::INDEX_HTML;
     for needle in [
-        "Model Provider",
+        "Settings",
         "/config/model",
+        "/config/model/test",
+        "/config/runtime",
+        "/runs",
+        "/history",
         "opencode",
         "OpenCode Zen",
-        "Save &amp; Apply",
+        "Workspace &amp; Sandbox",
+        "reasoningSelect",
+        "tokenPill",
+        "workspaceMode",
     ] {
         assert!(html.contains(needle), "webui missing `{needle}`");
     }
