@@ -1,0 +1,345 @@
+//! SQLite-backed persistence for event logs and checkpoints.
+//!
+//! A single `rusqlite::Connection` is held behind a `tokio::sync::Mutex` and
+//! every operation runs its short, blocking SQLite call inline while holding
+//! the lock. That is an explicit MVP trade-off: it keeps the store dependency
+//! free of a connection pool and of a dedicated blocking thread, at the cost of
+//! serialising all store access and briefly blocking the async executor. Move
+//! to `tokio::task::spawn_blocking` (or a dedicated writer thread) before
+//! throughput or executor latency matters.
+//!
+//! Layout (single file DB, one row per event record and per checkpoint save):
+//!
+//! * `events(run_id, seq, payload)` — `payload` is the serialised
+//!   [`EventRecord`], primary key `(run_id, seq)` keeps appends idempotent-safe.
+//! * `checkpoints(run_id, seq, state, messages)` — latest checkpoint per run.
+//! * `checkpoint_history(run_id, seq, state, messages)` — every save appended,
+//!   ordered by SQLite `rowid` (insertion order).
+
+use std::path::Path;
+
+use async_trait::async_trait;
+use rusqlite::{Connection, OptionalExtension, params};
+use tokio::sync::Mutex;
+use zf_core::{EventRecord, Message, Result, RunId, ZfError};
+
+use crate::checkpoint::{Checkpoint, CheckpointState, CheckpointStore};
+use crate::eventlog::EventLog;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS events (
+    run_id  TEXT    NOT NULL,
+    seq     INTEGER NOT NULL,
+    payload TEXT    NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    run_id   TEXT    PRIMARY KEY,
+    seq      INTEGER NOT NULL,
+    state    TEXT    NOT NULL,
+    messages TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoint_history (
+    run_id   TEXT    NOT NULL,
+    seq      INTEGER NOT NULL,
+    state    TEXT    NOT NULL,
+    messages TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoint_history_run
+    ON checkpoint_history (run_id, seq);
+";
+
+/// SQLite implementation of both [`EventLog`] and [`CheckpointStore`].
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    /// Opens (creating if needed) the database file at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).map_err(sqlite_err)?;
+        Self::from_connection(conn)
+    }
+
+    /// Opens a throw-away in-memory database (useful for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self> {
+        conn.execute_batch(SCHEMA).map_err(sqlite_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Returns every checkpoint ever saved for `run_id`, in save order.
+    pub async fn load_history(&self, run_id: &RunId) -> Result<Vec<Checkpoint>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, state, messages FROM checkpoint_history \
+                 WHERE run_id = ?1 ORDER BY rowid ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![run_id.0], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+        let mut checkpoints = Vec::new();
+        for row in rows {
+            let (seq, state, messages) = row.map_err(sqlite_err)?;
+            checkpoints.push(decode_checkpoint(run_id, seq, &state, &messages)?);
+        }
+        Ok(checkpoints)
+    }
+
+    /// Returns the most recent checkpoints saved with `seq` for `run_id`.
+    pub async fn load_at(&self, run_id: &RunId, seq: u64) -> Result<Option<Checkpoint>> {
+        let conn = self.conn.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT seq, state, messages FROM checkpoint_history \
+                 WHERE run_id = ?1 AND seq = ?2 ORDER BY rowid DESC LIMIT 1",
+                params![run_id.0, seq_to_i64(seq)?],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        row.map(|(seq, state, messages)| decode_checkpoint(run_id, seq, &state, &messages))
+            .transpose()
+    }
+}
+
+#[async_trait]
+impl EventLog for SqliteStore {
+    async fn append(&self, run_id: &RunId, record: &EventRecord) -> Result<()> {
+        let payload = serde_json::to_string(record)?;
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO events (run_id, seq, payload) VALUES (?1, ?2, ?3)",
+            params![run_id.0, seq_to_i64(record.seq)?, payload],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    async fn read_all(&self, run_id: &RunId) -> Result<Vec<EventRecord>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare("SELECT payload FROM events WHERE run_id = ?1 ORDER BY seq ASC")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![run_id.0], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let payload = row.map_err(sqlite_err)?;
+            let record = serde_json::from_str(&payload).map_err(|error| {
+                ZfError::Store(format!("events payload for run {}: {error}", run_id.0))
+            })?;
+            records.push(record);
+        }
+        Ok(records)
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for SqliteStore {
+    async fn save(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let seq = seq_to_i64(checkpoint.seq)?;
+        let state = encode_state(checkpoint.state)?;
+        let messages = serde_json::to_string(&checkpoint.messages)?;
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        tx.execute(
+            "INSERT INTO checkpoints (run_id, seq, state, messages) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(run_id) DO UPDATE SET \
+                 seq = excluded.seq, \
+                 state = excluded.state, \
+                 messages = excluded.messages",
+            params![checkpoint.run_id.0, seq, state, messages],
+        )
+        .map_err(sqlite_err)?;
+        tx.execute(
+            "INSERT INTO checkpoint_history (run_id, seq, state, messages) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![checkpoint.run_id.0, seq, state, messages],
+        )
+        .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    async fn load(&self, run_id: &RunId) -> Result<Option<Checkpoint>> {
+        let conn = self.conn.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT seq, state, messages FROM checkpoints WHERE run_id = ?1",
+                params![run_id.0],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        row.map(|(seq, state, messages)| decode_checkpoint(run_id, seq, &state, &messages))
+            .transpose()
+    }
+}
+
+fn sqlite_err(error: rusqlite::Error) -> ZfError {
+    ZfError::Store(format!("sqlite: {error}"))
+}
+
+fn seq_to_i64(seq: u64) -> Result<i64> {
+    i64::try_from(seq)
+        .map_err(|_| ZfError::Store(format!("seq {seq} does not fit in SQLite INTEGER")))
+}
+
+fn seq_from_i64(seq: i64) -> u64 {
+    seq as u64
+}
+
+fn encode_state(state: CheckpointState) -> Result<String> {
+    Ok(serde_json::to_value(state)?
+        .as_str()
+        .ok_or_else(|| ZfError::Store("checkpoint state did not serialise as a string".into()))?
+        .to_string())
+}
+
+fn decode_state(raw: &str) -> Result<CheckpointState> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .map_err(|error| ZfError::Store(format!("invalid checkpoint state {raw:?}: {error}")))
+}
+
+fn decode_checkpoint(run_id: &RunId, seq: i64, state: &str, messages: &str) -> Result<Checkpoint> {
+    let messages: Vec<Message> = serde_json::from_str(messages).map_err(|error| {
+        ZfError::Store(format!("checkpoint messages for run {}: {error}", run_id.0))
+    })?;
+    Ok(Checkpoint {
+        run_id: run_id.clone(),
+        seq: seq_from_i64(seq),
+        state: decode_state(state)?,
+        messages,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_core::{Event, RunId};
+
+    fn sample_checkpoint(run_id: &RunId, seq: u64, state: CheckpointState) -> Checkpoint {
+        Checkpoint {
+            run_id: run_id.clone(),
+            seq,
+            state,
+            messages: vec![Message::user("hi"), Message::assistant("hello")],
+        }
+    }
+
+    #[tokio::test]
+    async fn events_roundtrip_in_seq_order() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run_id = RunId::new();
+        for seq in 0..3u64 {
+            store
+                .append(
+                    &run_id,
+                    &EventRecord::new(
+                        seq,
+                        Event::RunCompleted {
+                            content: format!("done-{seq}"),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let events = store.read_all(&run_id).await.unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(events[2].event.type_name(), "run_completed");
+
+        assert!(store.read_all(&RunId::new()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_keeps_latest_and_appends_history() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run_id = RunId::new();
+        let created = sample_checkpoint(&run_id, 0, CheckpointState::Created);
+        let completed = sample_checkpoint(&run_id, 7, CheckpointState::Completed);
+
+        store.save(&created).await.unwrap();
+        store.save(&completed).await.unwrap();
+        // Re-saving the same seq is the "latest wins, history keeps both" case.
+        let retried = sample_checkpoint(&run_id, 7, CheckpointState::ToolTurn);
+        store.save(&retried).await.unwrap();
+
+        assert_eq!(store.load(&run_id).await.unwrap(), Some(retried.clone()));
+
+        let history = store.load_history(&run_id).await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0], created);
+        assert_eq!(history[1], completed);
+        assert_eq!(history[2], retried);
+
+        assert_eq!(store.load_at(&run_id, 7).await.unwrap(), Some(retried));
+        assert_eq!(store.load_at(&run_id, 0).await.unwrap(), Some(created));
+        assert_eq!(store.load_at(&run_id, 99).await.unwrap(), None);
+        assert_eq!(store.load(&RunId::new()).await.unwrap(), None);
+        assert!(store.load_history(&RunId::new()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reopens_persisted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("nested/zenforge.db");
+        let run_id = RunId::new();
+        let checkpoint = sample_checkpoint(&run_id, 4, CheckpointState::ToolTurn);
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            store
+                .append(
+                    &run_id,
+                    &EventRecord::new(0, Event::RunFailed { error: "x".into() }),
+                )
+                .await
+                .unwrap();
+            store.save(&checkpoint).await.unwrap();
+        }
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.load(&run_id).await.unwrap(), Some(checkpoint.clone()));
+        assert_eq!(store.load_history(&run_id).await.unwrap(), vec![checkpoint]);
+        assert_eq!(store.read_all(&run_id).await.unwrap().len(), 1);
+    }
+}
