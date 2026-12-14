@@ -6,6 +6,12 @@
 //! and checkpoints persist in `<data-dir>/zenforge.db`.
 //! `--provider openai|anthropic` swaps the scripted fake model for a real one
 //! built from the environment.
+//!
+//! Four opt-in flags widen what one server instance can do: `--skills <dir>`
+//! appends a rendered skill catalog to every run's system prompt,
+//! `--streaming` records `ModelDelta` events, `--mcp <cmd...>` bridges
+//! subprocess MCP servers into the tool registry, and `--subagents` installs
+//! the `task` tool backed by the default `helper` roster.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,11 +19,13 @@ use std::time::Duration;
 
 use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
 use zf_core::{Config, ToolCall};
+use zf_mcp::{bridge::register_mcp_tools, client::McpClient, transport::StdioTransport};
 use zf_model::{AnthropicClient, CompletionResponse, ModelClient, OpenAiClient};
 use zf_policy::{Policy, RuleSet};
 use zf_runtime::{Gates, Runner};
 use zf_server::{AppState, CyclingFakeModel, serve};
-use zf_store::{JsonlEventLog, SqliteStore};
+use zf_store::{CheckpointStore, EventLog, JsonlEventLog, SqliteStore};
+use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool};
 use zf_tools::ToolRegistry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +33,16 @@ enum Provider {
     Fake,
     Openai,
     Anthropic,
+}
+
+impl Provider {
+    fn label(self) -> &'static str {
+        match self {
+            Provider::Fake => "fake",
+            Provider::Openai => "openai",
+            Provider::Anthropic => "anthropic",
+        }
+    }
 }
 
 /// Command-line arguments for the server binary.
@@ -35,17 +53,36 @@ struct Args {
     policy: Option<PathBuf>,
     approve_auto: bool,
     no_sandbox: bool,
+    /// Directory rendered into every run's system prompt.
+    skills: Option<PathBuf>,
+    /// Whether model calls stream their deltas.
+    streaming: bool,
+    /// One subprocess MCP server per entry: program followed by its arguments.
+    mcp: Vec<Vec<String>>,
+    /// Whether the `task` tool with the default `helper` roster is installed.
+    subagents: bool,
 }
 
 impl Args {
     fn parse() -> Result<Self, String> {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    /// Parses one argument stream, without the program name.
+    fn parse_from<I>(mut args: I) -> Result<Self, String>
+    where
+        I: Iterator<Item = String>,
+    {
         let mut addr = String::from("127.0.0.1:8787");
         let mut data_dir = PathBuf::from(".zenforge-rs");
         let mut provider = Provider::Fake;
         let mut policy = None;
         let mut approve_auto = false;
         let mut no_sandbox = false;
-        let mut args = std::env::args().skip(1);
+        let mut skills = None;
+        let mut streaming = false;
+        let mut mcp: Vec<Vec<String>> = Vec::new();
+        let mut subagents = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--addr" => {
@@ -79,10 +116,42 @@ impl Args {
                 }
                 "--approve-auto" => approve_auto = true,
                 "--no-sandbox" => no_sandbox = true,
+                "--skills" => {
+                    skills = Some(PathBuf::from(
+                        args.next()
+                            .ok_or_else(|| "--skills requires a value".to_string())?,
+                    ));
+                }
+                "--streaming" => streaming = true,
+                "--subagents" => subagents = true,
+                "--mcp" => {
+                    // The command runs to the next `--` separator (swallowed)
+                    // or the end of the arguments; a leading `--` after
+                    // `--mcp` is accepted too, so flags cannot be mistaken for
+                    // a program name. Repeat the flag for more servers.
+                    let mut command: Vec<String> = Vec::new();
+                    let mut leading_separator = true;
+                    for token in args.by_ref() {
+                        if token == "--" {
+                            if leading_separator && command.is_empty() {
+                                leading_separator = false;
+                                continue;
+                            }
+                            break;
+                        }
+                        leading_separator = false;
+                        command.push(token);
+                    }
+                    if command.is_empty() {
+                        return Err("--mcp requires a command".to_string());
+                    }
+                    mcp.push(command);
+                }
                 other => {
                     return Err(format!(
                         "unknown argument `{other}`\nusage: zf-server [--addr <host:port>] [--data-dir <path>] \
-[--provider fake|openai|anthropic] [--policy <file>] [--approve-auto] [--no-sandbox]"
+[--provider fake|openai|anthropic] [--policy <file>] [--approve-auto] [--no-sandbox] \
+[--skills <dir>] [--streaming] [--subagents] [--mcp [--] <cmd> [args...] [-- ...]]"
                     ));
                 }
             }
@@ -94,6 +163,10 @@ impl Args {
             policy,
             approve_auto,
             no_sandbox,
+            skills,
+            streaming,
+            mcp,
+            subagents,
         })
     }
 }
@@ -117,13 +190,22 @@ async fn main() -> std::io::Result<()> {
     let workspace = std::env::current_dir()?;
     let state = build_state(&workspace, &args).await?;
     println!(
-        "zf-server listening on http://{addr} (data dir: {}, approvals: {})",
+        "zf-server listening on http://{addr} (data dir: {}, provider: {}, sandbox: {}, \
+approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {})",
         args.data_dir.display(),
+        args.provider.label(),
+        if args.no_sandbox { "off" } else { "default" },
         if args.approve_auto {
             "auto-approved"
         } else {
             "GET /approvals"
-        }
+        },
+        if args.streaming { "on" } else { "off" },
+        args.skills
+            .as_ref()
+            .map_or_else(|| "off".to_string(), |dir| dir.display().to_string()),
+        args.mcp.len(),
+        if args.subagents { "helper" } else { "off" },
     );
     serve(state, addr).await
 }
@@ -163,6 +245,84 @@ fn spawn_auto_approver(broker: Arc<ApprovalBroker>) {
     });
 }
 
+/// Names the registry prefix for one MCP command: the program's file name.
+fn server_label(program: &str) -> String {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .to_string()
+}
+
+/// Spawns each configured MCP server and bridges its tools into `registry`.
+///
+/// Every advertised tool lands under `<program>.<tool>`, so two servers
+/// exposing the same tool name stay distinguishable. Returns the number of
+/// tools registered.
+async fn register_mcp_servers(
+    registry: &mut ToolRegistry,
+    commands: &[Vec<String>],
+) -> std::io::Result<usize> {
+    let mut registered = 0;
+    for command in commands {
+        let program = &command[0];
+        let argv: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+        let transport = StdioTransport::spawn(program, &argv).map_err(|error| {
+            std::io::Error::other(format!("spawn mcp server {program}: {error}"))
+        })?;
+        let client = McpClient::connect(transport).await.map_err(|error| {
+            std::io::Error::other(format!("connect mcp server {program}: {error}"))
+        })?;
+        let count = register_mcp_tools(registry, Arc::new(client), &server_label(program))
+            .await
+            .map_err(|error| {
+                std::io::Error::other(format!("register mcp tools from {program}: {error}"))
+            })?
+            .len();
+        registered += count;
+    }
+    Ok(registered)
+}
+
+/// Adds the `task` tool to `tools`, backed by a subagent orchestrator over the
+/// same model, event log, checkpoints and config.
+///
+/// The returned registry holds a copy of every tool already in `tools` plus
+/// `task`, so the parent run can still reach the originals. Subagent runs use
+/// the pre-`task` registry, which keeps delegation one level deep.
+fn install_task_tool(
+    tools: ToolRegistry,
+    model: Arc<dyn ModelClient>,
+    event_log: Arc<dyn EventLog>,
+    checkpoints: Arc<dyn CheckpointStore>,
+    config: Config,
+) -> std::io::Result<ToolRegistry> {
+    let base = Arc::new(tools);
+    let allowed_tools: Vec<String> = base.names().into_iter().map(str::to_string).collect();
+    let spec = SubagentSpec {
+        name: "helper".to_string(),
+        system_prompt: "You are a helper subagent.".to_string(),
+        allowed_tools,
+    };
+    let orchestrator = Arc::new(SubagentOrchestrator::new(
+        model,
+        event_log,
+        checkpoints,
+        Arc::clone(&base),
+        config,
+    ));
+    let task_tool = TaskTool::new(orchestrator, vec![spec]).map_err(std::io::Error::other)?;
+
+    let mut outer = ToolRegistry::new();
+    for name in base.names() {
+        if let Some(tool) = base.get(name) {
+            outer.register(tool);
+        }
+    }
+    outer.register(task_tool);
+    Ok(outer)
+}
+
 /// Builds the shared state: JSONL events under `<data-dir>/sessions`, SQLite
 /// checkpoints in `<data-dir>/zenforge.db`, sandboxed builtin tools, and the
 /// policy/approval gates the flags ask for.
@@ -185,12 +345,14 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         SqliteStore::open(args.data_dir.join("zenforge.db"))
             .map_err(|error| std::io::Error::other(format!("open checkpoint db: {error}")))?,
     );
-    let tools = if args.no_sandbox {
+    let mut tools = if args.no_sandbox {
         ToolRegistry::with_builtins(workspace)
     } else {
         ToolRegistry::with_builtins_sandboxed(workspace, zf_sandbox::default_sandbox(workspace))
     }
     .map_err(|error| std::io::Error::other(format!("failed to build tools: {error}")))?;
+
+    register_mcp_servers(&mut tools, &args.mcp).await?;
 
     let broker = Arc::new(ApprovalBroker::new());
     if args.approve_auto {
@@ -212,21 +374,179 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         ..Gates::default()
     };
 
-    let runner = Runner::new(
-        model,
-        tools,
-        event_log.clone(),
-        checkpoints,
-        Config {
-            max_steps: 16,
-            workspace_root: workspace.to_path_buf(),
-        },
-    )
-    .with_gates(gates);
+    let config = Config {
+        max_steps: 16,
+        workspace_root: workspace.to_path_buf(),
+    };
 
-    Ok(AppState::with_approvals(
+    // Subagents get the registry without `task`, so delegation cannot recurse.
+    if args.subagents {
+        tools = install_task_tool(
+            tools,
+            Arc::clone(&model),
+            event_log.clone(),
+            checkpoints.clone(),
+            config.clone(),
+        )?;
+    }
+
+    let mut runner =
+        Runner::new(model, tools, event_log.clone(), checkpoints, config).with_gates(gates);
+    if args.streaming {
+        runner = runner.with_streaming(true);
+    }
+    if let Some(dir) = &args.skills {
+        match zf_skills::load_system_prompt(dir)
+            .map_err(|error| std::io::Error::other(format!("load skills: {error}")))?
+        {
+            Some(prompt) => runner = runner.with_system_prompt(prompt),
+            None => eprintln!("--skills {}: no skills found", dir.display()),
+        }
+    }
+
+    Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
         Some(broker),
+        Some(Arc::new(zf_jobs::JobManager::new())),
+        None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(tokens: &[&str]) -> Result<Args, String> {
+        Args::parse_from(tokens.iter().map(|token| token.to_string()))
+    }
+
+    #[test]
+    fn defaults_keep_the_previous_behaviour() {
+        let args = parse(&[]).unwrap();
+        assert_eq!(args.provider, Provider::Fake);
+        assert!(!args.no_sandbox);
+        assert!(!args.approve_auto);
+        assert!(args.skills.is_none());
+        assert!(!args.streaming);
+        assert!(args.mcp.is_empty());
+        assert!(!args.subagents);
+    }
+
+    #[test]
+    fn new_flags_parse() {
+        let args = parse(&[
+            "--skills",
+            "/tmp/skills",
+            "--streaming",
+            "--subagents",
+            "--no-sandbox",
+        ])
+        .unwrap();
+        assert_eq!(args.skills.as_deref(), Some(Path::new("/tmp/skills")));
+        assert!(args.streaming);
+        assert!(args.subagents);
+        assert!(args.no_sandbox);
+    }
+
+    #[test]
+    fn mcp_groups_split_on_double_dash() {
+        let args = parse(&[
+            "--mcp",
+            "npx",
+            "-y",
+            "server-a",
+            "--",
+            "--mcp",
+            "--",
+            "bun",
+            "server-b",
+            "--",
+            "--streaming",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.mcp,
+            vec![
+                vec!["npx".to_string(), "-y".to_string(), "server-a".to_string()],
+                vec!["bun".to_string(), "server-b".to_string()],
+            ]
+        );
+        assert!(args.streaming);
+    }
+
+    #[test]
+    fn mcp_without_a_command_is_rejected() {
+        assert!(parse(&["--mcp"]).is_err());
+        assert!(parse(&["--mcp", "--"]).is_err());
+    }
+
+    #[test]
+    fn server_label_is_the_program_file_name() {
+        assert_eq!(server_label("npx"), "npx");
+        assert_eq!(server_label("/usr/local/bin/my-server"), "my-server");
+    }
+
+    /// A minimal newline-delimited MCP server: it answers the initialize
+    /// exchange (id 1) and `tools/list` (id 2) with one scripted tool.
+    const FAKE_MCP_SERVER: &str = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"0.0.0"}}}'
+      ;;
+    *'"id":2'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]}}'
+      ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn mcp_servers_are_spawned_and_their_tools_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-mcp.sh");
+        std::fs::write(&script, FAKE_MCP_SERVER).unwrap();
+
+        let mut registry = ToolRegistry::new();
+        let count = register_mcp_servers(
+            &mut registry,
+            &[vec!["/bin/sh".to_string(), script.display().to_string()]],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(registry.names(), vec!["sh.echo"]);
+        let echo = registry.get("sh.echo").expect("sh.echo is registered");
+        assert_eq!(echo.description(), "Echo");
+    }
+
+    #[tokio::test]
+    async fn task_tool_is_added_on_top_of_every_base_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "hi\n").unwrap();
+        let base = ToolRegistry::with_builtins(dir.path()).unwrap();
+        let base_names: Vec<String> = base.names().into_iter().map(str::to_string).collect();
+        assert!(!base_names.is_empty());
+
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let outer = install_task_tool(
+            base,
+            Arc::new(CyclingFakeModel::new(vec![CompletionResponse::text("ok")])),
+            event_log,
+            Arc::new(zf_store::MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 2,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        )
+        .unwrap();
+
+        let names: Vec<String> = outer.names().into_iter().map(str::to_string).collect();
+        for name in &base_names {
+            assert!(names.contains(name), "missing base tool {name}");
+        }
+        assert!(names.contains(&"task".to_string()));
+        assert_eq!(names.len(), base_names.len() + 1);
+    }
 }
