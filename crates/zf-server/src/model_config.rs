@@ -7,16 +7,25 @@
 //! `<data-dir>/model-config.json` (mode `0600` on Unix) so the next start
 //! picks it up. The API never returns the stored key in plaintext; reads
 //! only report whether one is set.
+//!
+//! The file holds a list of named [`ModelProfile`]s plus the
+//! `active_profile` id and the run-wide `reasoning_effort`. A legacy
+//! single-config document (the [`ModelConfig`] shape written by earlier
+//! versions) still parses: on load it is folded into one `default` profile.
 
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use zf_model::{AnthropicClient, FakeModel, ModelClient, OpenAiClient, SwappableModelClient};
+use zf_core::Message;
+use zf_model::{
+    AnthropicClient, CompletionRequest, FakeModel, ModelClient, OpenAiClient, SwappableModelClient,
+};
 
 use crate::AppState;
 
@@ -37,6 +46,11 @@ const OPENAI_MODEL: &str = "gpt-4o-mini";
 /// Public Anthropic endpoint; also the default for the `anthropic` provider.
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
+
+/// Profile id given to the automatically created profile.
+pub const DEFAULT_PROFILE_ID: &str = "default";
+/// How long the connectivity probe waits for the provider to answer.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which wire protocol (and which provider) the active model speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,8 +103,43 @@ impl ProviderKind {
     }
 }
 
-/// Persisted provider configuration. `api_key` is stored here but never
-/// serialized into an API response.
+/// How hard the active model is asked to think. `Auto` leaves the choice to
+/// the provider; the rest are advisory hints surfaced to the client and
+/// stored in the config file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// Parses the storage/wire name; `None` for anything unknown.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Persisted provider configuration for one profile. `api_key` is stored but
+/// never serialized into an API response.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub provider: ProviderKind,
@@ -111,14 +160,37 @@ impl ModelConfig {
         }
     }
 
-    /// Builds the key-free view returned by `GET /config/model`.
-    fn public(&self) -> ModelConfigView {
-        ModelConfigView {
-            provider: self.provider.as_str(),
-            base_url: self.base_url.clone(),
-            model: self.model.clone(),
-            api_key_set: !self.api_key.is_empty(),
+    /// Applies a legacy `(provider, base_url, model, api_key)` update on top
+    /// of `self`, returning the updated configuration.
+    fn merged(&self, request: &ModelConfigMerge) -> Result<ModelConfig, String> {
+        let provider = ProviderKind::parse(&request.provider)
+            .ok_or_else(|| format!("unknown provider `{}`", request.provider))?;
+        let base_url = match request.base_url.as_deref().map(str::trim) {
+            Some(value) if !value.is_empty() => value.to_string(),
+            _ => provider.default_base_url().to_string(),
+        };
+        let model = match request.model.as_deref().map(str::trim) {
+            Some(value) if !value.is_empty() => value.to_string(),
+            _ => provider.default_model().to_string(),
+        };
+        let api_key = match request.api_key.as_deref().map(str::trim) {
+            Some(value) if !value.is_empty() => value.to_string(),
+            _ => self.api_key.clone(),
+        };
+        Ok(ModelConfig {
+            provider,
+            base_url,
+            model,
+            api_key,
+        })
+    }
+
+    /// Fills the OpenCode public-key fallback for a key-less OpenCode config.
+    fn with_provider_fallback(mut self) -> ModelConfig {
+        if self.provider == ProviderKind::Opencode && self.api_key.is_empty() {
+            self.api_key = OPENCODE_PUBLIC_KEY.to_string();
         }
+        self
     }
 
     /// Builds a live model client from this configuration.
@@ -157,7 +229,39 @@ impl ModelConfig {
     }
 }
 
-/// Key-free configuration view. There is no field that can carry the secret.
+/// The four legacy update fields, with `provider` already required.
+#[derive(Clone, Debug)]
+struct ModelConfigMerge {
+    provider: String,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+}
+
+/// One named, selectable provider configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(flatten)]
+    pub config: ModelConfig,
+}
+
+impl ModelProfile {
+    /// Builds a profile from a config, deriving the name from the model id.
+    fn from_config(id: impl Into<String>, config: ModelConfig) -> Self {
+        let name = format!("{} · {}", config.provider.as_str(), config.model);
+        Self {
+            id: id.into(),
+            name,
+            config,
+        }
+    }
+}
+
+/// Key-free configuration view of the active profile. There is no field that
+/// can carry the secret.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelConfigView {
     pub provider: &'static str,
@@ -166,16 +270,144 @@ pub struct ModelConfigView {
     pub api_key_set: bool,
 }
 
-/// Owns the swappable client, the active configuration, and where it persists.
+/// Key-free view of one stored profile.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelProfileView {
+    pub id: String,
+    pub name: String,
+    pub provider: &'static str,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_set: bool,
+    pub active: bool,
+}
+
+impl ModelProfile {
+    fn public(&self, active: bool) -> ModelProfileView {
+        ModelProfileView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider: self.config.provider.as_str(),
+            base_url: self.config.base_url.clone(),
+            model: self.config.model.clone(),
+            api_key_set: !self.config.api_key.is_empty(),
+            active,
+        }
+    }
+}
+
+/// Full key-free `GET /config/model` document.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelConfigDocument {
+    #[serde(flatten)]
+    pub active: ModelConfigView,
+    pub active_profile: String,
+    pub reasoning_effort: &'static str,
+    pub profiles: Vec<ModelProfileView>,
+}
+
+/// The persisted document shape: profiles, the active pointer, and the
+/// reasoning effort. Legacy single-config files deserialize through this
+/// structure's custom loader.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredConfig {
+    #[serde(default)]
+    pub profiles: Vec<ModelProfile>,
+    #[serde(default)]
+    pub active_profile: String,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
+}
+
+impl StoredConfig {
+    /// Wraps a single legacy `ModelConfig` as the one `default` profile.
+    pub fn from_legacy(config: ModelConfig) -> Self {
+        Self {
+            profiles: vec![ModelProfile::from_config(DEFAULT_PROFILE_ID, config)],
+            active_profile: DEFAULT_PROFILE_ID.to_string(),
+            reasoning_effort: ReasoningEffort::default(),
+        }
+    }
+
+    /// Parses a stored document, accepting both the profiles shape and the
+    /// legacy single-config shape.
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|error| format!("invalid JSON: {error}"))?;
+        if value.get("profiles").is_some() {
+            let mut stored: StoredConfig =
+                serde_json::from_value(value).map_err(|error| format!("parse: {error}"))?;
+            stored.normalize();
+            Ok(stored)
+        } else {
+            let legacy: ModelConfig =
+                serde_json::from_value(value).map_err(|error| format!("parse: {error}"))?;
+            Ok(Self::from_legacy(legacy))
+        }
+    }
+
+    /// Repairs an empty profile list or a dangling active pointer.
+    fn normalize(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(ModelProfile::from_config(
+                DEFAULT_PROFILE_ID,
+                ModelConfig::fake(),
+            ));
+        }
+        if self.active_profile.trim().is_empty()
+            || !self.profiles.iter().any(|p| p.id == self.active_profile)
+        {
+            self.active_profile = self.profiles[0].id.clone();
+        }
+    }
+
+    /// The active profile, falling back to the first stored profile.
+    fn active(&self) -> Option<&ModelProfile> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == self.active_profile)
+            .or_else(|| self.profiles.first())
+    }
+
+    /// The key-free view served to clients.
+    fn document(&self) -> ModelConfigDocument {
+        let active = self.active();
+        let config = active
+            .map(|profile| profile.config.clone())
+            .unwrap_or_else(ModelConfig::fake);
+        let id = active
+            .map(|profile| profile.id.clone())
+            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+        ModelConfigDocument {
+            active: ModelConfigView {
+                provider: config.provider.as_str(),
+                base_url: config.base_url.clone(),
+                model: config.model.clone(),
+                api_key_set: !config.api_key.is_empty(),
+            },
+            active_profile: id,
+            reasoning_effort: self.reasoning_effort.as_str(),
+            profiles: self
+                .profiles
+                .iter()
+                .map(|profile| profile.public(profile.id == self.active_profile))
+                .collect(),
+        }
+    }
+}
+
+/// Owns the swappable client, the stored profile document, and where it
+/// persists.
 #[derive(Clone)]
 pub struct ModelConfigManager {
     swappable: Arc<SwappableModelClient>,
-    current: Arc<RwLock<ModelConfig>>,
+    stored: Arc<RwLock<StoredConfig>>,
     path: PathBuf,
 }
 
 impl ModelConfigManager {
-    /// Builds a manager around an already-installed swappable client.
+    /// Builds a manager around an already-installed swappable client. The
+    /// supplied `current` config becomes the active `default` profile.
     pub fn new(
         swappable: Arc<SwappableModelClient>,
         current: ModelConfig,
@@ -183,7 +415,22 @@ impl ModelConfigManager {
     ) -> Self {
         Self {
             swappable,
-            current: Arc::new(RwLock::new(current)),
+            stored: Arc::new(RwLock::new(StoredConfig::from_legacy(current))),
+            path: data_dir.join(CONFIG_FILE),
+        }
+    }
+
+    /// Builds a manager from an already-loaded profile document.
+    pub fn from_stored(
+        swappable: Arc<SwappableModelClient>,
+        stored: StoredConfig,
+        data_dir: &std::path::Path,
+    ) -> Self {
+        let mut stored = stored;
+        stored.normalize();
+        Self {
+            swappable,
+            stored: Arc::new(RwLock::new(stored)),
             path: data_dir.join(CONFIG_FILE),
         }
     }
@@ -194,10 +441,13 @@ impl ModelConfigManager {
     }
 
     /// Loads the persisted configuration from `<data_dir>/model-config.json`.
-    pub fn load(data_dir: &std::path::Path) -> std::io::Result<Option<ModelConfig>> {
+    ///
+    /// Accepts the profiles document as well as the legacy single-config
+    /// shape; returns `None` when no file exists.
+    pub fn load(data_dir: &std::path::Path) -> std::io::Result<Option<StoredConfig>> {
         let path = data_dir.join(CONFIG_FILE);
         match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            Ok(bytes) => StoredConfig::parse(&bytes).map(Some).map_err(|error| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("parse {}: {error}", path.display()),
@@ -208,58 +458,265 @@ impl ModelConfigManager {
         }
     }
 
-    /// Returns a snapshot of the active configuration.
+    /// Returns a snapshot of the active profile's configuration.
     pub fn snapshot(&self) -> ModelConfig {
-        self.current
+        self.stored
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .active()
+            .map(|profile| profile.config.clone())
+            .unwrap_or_else(ModelConfig::fake)
     }
 
-    /// Validates `request`, swaps in the rebuilt client, and persists it.
+    /// The key-free full document served by `GET /config/model`.
+    pub fn document(&self) -> ModelConfigDocument {
+        self.stored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .document()
+    }
+
+    /// The current reasoning effort.
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.stored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reasoning_effort
+    }
+
+    /// Applies a `POST /config/model` update against the active profile, or
+    /// the full document mutation when profiles are supplied.
     ///
-    /// A blank `api_key` keeps the currently stored key, so an operator can
-    /// edit the URL/model without re-typing the secret. Returns the key-free
-    /// view of the now-active configuration.
-    pub async fn apply(&self, request: ModelConfigUpdate) -> Result<ModelConfigView, String> {
-        let provider = ProviderKind::parse(&request.provider)
-            .ok_or_else(|| format!("unknown provider `{}`", request.provider))?;
+    /// A request carrying `profiles` replaces the profile list (with any
+    /// `active_profile`/`reasoning_effort` fields applied); otherwise the
+    /// legacy `provider`/`base_url`/`model`/`api_key` fields update the
+    /// currently active profile in place. A blank `api_key` keeps the
+    /// currently stored key. Returns the resulting document.
+    pub async fn apply(&self, request: ModelConfigUpdate) -> Result<ModelConfigDocument, String> {
+        let mut next = self
+            .stored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
 
-        let previous = self.snapshot();
-        let base_url = match request.base_url.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => value.to_string(),
-            _ => provider.default_base_url().to_string(),
-        };
-        let model = match request.model.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => value.to_string(),
-            _ => provider.default_model().to_string(),
-        };
-        let api_key = match request.api_key.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => value.to_string(),
-            _ => previous.api_key.clone(),
-        };
+        if let Some(profiles) = request.profiles {
+            next.profiles = profiles;
+            if let Some(id) = request
+                .active_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                next.active_profile = id.to_string();
+            }
+            if let Some(effort) = request
+                .reasoning_effort
+                .as_deref()
+                .and_then(ReasoningEffort::parse)
+            {
+                next.reasoning_effort = effort;
+            }
+            next.normalize();
+        } else {
+            if let Some(effort) = request
+                .reasoning_effort
+                .as_deref()
+                .and_then(ReasoningEffort::parse)
+            {
+                next.reasoning_effort = effort;
+            }
+            // A bare `active_profile` switches profiles without editing fields.
+            if request.provider.is_none()
+                && let Some(id) = request
+                    .active_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            {
+                if !next.profiles.iter().any(|profile| profile.id == id) {
+                    return Err(format!("unknown profile `{id}`"));
+                }
+                next.active_profile = id.to_string();
+            }
+            if let Some(requested) = request.provider.as_deref() {
+                let target_id = request
+                    .active_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(next.active_profile.as_str())
+                    .to_string();
 
-        let mut next = ModelConfig {
-            provider,
-            base_url,
-            model,
-            api_key,
-        };
-        if next.provider == ProviderKind::Opencode && next.api_key.is_empty() {
-            next.api_key = OPENCODE_PUBLIC_KEY.to_string();
+                let previous = next
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == target_id)
+                    .map(|profile| profile.config.clone())
+                    .unwrap_or_else(ModelConfig::fake);
+                let config = previous
+                    .merged(&ModelConfigMerge {
+                        provider: requested.to_string(),
+                        base_url: request.base_url.clone(),
+                        model: request.model.clone(),
+                        api_key: request.api_key.clone(),
+                    })?
+                    .with_provider_fallback();
+
+                let name = format!("{} · {}", config.provider.as_str(), config.model);
+                match next.profiles.iter_mut().find(|p| p.id == target_id) {
+                    Some(profile) => {
+                        profile.config = config;
+                        if profile.name.trim().is_empty() {
+                            profile.name = name;
+                        }
+                    }
+                    None => next.profiles.push(ModelProfile {
+                        id: target_id.clone(),
+                        name,
+                        config,
+                    }),
+                }
+                next.active_profile = target_id;
+                // Validate by building the client before mutating anything.
+                let active = next.active().expect("active profile just ensured");
+                active.config.build_client()?;
+            } else if let Some(effort) = request
+                .reasoning_effort
+                .as_deref()
+                .and_then(ReasoningEffort::parse)
+            {
+                next.reasoning_effort = effort;
+            }
         }
 
-        // Build before mutating any state so a bad config leaves the running
-        // model untouched.
-        let client = next.build_client()?;
+        next.normalize();
+        let active = next
+            .active()
+            .ok_or_else(|| "no model profile configured".to_string())?;
+        let client = active.config.build_client()?;
 
         self.swappable.swap(client);
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        *self.stored.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
         self.persist(&next).await?;
-        Ok(next.public())
+        Ok(next.document())
     }
 
-    async fn persist(&self, config: &ModelConfig) -> Result<(), String> {
+    /// Switches the active profile to `id` and rebuilds the client.
+    pub async fn activate_profile(&self, id: &str) -> Result<ModelConfigDocument, String> {
+        let mut next = self
+            .stored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let profile = next
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+            .ok_or_else(|| format!("unknown profile `{id}`"))?;
+        let client = profile.config.build_client()?;
+        next.active_profile = id.to_string();
+        self.swappable.swap(client);
+        *self.stored.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        self.persist(&next).await?;
+        Ok(next.document())
+    }
+
+    /// Deletes the profile `id`; the active profile cannot be removed.
+    pub async fn delete_profile(&self, id: &str) -> Result<ModelConfigDocument, String> {
+        let mut next = self
+            .stored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if id == next.active_profile {
+            return Err("cannot delete the active profile".to_string());
+        }
+        let before = next.profiles.len();
+        next.profiles.retain(|profile| profile.id != id);
+        if next.profiles.len() == before {
+            return Err(format!("unknown profile `{id}`"));
+        }
+        next.normalize();
+        *self.stored.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        self.persist(&next).await?;
+        Ok(next.document())
+    }
+
+    /// Sets the reasoning effort and persists it.
+    pub async fn set_reasoning_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> Result<ModelConfigDocument, String> {
+        let mut next = self
+            .stored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        next.reasoning_effort = effort;
+        *self.stored.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        self.persist(&next).await?;
+        Ok(next.document())
+    }
+
+    /// Probes the provider of a candidate configuration with a tiny prompt.
+    ///
+    /// Resolves the candidate from the request when it names a configured
+    /// profile or carries provider fields; otherwise probes the active
+    /// profile. Returns the reply text on success.
+    pub async fn probe(&self, request: ModelProbeRequest) -> Result<String, String> {
+        let config = self.candidate_config(&request)?;
+        let client = config.build_client()?;
+        let prompt =
+            CompletionRequest::new(vec![Message::user("Reply with the single word: pong")]);
+        match tokio::time::timeout(PROBE_TIMEOUT, client.complete(prompt)).await {
+            Ok(Ok(response)) => Ok(response.content.trim().to_string()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(format!(
+                "provider did not answer within {}s",
+                PROBE_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
+    /// Resolves which config the probe should test.
+    fn candidate_config(&self, request: &ModelProbeRequest) -> Result<ModelConfig, String> {
+        let stored = self.stored.read().unwrap_or_else(PoisonError::into_inner);
+        let base = request
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                stored
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == id)
+                    .map(|profile| profile.config.clone())
+            })
+            .or_else(|| stored.active().map(|profile| profile.config.clone()))
+            .unwrap_or_else(ModelConfig::fake);
+
+        let has_override = request.provider.is_some()
+            || request.base_url.is_some()
+            || request.model.is_some()
+            || request.api_key.is_some();
+        if !has_override {
+            return Ok(base.with_provider_fallback());
+        }
+        let update = ModelConfigMerge {
+            provider: request
+                .provider
+                .clone()
+                .unwrap_or_else(|| base.provider.as_str().to_string()),
+            base_url: request.base_url.clone(),
+            model: request.model.clone(),
+            api_key: request.api_key.clone(),
+        };
+        Ok(base.merged(&update)?.with_provider_fallback())
+    }
+
+    async fn persist(&self, config: &StoredConfig) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(config)
             .map_err(|error| format!("serialize model config: {error}"))?;
         if let Some(parent) = self.path.parent() {
@@ -288,12 +745,55 @@ fn restrict_permissions(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Body of `POST /config/model`. Every field except `provider` is optional;
-/// omitted or blank values fall back to the provider defaults or the stored
-/// key.
-#[derive(Deserialize)]
+/// Body of `POST /config/model`.
+///
+/// Legacy shape: `provider` plus optional `base_url`/`model`/`api_key`
+/// updates the active profile. Profile shape: `profiles`,
+/// `active_profile` and `reasoning_effort` replace the stored document.
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct ModelConfigUpdate {
-    pub provider: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub profiles: Option<Vec<ModelProfile>>,
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+impl ModelConfigUpdate {
+    /// Builds a legacy single-profile update from the four canonical fields.
+    pub fn legacy(
+        provider: impl Into<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        Self {
+            provider: Some(provider.into()),
+            base_url,
+            model,
+            api_key,
+            ..Self::default()
+        }
+    }
+}
+
+/// Body of `POST /config/model/test`: optionally overrides fields or names a
+/// profile to probe instead of the active one.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ModelProbeRequest {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -302,7 +802,8 @@ pub struct ModelConfigUpdate {
     pub api_key: Option<String>,
 }
 
-/// `GET /config/model`: the active configuration without its secret.
+/// `GET /config/model`: the active configuration, profiles, and reasoning
+/// effort, all key-free.
 pub async fn get_config(State(state): State<AppState>) -> Response {
     let Some(manager) = state.model_config.as_ref() else {
         return (
@@ -311,7 +812,7 @@ pub async fn get_config(State(state): State<AppState>) -> Response {
         )
             .into_response();
     };
-    Json(manager.snapshot().public()).into_response()
+    Json(manager.document()).into_response()
 }
 
 /// `POST /config/model`: validate, swap, and persist. `400` on a bad request.
@@ -333,5 +834,75 @@ pub async fn set_config(
             Json(serde_json::json!({ "error": error })),
         )
             .into_response(),
+    }
+}
+
+/// `POST /config/model/test`: quick connectivity probe against the active or
+/// candidate provider. `200` with `{ok: true, reply}` or `{ok: false, error}`.
+pub async fn test_config(
+    State(state): State<AppState>,
+    Json(body): Json<ModelProbeRequest>,
+) -> Response {
+    let Some(manager) = state.model_config.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "model configuration is not managed" })),
+        )
+            .into_response();
+    };
+    match manager.probe(body).await {
+        Ok(reply) => Json(serde_json::json!({ "ok": true, "reply": reply })).into_response(),
+        Err(error) => Json(serde_json::json!({ "ok": false, "error": error })).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_document_parses_as_one_default_profile() {
+        let legacy = serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://example.invalid/v1",
+            "model": "gpt-x",
+            "api_key": "sk-legacy",
+        });
+        let stored = StoredConfig::parse(legacy.to_string().as_bytes()).unwrap();
+        assert_eq!(stored.profiles.len(), 1);
+        assert_eq!(stored.active_profile, "default");
+        assert_eq!(stored.profiles[0].config.provider, ProviderKind::Openai);
+        assert_eq!(stored.profiles[0].config.api_key, "sk-legacy");
+        assert_eq!(stored.reasoning_effort, ReasoningEffort::Auto);
+    }
+
+    #[test]
+    fn reasoning_effort_parses_and_rejects_unknown_values() {
+        assert_eq!(ReasoningEffort::parse("HIGH"), Some(ReasoningEffort::High));
+        assert_eq!(ReasoningEffort::parse(""), Some(ReasoningEffort::Auto));
+        assert_eq!(ReasoningEffort::parse("extreme"), None);
+        assert_eq!(ReasoningEffort::Auto.as_str(), "auto");
+    }
+
+    #[test]
+    fn document_view_never_carries_the_api_key() {
+        let stored = StoredConfig {
+            profiles: vec![ModelProfile {
+                id: "p1".into(),
+                name: "work".into(),
+                config: ModelConfig {
+                    provider: ProviderKind::Anthropic,
+                    base_url: "https://api.anthropic.com".into(),
+                    model: "claude".into(),
+                    api_key: "sk-secret".into(),
+                },
+            }],
+            active_profile: "p1".into(),
+            reasoning_effort: ReasoningEffort::Medium,
+        };
+        let json = serde_json::to_string(&stored.document()).unwrap();
+        assert!(!json.contains("sk-secret"));
+        assert!(json.contains("\"api_key_set\":true"));
+        assert!(json.contains("\"reasoning_effort\":\"medium\""));
     }
 }

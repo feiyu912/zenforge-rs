@@ -240,6 +240,45 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   }
   .send-btn:hover { transform: scale(1.04); }
   .send-btn:disabled { opacity: .35; cursor: not-allowed; transform: none; }
+
+  /* Token meter + context bar */
+  .token-pill {
+    display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-2);
+    padding: 3px 10px; border-radius: 99px; background: var(--surface); border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .ctx-bar { width: 64px; height: 5px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
+  .ctx-bar > span { display: block; height: 100%; width: 0%; background: var(--accent); transition: width .25s ease; }
+  .ctx-bar.warn > span { background: var(--warn); }
+  .ctx-bar.err > span { background: var(--err); }
+  .turn-usage { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+
+  /* Workspace / sandbox badge */
+  .ws-pill {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2);
+    padding: 3px 10px; border-radius: 99px; background: var(--surface); border: 1px solid var(--border);
+    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .ws-pill .mono { font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+  .mode-badge {
+    font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 6px;
+    text-transform: uppercase; letter-spacing: .3px;
+  }
+  .mode-badge.workspace_write { background: rgba(62, 207, 142, 0.16); color: var(--ok); }
+  .mode-badge.read_only { background: var(--accent-soft); color: var(--accent); }
+  .mode-badge.danger_full_access { background: rgba(241, 96, 110, 0.16); color: var(--err); }
+  .mode-badge.approval { background: rgba(229, 181, 76, 0.16); color: var(--warn); }
+
+  /* Composer pills row */
+  .composer-pills { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .select-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 8px; border-radius: 99px; font-size: 12px; color: var(--text-2);
+    background: var(--surface-2); border: 1px solid var(--border); cursor: pointer;
+  }
+  .select-pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .select-pill select { background: transparent; border: none; outline: none; color: inherit; font-size: 12px; }
+  .select-pill select option { background: var(--surface-2); color: var(--text); }
   .stop-btn {
     padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 600;
     background: rgba(241, 96, 110, 0.18); color: var(--err); border: 1px solid rgba(241, 96, 110, 0.45);
@@ -278,7 +317,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   dialog.modal {
     background: var(--sidebar); color: var(--text);
     border: 1px solid var(--border-strong); border-radius: 14px;
-    padding: 0; width: min(460px, 92vw);
+    padding: 0; width: min(620px, 94vw);
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
   }
   dialog.modal::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(4px); }
@@ -287,12 +326,33 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     padding: 14px 18px; border-bottom: 1px solid var(--border);
   }
   .modal-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
-  .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+  .modal-tabs {
+    display: flex; gap: 4px; padding: 10px 18px 0; border-bottom: 1px solid var(--border);
+  }
+  .modal-tab {
+    padding: 7px 12px; border-radius: 8px 8px 0 0; font-size: 12.5px; color: var(--text-2);
+    border-bottom: 2px solid transparent;
+  }
+  .modal-tab:hover { color: var(--text); }
+  .modal-tab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 500; }
+  .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; max-height: 62vh; overflow-y: auto; }
   .modal-body label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-2); }
   .modal-foot {
     padding: 12px 18px; border-top: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
+  .profile-card {
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    background: var(--surface); display: flex; flex-direction: column; gap: 8px;
+  }
+  .profile-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
+  .profile-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .profile-head .who { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; }
+  .profile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .profile-grid label { font-size: 11px; }
+  .tab-pane { display: none; flex-direction: column; gap: 12px; }
+  .tab-pane.active { display: flex; }
+  .hint { font-size: 11.5px; color: var(--text-3); line-height: 1.5; }
   .muted { color: var(--text-3); font-size: 12px; }
 
   @media (max-width: 900px) {
@@ -323,7 +383,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 
     <div class="sidebar-footer">
       <button class="nav-item" id="openSettings">
-        <span class="left">&#9881; Model Provider</span>
+        <span class="left">&#9881; Settings</span>
         <span class="badge" id="sidebarProvider">fake</span>
       </button>
     </div>
@@ -337,6 +397,14 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <strong id="activeTitle">Zenforge Console</strong>
       </div>
       <div class="topbar-right">
+        <span class="ws-pill" id="workspacePill" title="Workspace &amp; safety mode">
+          <span class="mono" id="workspacePath">workspace</span>
+          <span class="mode-badge workspace_write" id="workspaceMode">workspace_write</span>
+        </span>
+        <span class="token-pill" id="tokenPill" title="Session token usage">
+          <span id="tokenText">0 / 128k tokens</span>
+          <span class="ctx-bar" id="ctxBar"><span id="ctxFill"></span></span>
+        </span>
         <span class="live-pill"><span class="live-dot" id="liveDot"></span><span id="liveLabel">Idle</span></span>
         <button class="icon-btn" id="toggleDrawer" title="Toggle Inspector">&#9783;</button>
       </div>
@@ -350,11 +418,25 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <div class="composer">
         <textarea id="prompt" rows="1" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
         <div class="composer-bar">
-          <button class="model-pill" id="modelPill" title="Configure Model Provider">
-            <span class="spark">&#10022;</span>
-            <span id="modelPillText">fake</span>
-            <span>&#9662;</span>
-          </button>
+          <div class="composer-pills">
+            <button class="model-pill" id="modelPill" title="Switch model profile">
+              <span class="spark">&#10022;</span>
+              <span id="modelPillText">fake</span>
+              <span>&#9662;</span>
+            </button>
+            <span class="select-pill" title="Reasoning effort">
+              <span>&#129504;</span>
+              <select id="reasoningSelect">
+                <option value="auto">Auto</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </span>
+            <span class="ws-pill" id="composerModePill" title="Sandbox &amp; approval mode">
+              <span class="mode-badge workspace_write" id="composerModeBadge">workspace_write</span>
+            </span>
+          </div>
           <div style="display:flex;align-items:center;gap:8px">
             <button class="stop-btn" id="stopBtn" style="display:none">Stop</button>
             <button class="send-btn" id="sendBtn" title="Send">&#8593;</button>
@@ -378,33 +460,76 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 
 <dialog class="modal" id="settingsModal">
   <div class="modal-head">
-    <h3>Model Provider</h3>
+    <h3>Settings</h3>
     <button class="icon-btn" id="closeSettings">&times;</button>
   </div>
+  <div class="modal-tabs">
+    <button class="modal-tab active" data-mtab="models">Models</button>
+    <button class="modal-tab" data-mtab="workspace">Workspace &amp; Sandbox</button>
+  </div>
   <div class="modal-body">
-    <label>Preset
-      <select class="field" id="cfgProvider">
-        <option value="opencode">OpenCode Zen (DeepSeek)</option>
-        <option value="openai">OpenAI</option>
-        <option value="anthropic">Anthropic</option>
-        <option value="fake">Fake Offline</option>
-      </select>
-    </label>
-    <label>Base URL
-      <input class="field" id="cfgBaseUrl" placeholder="https://opencode.ai/zen/v1" />
-    </label>
-    <label>Model ID
-      <input class="field" id="cfgModel" placeholder="deepseek-v4.1-flash" />
-    </label>
-    <label>API Key
-      <input class="field" id="cfgApiKey" type="password" placeholder="Leave blank to keep existing (or public)" />
-    </label>
+    <div class="tab-pane active" id="pane-models">
+      <div id="profileList" class="stack"></div>
+      <button class="btn" id="addProfile">+ Add Profile</button>
+      <div class="profile-card" id="newProfileCard" style="display:none">
+        <div class="profile-head"><span class="who">New profile</span></div>
+        <div class="profile-grid">
+          <label>Name
+            <input class="field" id="npName" placeholder="Work" />
+          </label>
+          <label>Preset
+            <select class="field" id="npProvider">
+              <option value="opencode">OpenCode Zen (DeepSeek)</option>
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="fake">Fake Offline</option>
+            </select>
+          </label>
+          <label>Base URL
+            <input class="field" id="npBaseUrl" placeholder="https://opencode.ai/zen/v1" />
+          </label>
+          <label>Model ID
+            <input class="field" id="npModel" placeholder="deepseek-v4.1-flash" />
+          </label>
+        </div>
+        <label>API Key
+          <input class="field" id="npApiKey" type="password" placeholder="Leave blank to use public / keep existing" />
+        </label>
+        <div class="btn-row">
+          <button class="btn primary" id="npSave">Save Profile</button>
+          <button class="btn" id="npCancel">Cancel</button>
+        </div>
+      </div>
+      <div class="hint">Active profile is used for new messages. Probe a profile with “Test” to check connectivity.</div>
+    </div>
+    <div class="tab-pane" id="pane-workspace">
+      <label>Workspace root
+        <input class="field" id="rtWorkspace" placeholder="/path/to/workspace" />
+      </label>
+      <div class="hint">Must be an existing directory. New shell/tool calls run relative to this root.</div>
+      <label>Sandbox mode
+        <select class="field" id="rtSandbox">
+          <option value="read_only">read_only — no shell, no writes</option>
+          <option value="workspace_write">workspace_write — sandboxed to workspace</option>
+          <option value="danger_full_access">danger_full_access — unrestricted</option>
+        </select>
+      </label>
+      <label>Approval mode
+        <select class="field" id="rtApproval">
+          <option value="ask">ask — prompt the operator</option>
+          <option value="auto">auto — approve automatically</option>
+          <option value="deny_all">deny_all — refuse all gated calls</option>
+        </select>
+      </label>
+      <div class="btn-row">
+        <button class="btn primary" id="rtSave">Save Runtime Config</button>
+      </div>
+    </div>
   </div>
   <div class="modal-foot">
     <span class="muted" id="cfgStatus">Loading...</span>
     <div class="btn-row">
-      <button class="btn" id="cancelSettings">Cancel</button>
-      <button class="btn primary" id="saveModel">Save &amp; Apply</button>
+      <button class="btn" id="cancelSettings">Close</button>
     </div>
   </div>
 </dialog>
@@ -421,8 +546,59 @@ const PRESETS = {
 let runs = [];
 let activeRunId = null;
 let activeTab = 'approvals';
+let modalTab = 'models';
 let sse = null;
 let approvalsCache = [];
+let modelDoc = null;
+let runtimeCfg = null;
+// Running session token totals (cumulative across the active conversation).
+let sessionUsage = { input: 0, output: 0, cached: 0, context: 0 };
+const CONTEXT_WINDOW = 128000;
+
+function fmtTokens(n) {
+  if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  return String(n);
+}
+
+function resetUsage() {
+  sessionUsage = { input: 0, output: 0, cached: 0, context: 0 };
+  renderTokenMeter();
+}
+
+function addUsage(usage) {
+  if (!usage) return;
+  const input = Number(usage.input_tokens || 0);
+  const output = Number(usage.output_tokens || 0);
+  const cached = Number(usage.cached_tokens || 0);
+  sessionUsage.input += input;
+  sessionUsage.output += output;
+  sessionUsage.cached += cached;
+  // Context occupancy tracks the most recent prompt+completion window.
+  sessionUsage.context = input + output;
+  renderTokenMeter();
+}
+
+function renderTokenMeter() {
+  const total = sessionUsage.input + sessionUsage.output;
+  $('tokenText').textContent = `${fmtTokens(total)} / ${fmtTokens(CONTEXT_WINDOW)} tokens`;
+  const pct = Math.min(100, Math.round((sessionUsage.context / CONTEXT_WINDOW) * 100));
+  $('ctxFill').style.width = pct + '%';
+  const bar = $('ctxBar');
+  bar.classList.remove('warn', 'err');
+  if (pct >= 90) bar.classList.add('err');
+  else if (pct >= 70) bar.classList.add('warn');
+}
+
+function usageLine(usage) {
+  if (!usage) return '';
+  const input = Number(usage.input_tokens || 0);
+  const output = Number(usage.output_tokens || 0);
+  const cached = Number(usage.cached_tokens || 0);
+  const parts = [`in ${fmtTokens(input)}`, `out ${fmtTokens(output)}`];
+  if (cached > 0) parts.push(`cached ${fmtTokens(cached)}`);
+  return `<span class="turn-usage">${parts.join(' · ')}</span>`;
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -536,7 +712,7 @@ function renderThread() {
         ${traceHtml}
         ${isLast ? approvalHtml : ''}
         <div class="md">${renderMarkdown(bodyContent)}</div>
-        ${turn.status !== 'running' ? `<div class="msg-actions"><button data-copy-turn="${idx}">Copy</button><span>${esc(turn.status)}</span></div>` : ''}
+        ${turn.status !== 'running' ? `<div class="msg-actions"><button data-copy-turn="${idx}">Copy</button><span>${esc(turn.status)}</span>${usageLine(turn.usage)}</div>` : ''}
       </div>`;
   }).join('');
 
@@ -590,6 +766,10 @@ function subscribeRun(run, turn, afterSeq) {
       if (!turn.events.some((e) => e.seq === rec.seq)) {
         turn.events.push({ seq: rec.seq, type: rec.type, summary: summarizeEvent(rec) });
       }
+      if (rec.type === 'model_response' && rec.usage) {
+        turn.usage = rec.usage;
+        addUsage(rec.usage);
+      }
       if (rec.type === 'run_completed') {
         turn.status = 'completed';
         run.status = 'completed';
@@ -622,12 +802,90 @@ function finishStream() {
 function selectRun(id) {
   activeRunId = id;
   renderSidebar();
-  renderThread();
   const run = activeRun();
-  const lastTurn = run?.turns?.[run.turns.length - 1];
-  if (run && lastTurn && (lastTurn.status === 'running' || !lastTurn.events.length)) {
+  if (!run) { renderThread(); return; }
+  // A persisted run loaded from GET /runs starts with no turns until its
+  // transcript is restored from GET /runs/{id}/history.
+  if (run.needsHistory) {
+    renderThread();
+    restoreHistory(run);
+    return;
+  }
+  renderThread();
+  const lastTurn = run.turns[run.turns.length - 1];
+  if (lastTurn && (lastTurn.status === 'running' || !lastTurn.events.length)) {
     subscribeRun(run, lastTurn, null);
   }
+}
+
+// Fetches the full multi-turn transcript of a persisted run and rebuilds its
+// turn list, then subscribes for any live tail.
+async function restoreHistory(run) {
+  try {
+    const h = await api(`/runs/${encodeURIComponent(run.id)}/history`);
+    run.turns = buildTurnsFromHistory(h.messages || []);
+    run.lastSeq = typeof h.last_seq === 'number' ? h.last_seq : -1;
+    run.status = h.status || run.status;
+    run.title = h.title || run.title;
+    run.needsHistory = false;
+    if (activeRunId === run.id) {
+      renderSidebar();
+      renderThread();
+      const lastTurn = run.turns[run.turns.length - 1];
+      if (lastTurn && lastTurn.status === 'running') {
+        subscribeRun(run, lastTurn, run.lastSeq);
+      }
+    }
+  } catch (e) {
+    run.needsHistory = false;
+    if (activeRunId === run.id) renderThread();
+  }
+}
+
+// Pairs consecutive user/assistant history messages into turn objects the
+// thread renderer expects.
+function buildTurnsFromHistory(messages) {
+  const turns = [];
+  let current = null;
+  for (const m of messages) {
+    if (m.role === 'user') {
+      if (current) turns.push(current);
+      current = { prompt: m.content || '', content: '', error: '', status: 'completed', events: [] };
+    } else if (m.role === 'assistant') {
+      if (!current) current = { prompt: '', content: '', error: '', status: 'completed', events: [] };
+      current.content = (current.content ? current.content + '\n\n' : '') + (m.content || '');
+    }
+  }
+  if (current) turns.push(current);
+  return turns;
+}
+
+// Loads persisted + in-memory conversations on startup so a page refresh
+// keeps the sidebar populated.
+async function loadRuns() {
+  try {
+    const data = await api('/runs');
+    const persisted = data.runs || [];
+    for (const r of persisted) {
+      if (runs.some((local) => local.id === r.run_id)) {
+        // Keep locally tracked turns, but refresh status/title from server.
+        const local = runs.find((x) => x.id === r.run_id);
+        local.title = local.title || r.title;
+        local.status = r.status;
+        continue;
+      }
+      runs.push({
+        id: r.run_id,
+        title: r.title || r.run_id,
+        status: r.status || 'completed',
+        lastSeq: typeof r.seq === 'number' ? r.seq : -1,
+        turns: [],
+        needsHistory: true,
+        time: '',
+      });
+    }
+    renderSidebar();
+  } catch {}
 }
 
 async function startRun() {
@@ -640,6 +898,8 @@ async function startRun() {
   const newTurn = { prompt, content: '', error: '', status: 'running', events: [] };
   try {
     if (existing) {
+      // Make sure a restored conversation has its history before appending.
+      if (existing.needsHistory) await restoreHistory(existing);
       const afterSeq = existing.lastSeq >= 0 ? existing.lastSeq : null;
       existing.status = 'running';
       existing.turns.push(newTurn);
@@ -664,6 +924,7 @@ async function startRun() {
       };
       runs.unshift(run);
       activeRunId = run.id;
+      resetUsage();
       renderSidebar();
       renderThread();
       subscribeRun(run, newTurn, null);
@@ -706,35 +967,244 @@ async function refreshApprovals() {
 async function loadModelConfig() {
   try {
     const cfg = await api('/config/model');
-    $('cfgProvider').value = cfg.provider || 'fake';
-    $('cfgBaseUrl').value = cfg.base_url || '';
-    $('cfgModel').value = cfg.model || '';
-    $('cfgApiKey').value = '';
+    modelDoc = cfg;
+    $('sidebarProvider').textContent = cfg.provider || 'fake';
+    $('modelPillText').textContent = activeProfileLabel();
+    if (cfg.reasoning_effort) $('reasoningSelect').value = cfg.reasoning_effort;
     $('cfgStatus').textContent = `${cfg.provider} · ${cfg.model || 'default'} (${cfg.api_key_set ? 'key set' : 'no key'})`;
-    $('sidebarProvider').textContent = cfg.provider;
-    $('modelPillText').textContent = `${cfg.provider} · ${cfg.model || 'default'}`;
+    renderProfiles();
   } catch (e) {
     $('cfgStatus').textContent = `Error: ${e.message}`;
   }
 }
 
-async function saveModelConfig() {
-  const payload = {
-    provider: $('cfgProvider').value,
-    base_url: $('cfgBaseUrl').value.trim() || null,
-    model: $('cfgModel').value.trim() || null,
-    api_key: $('cfgApiKey').value.trim() || null,
+function activeProfileLabel() {
+  if (!modelDoc) return 'fake';
+  const p = (modelDoc.profiles || []).find((x) => x.active);
+  if (p) return `${p.name || p.provider} · ${p.model}`;
+  return `${modelDoc.provider} · ${modelDoc.model || 'default'}`;
+}
+
+function renderProfiles() {
+  const list = $('profileList');
+  if (!list) return;
+  const profiles = (modelDoc && modelDoc.profiles) || [];
+  list.innerHTML = profiles.map((p) => `
+    <div class="profile-card ${p.active ? 'active' : ''}" data-profile="${esc(p.id)}">
+      <div class="profile-head">
+        <span class="who">
+          <span>${esc(p.name || p.id)}</span>
+          ${p.active ? '<span class="badge">active</span>' : ''}
+          <span class="muted">${esc(p.provider)} · ${esc(p.model)}${p.api_key_set ? '' : ' · no key'}</span>
+        </span>
+        <span class="btn-row">
+          ${p.active ? '' : `<button class="btn" data-activate="${esc(p.id)}">Use</button>`}
+          <button class="btn" data-test="${esc(p.id)}">Test</button>
+          ${p.active ? '' : `<button class="btn err" data-delete="${esc(p.id)}">Delete</button>`}
+        </span>
+      </div>
+      <div class="profile-grid">
+        <label>Base URL
+          <input class="field" data-field="base_url" data-id="${esc(p.id)}" value="${esc(p.base_url || '')}" />
+        </label>
+        <label>Model ID
+          <input class="field" data-field="model" data-id="${esc(p.id)}" value="${esc(p.model || '')}" />
+        </label>
+        <label>API Key
+          <input class="field" type="password" data-field="api_key" data-id="${esc(p.id)}" placeholder="${p.api_key_set ? 'key set — blank keeps it' : 'enter key'}" />
+        </label>
+        <label>Provider
+          <select class="field" data-field="provider" data-id="${esc(p.id)}">
+            ${['opencode','openai','anthropic','fake'].map((v) => `<option value="${v}" ${v === p.provider ? 'selected' : ''}>${v}</option>`).join('')}
+          </select>
+        </label>
+      </div>
+      <div class="btn-row"><button class="btn primary" data-save="${esc(p.id)}">Save</button></div>
+    </div>
+  `).join('') || '<div class="muted">No profiles yet</div>';
+
+  list.querySelectorAll('[data-activate]').forEach((b) => {
+    b.onclick = () => activateProfile(b.dataset.activate);
+  });
+  list.querySelectorAll('[data-delete]').forEach((b) => {
+    b.onclick = () => deleteProfile(b.dataset.delete);
+  });
+  list.querySelectorAll('[data-test]').forEach((b) => {
+    b.onclick = () => testProfile(b.dataset.test);
+  });
+  list.querySelectorAll('[data-save]').forEach((b) => {
+    b.onclick = () => saveProfile(b.dataset.id);
+  });
+}
+
+function collectProfile(id) {
+  const base = (modelDoc.profiles || []).find((p) => p.id === id) || {};
+  const get = (field) => {
+    const el = $('profileList').querySelector(`[data-field="${field}"][data-id="${id}"]`);
+    return el ? el.value.trim() : '';
   };
-  $('cfgStatus').textContent = 'Applying...';
+  return {
+    id,
+    name: base.name || id,
+    provider: get('provider') || base.provider,
+    base_url: get('base_url') || base.base_url || '',
+    model: get('model') || base.model || '',
+    api_key: get('api_key') || undefined,
+  };
+}
+
+async function postProfiles(profiles, activeId) {
+  const body = { profiles };
+  if (activeId) body.active_profile = activeId;
+  const cfg = await api('/config/model', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  modelDoc = cfg;
+  $('sidebarProvider').textContent = cfg.provider;
+  $('modelPillText').textContent = activeProfileLabel();
+  renderProfiles();
+  return cfg;
+}
+
+function profilesForSave() {
+  return (modelDoc.profiles || []).map((p) => {
+    const edited = collectProfile(p.id);
+    const out = {
+      id: p.id,
+      name: p.name || p.id,
+      provider: edited.provider,
+      base_url: edited.base_url,
+      model: edited.model,
+    };
+    if (edited.api_key) out.api_key = edited.api_key;
+    return out;
+  });
+}
+
+async function saveProfile(id) {
+  $('cfgStatus').textContent = 'Saving profile...';
+  try {
+    const profiles = (modelDoc.profiles || []).map((p) => p.id === id ? collectProfile(p.id) : {
+      id: p.id, name: p.name || p.id, provider: p.provider, base_url: p.base_url, model: p.model,
+    });
+    await postProfiles(profiles, modelDoc.active_profile);
+    $('cfgStatus').textContent = 'Profile saved';
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function activateProfile(id) {
+  $('cfgStatus').textContent = 'Switching profile...';
   try {
     const cfg = await api('/config/model', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ active_profile: id }),
     });
-    $('cfgApiKey').value = '';
-    $('cfgStatus').textContent = `Active: ${cfg.provider} · ${cfg.model}`;
+    modelDoc = cfg;
     $('sidebarProvider').textContent = cfg.provider;
-    $('modelPillText').textContent = `${cfg.provider} · ${cfg.model}`;
-    setTimeout(() => $('settingsModal').close(), 350);
+    $('modelPillText').textContent = activeProfileLabel();
+    renderProfiles();
+    $('cfgStatus').textContent = `Active: ${activeProfileLabel()}`;
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function deleteProfile(id) {
+  $('cfgStatus').textContent = 'Deleting profile...';
+  try {
+    const profiles = (modelDoc.profiles || []).filter((p) => p.id !== id).map((p) => ({
+      id: p.id, name: p.name || p.id, provider: p.provider, base_url: p.base_url, model: p.model,
+    }));
+    await postProfiles(profiles, modelDoc.active_profile);
+    $('cfgStatus').textContent = 'Profile deleted';
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function testProfile(id) {
+  $('cfgStatus').textContent = 'Testing connectivity...';
+  try {
+    const res = await api('/config/model/test', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ profile_id: id }),
+    });
+    $('cfgStatus').textContent = res.ok ? `OK: ${res.reply || 'reachable'}` : `Failed: ${res.error}`;
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function saveNewProfile() {
+  const provider = $('npProvider').value;
+  const preset = PRESETS[provider] || {};
+  const id = 'p' + Date.now().toString(36);
+  const profile = {
+    id,
+    name: $('npName').value.trim() || provider,
+    provider,
+    base_url: $('npBaseUrl').value.trim() || preset.base_url || '',
+    model: $('npModel').value.trim() || preset.model || '',
+  };
+  const apiKey = $('npApiKey').value.trim();
+  if (apiKey) profile.api_key = apiKey;
+  try {
+    const profiles = (modelDoc.profiles || []).map((p) => ({
+      id: p.id, name: p.name || p.id, provider: p.provider, base_url: p.base_url, model: p.model,
+    }));
+    profiles.push(profile);
+    await postProfiles(profiles, modelDoc.active_profile);
+    $('newProfileCard').style.display = 'none';
+    $('npName').value = ''; $('npApiKey').value = ''; $('npBaseUrl').value = ''; $('npModel').value = '';
+    $('cfgStatus').textContent = 'Profile added';
+  } catch (e) {
+    $('cfgStatus').textContent = `Error: ${e.message}`;
+  }
+}
+
+// ---- runtime workspace / sandbox config --------------------------------
+async function loadRuntimeConfig() {
+  try {
+    const cfg = await api('/config/runtime');
+    runtimeCfg = cfg;
+    $('rtWorkspace').value = cfg.workspace_root || '';
+    $('rtSandbox').value = cfg.sandbox_mode || 'workspace_write';
+    $('rtApproval').value = cfg.approval_mode || 'ask';
+    renderRuntimeBadges();
+  } catch (e) {
+    // Runtime config may not be managed; leave defaults.
+  }
+}
+
+function renderRuntimeBadges() {
+  const ws = (runtimeCfg && runtimeCfg.workspace_root) || 'workspace';
+  const mode = (runtimeCfg && runtimeCfg.sandbox_mode) || 'workspace_write';
+  const approval = (runtimeCfg && runtimeCfg.approval_mode) || 'ask';
+  $('workspacePath').textContent = ws.split('/').filter(Boolean).slice(-2).join('/') || ws;
+  $('workspacePill').title = `Workspace: ${ws} · sandbox: ${mode} · approval: ${approval}`;
+  const modeEl = $('workspaceMode');
+  modeEl.textContent = mode;
+  modeEl.className = 'mode-badge ' + mode;
+  const composerBadge = $('composerModeBadge');
+  composerBadge.textContent = `${mode} · ${approval}`;
+  composerBadge.className = 'mode-badge ' + mode;
+}
+
+async function saveRuntimeConfig() {
+  $('cfgStatus').textContent = 'Saving runtime config...';
+  try {
+    const cfg = await api('/config/runtime', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        workspace_root: $('rtWorkspace').value.trim(),
+        sandbox_mode: $('rtSandbox').value,
+        approval_mode: $('rtApproval').value,
+      }),
+    });
+    runtimeCfg = cfg;
+    renderRuntimeBadges();
+    $('cfgStatus').textContent = 'Runtime config saved';
   } catch (e) {
     $('cfgStatus').textContent = `Error: ${e.message}`;
   }
@@ -826,19 +1296,53 @@ $('toggleDrawer').onclick = () => {
 document.querySelectorAll('[data-drawer]').forEach((b) => { b.onclick = () => openDrawerTab(b.dataset.drawer); });
 document.querySelectorAll('.tab-btn').forEach((b) => { b.onclick = () => openDrawerTab(b.dataset.tab); });
 
-const openModal = () => { loadModelConfig(); $('settingsModal').showModal(); };
+function showModalTab(tab) {
+  modalTab = tab;
+  document.querySelectorAll('.modal-tab').forEach((b) => b.classList.toggle('active', b.dataset.mtab === tab));
+  $('pane-models').classList.toggle('active', tab === 'models');
+  $('pane-workspace').classList.toggle('active', tab === 'workspace');
+}
+
+const openModal = () => {
+  loadModelConfig();
+  loadRuntimeConfig();
+  showModalTab(modalTab);
+  $('settingsModal').showModal();
+};
 $('openSettings').onclick = openModal;
-$('modelPill').onclick = openModal;
 $('closeSettings').onclick = () => $('settingsModal').close();
 $('cancelSettings').onclick = () => $('settingsModal').close();
-$('saveModel').onclick = saveModelConfig;
-$('cfgProvider').onchange = () => {
-  const p = PRESETS[$('cfgProvider').value];
-  if (p) { $('cfgBaseUrl').value = p.base_url; $('cfgModel').value = p.model; }
+document.querySelectorAll('.modal-tab').forEach((b) => { b.onclick = () => showModalTab(b.dataset.mtab); });
+
+// Quick profile switcher capsule: opens Settings on the Models tab.
+$('modelPill').onclick = () => { modalTab = 'models'; openModal(); };
+
+$('addProfile').onclick = () => { $('newProfileCard').style.display = ''; };
+$('npCancel').onclick = () => { $('newProfileCard').style.display = 'none'; };
+$('npSave').onclick = saveNewProfile;
+$('npProvider').onchange = () => {
+  const p = PRESETS[$('npProvider').value];
+  if (p) { $('npBaseUrl').value = p.base_url; $('npModel').value = p.model; }
+};
+$('rtSave').onclick = saveRuntimeConfig;
+
+$('reasoningSelect').onchange = async () => {
+  const effort = $('reasoningSelect').value;
+  try {
+    const cfg = await api('/config/model', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reasoning_effort: effort }),
+    });
+    modelDoc = cfg;
+    $('cfgStatus').textContent = `Reasoning: ${effort}`;
+  } catch (e) { $('cfgStatus').textContent = `Error: ${e.message}`; }
 };
 
 loadModelConfig();
+loadRuntimeConfig();
+loadRuns();
 refreshApprovals();
+renderTokenMeter();
 renderSidebar();
 renderThread();
 setInterval(refreshApprovals, 4000);
