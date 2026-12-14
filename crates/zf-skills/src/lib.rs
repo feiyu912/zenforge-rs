@@ -6,12 +6,14 @@
 
 mod catalog;
 mod frontmatter;
+mod prompt;
 
 use std::io;
 use std::path::PathBuf;
 
 pub use catalog::{Skill, SkillCatalog};
 pub use frontmatter::{SkillDocument, SkillFrontmatter, parse_frontmatter};
+pub use prompt::{load_system_prompt, system_prompt_block};
 use thiserror::Error;
 
 /// Errors produced while loading or parsing skills.
