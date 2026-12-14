@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::analyze::{CommandShape, parse_shape};
+use crate::error::PolicyError;
 use crate::rule::{Decision, Rule, RuleMatch, RuleSet};
 
 /// The outcome of evaluating a command or tool against a [`Policy`].
@@ -61,6 +63,12 @@ impl Policy {
     /// wins. When nothing matches (including an empty `argv`, which only an
     /// empty prefix could match, and empty prefixes are rejected), the
     /// result is [`Decision::Deny`] with no matched rule.
+    ///
+    /// Shell metacharacters in `argv` entries are ordinary arguments here:
+    /// the vector is assumed to be already tokenised, so `["git", "status",
+    /// "&&", "rm"]` is the simple command `git` run with extra arguments,
+    /// not a compound line. Use [`Policy::evaluate_command_str`] for raw
+    /// command lines.
     pub fn evaluate_argv(&self, argv: &[String]) -> Evaluation {
         let mut best: Option<(usize, usize)> = None;
 
@@ -97,25 +105,40 @@ impl Policy {
     /// Splits a shell command line into words and evaluates its argument
     /// vector.
     ///
-    /// Word splitting follows POSIX shell quoting and escaping but performs
-    /// no expansion, so `git commit -m "two words"` is the four arguments
-    /// `git`, `commit`, `-m`, `two words`. A command line that cannot be
-    /// split is denied; use [`Policy::try_evaluate_command_str`] to surface
-    /// the parse error instead.
+    /// The line is first classified by [`parse_shape`]. A compound line
+    /// (unquoted `&&`, `||`, `;`, `|`, `` ` ``, `$(`, `)`, `<`, `>`, `>>`,
+    /// `&`, or a newline) is denied with no matched rule: an argv-prefix
+    /// rule can only vouch for the leading command, so the engine refuses
+    /// to decide the rest — compound shell commands are rejected pending
+    /// AST support. A simple line is split following POSIX shell quoting
+    /// and escaping without any expansion, so `git commit -m "two words"`
+    /// is the four arguments `git`, `commit`, `-m`, `two words`. A command
+    /// line that cannot be split is denied; the engine fails closed.
+    ///
+    /// Use [`Policy::try_evaluate_command_str`] to surface the reason for a
+    /// denial instead of receiving a bare [`Evaluation::default`].
     pub fn evaluate_command_str(&self, command: &str) -> Evaluation {
         self.try_evaluate_command_str(command).unwrap_or_default()
     }
 
-    /// Like [`Policy::evaluate_command_str`], but reports an unsplittable
-    /// command line as [`PolicyError::ShellParse`] instead of denying it.
+    /// Like [`Policy::evaluate_command_str`], but reports why a command
+    /// line was not evaluated instead of denying silently.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::ShellParse`] when `command` has, for example,
-    /// an unterminated quote.
+    /// - [`PolicyError::CompoundCommand`] when the line contains unquoted
+    ///   shell metacharacters: "compound shell commands rejected pending
+    ///   AST support".
+    /// - [`PolicyError::ShellParse`] when `command` has, for example, an
+    ///   unterminated quote.
     pub fn try_evaluate_command_str(&self, command: &str) -> Result<Evaluation> {
-        let argv = shell_words::split(command)?;
-        Ok(self.evaluate_argv(&argv))
+        match parse_shape(command) {
+            CommandShape::Simple => {
+                let argv = shell_words::split(command)?;
+                Ok(self.evaluate_argv(&argv))
+            }
+            CommandShape::Compound { operators } => Err(PolicyError::CompoundCommand { operators }),
+        }
     }
 
     /// Evaluates a tool name against the `tool_name` rules.
