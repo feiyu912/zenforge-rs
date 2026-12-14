@@ -58,6 +58,9 @@ enum Commands {
         /// Approve every approval request automatically
         #[arg(long)]
         approve_auto: bool,
+        /// Run shell commands without a sandbox backend (debugging only)
+        #[arg(long)]
+        no_sandbox: bool,
     },
     /// Resume a run from its persisted SQLite checkpoint
     Resume {
@@ -69,6 +72,18 @@ enum Commands {
         /// Maximum loop steps
         #[arg(long, default_value_t = 16)]
         max_steps: u32,
+        /// Model provider to call (fake replays a scripted continuation)
+        #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
+        provider: ProviderName,
+        /// Policy rule file consulted before every tool call
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Approve every approval request automatically
+        #[arg(long)]
+        approve_auto: bool,
+        /// Run shell commands without a sandbox backend (debugging only)
+        #[arg(long)]
+        no_sandbox: bool,
     },
     /// Fork a new run from another run's checkpointed messages
     Fork {
@@ -80,6 +95,18 @@ enum Commands {
         /// Maximum loop steps
         #[arg(long, default_value_t = 16)]
         max_steps: u32,
+        /// Model provider to call (fake replays a scripted continuation)
+        #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
+        provider: ProviderName,
+        /// Policy rule file consulted before every tool call
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Approve every approval request automatically
+        #[arg(long)]
+        approve_auto: bool,
+        /// Run shell commands without a sandbox backend (debugging only)
+        #[arg(long)]
+        no_sandbox: bool,
     },
     /// Print a run's event log
     Replay {
@@ -122,11 +149,13 @@ async fn main() -> anyhow::Result<()> {
             provider,
             policy,
             approve_auto,
+            no_sandbox,
         } => {
             let workspace = std::env::current_dir()?;
             let model = build_model(provider)?;
             let gates = build_gates(policy.as_deref(), approve_auto).await?;
-            let (runner, event_log) = build_runner(&data_dir, &workspace, model, max_steps, gates)?;
+            let (runner, event_log) =
+                build_runner(&data_dir, &workspace, model, max_steps, gates, !no_sandbox)?;
 
             let outcome = runner.run(&prompt).await?;
             print_outcome(&outcome, &event_log).await?;
@@ -135,10 +164,16 @@ async fn main() -> anyhow::Result<()> {
             run_id,
             data_dir,
             max_steps,
+            provider,
+            policy,
+            approve_auto,
+            no_sandbox,
         } => {
             let workspace = std::env::current_dir()?;
-            let model = fake_model(vec![CompletionResponse::text("resumed done")]);
-            let (runner, event_log) = build_runner(&data_dir, &workspace, model, max_steps, None)?;
+            let model = build_continuation_model(provider, "resumed done")?;
+            let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let (runner, event_log) =
+                build_runner(&data_dir, &workspace, model, max_steps, gates, !no_sandbox)?;
 
             let outcome = runner.resume(&RunId(run_id)).await?;
             print_outcome(&outcome, &event_log).await?;
@@ -147,10 +182,16 @@ async fn main() -> anyhow::Result<()> {
             parent_run_id,
             data_dir,
             max_steps,
+            provider,
+            policy,
+            approve_auto,
+            no_sandbox,
         } => {
             let workspace = std::env::current_dir()?;
-            let model = fake_model(vec![CompletionResponse::text("fork done")]);
-            let (runner, event_log) = build_runner(&data_dir, &workspace, model, max_steps, None)?;
+            let model = build_continuation_model(provider, "fork done")?;
+            let gates = build_gates(policy.as_deref(), approve_auto).await?;
+            let (runner, event_log) =
+                build_runner(&data_dir, &workspace, model, max_steps, gates, !no_sandbox)?;
 
             let outcome = runner.fork(&RunId(parent_run_id)).await?;
             print_outcome(&outcome, &event_log).await?;
@@ -163,7 +204,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Tools => {
-            let registry = builtin_registry()?;
+            let registry = builtin_registry(true)?;
             for name in registry.names() {
                 let tool = registry.get(name).expect("names come from the registry");
                 println!("{name}: {}", tool.description());
@@ -182,7 +223,7 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("read workflow definition {}", definition.display()))?;
             let definition = WorkflowDef::from_json_str(&text)?;
-            let engine = WorkflowEngine::new(Arc::new(builtin_registry()?));
+            let engine = WorkflowEngine::new(Arc::new(builtin_registry(true)?));
             let outcome = engine.run(&definition).await?;
             print_workflow(&outcome);
         }
@@ -202,9 +243,17 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// The builtin registry bound to the current directory.
-fn builtin_registry() -> anyhow::Result<ToolRegistry> {
+///
+/// Sandboxed by default: shell commands go through the platform backend's
+/// `prepare()` (prechecks plus argv rewriting where one exists).
+fn builtin_registry(sandboxed: bool) -> anyhow::Result<ToolRegistry> {
     let workspace = std::env::current_dir()?;
-    ToolRegistry::with_builtins(&workspace).context("register the builtin tools")
+    if sandboxed {
+        ToolRegistry::with_builtins_sandboxed(&workspace, zf_sandbox::default_sandbox(&workspace))
+            .context("register the builtin tools")
+    } else {
+        ToolRegistry::with_builtins(&workspace).context("register the builtin tools")
+    }
 }
 
 fn print_workflow(outcome: &WorkflowOutcome) {
@@ -257,6 +306,18 @@ fn build_model(provider: ProviderName) -> anyhow::Result<Arc<dyn ModelClient>> {
     }
 }
 
+/// Builds the model for `resume`/`fork`: `fake` replays a scripted closing
+/// message for offline demos, real providers build from their environment.
+fn build_continuation_model(
+    provider: ProviderName,
+    fake_text: &str,
+) -> anyhow::Result<Arc<dyn ModelClient>> {
+    match provider {
+        ProviderName::Fake => Ok(fake_model(vec![CompletionResponse::text(fake_text)])),
+        real => build_model(real),
+    }
+}
+
 /// Builds the policy/approval gates the flags ask for.
 ///
 /// `None` when neither flag is given, which leaves the runtime ungated apart
@@ -302,16 +363,25 @@ fn spawn_auto_approver(broker: Arc<ApprovalBroker>) {
 
 /// Builds a runner wired to JSONL events (`<data-dir>/sessions`) plus SQLite
 /// checkpoints (`<data-dir>/zenforge.db`) and every builtin tool.
+///
+/// `sandboxed` routes shell commands through the platform sandbox backend;
+/// it is the default and `--no-sandbox` is the explicit escape hatch.
 fn build_runner(
     data_dir: &Path,
     workspace: &Path,
     model: Arc<dyn ModelClient>,
     max_steps: u32,
     gates: Option<Gates>,
+    sandboxed: bool,
 ) -> anyhow::Result<(Runner, Arc<JsonlEventLog>)> {
     let event_log = Arc::new(JsonlEventLog::new(data_dir.join("sessions")));
     let checkpoints = Arc::new(SqliteStore::open(data_dir.join("zenforge.db"))?);
-    let tools = ToolRegistry::with_builtins(workspace).context("register the builtin tools")?;
+    let tools = if sandboxed {
+        ToolRegistry::with_builtins_sandboxed(workspace, zf_sandbox::default_sandbox(workspace))
+    } else {
+        ToolRegistry::with_builtins(workspace)
+    }
+    .context("register the builtin tools")?;
 
     let mut runner = Runner::new(
         model,
