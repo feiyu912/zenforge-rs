@@ -6,7 +6,7 @@
 //! can be used to escape the workspace.
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use zf_core::{Result, ZfError};
 
@@ -53,6 +53,46 @@ pub fn resolve_in_root_allow_missing(root: &Path, path: &str) -> Result<PathBuf>
         }
         Err(err) => Err(ZfError::Io(err)),
     }
+}
+
+/// Resolve `path` inside `root` for creation, allowing missing parent
+/// directories.
+///
+/// Absolute paths and `..` components are rejected outright. The nearest
+/// existing ancestor is canonicalized and checked against the root, so a
+/// symlinked ancestor cannot redirect the eventual write outside the
+/// workspace even when intermediate directories do not exist yet. Callers may
+/// then create the missing parents and write the returned lexical path.
+pub fn resolve_for_write(root: &Path, path: &str) -> Result<PathBuf> {
+    let relative = Path::new(path);
+    if relative.is_absolute() {
+        return Err(ZfError::Tool(format!("path escapes workspace: {path}")));
+    }
+    for component in relative.components() {
+        match component {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ZfError::Tool(format!("path escapes workspace: {path}")));
+            }
+            _ => {}
+        }
+    }
+
+    let candidate = root.join(relative);
+    let mut ancestor = candidate.as_path();
+    loop {
+        if ancestor.exists() {
+            let canonical = ancestor.canonicalize().map_err(ZfError::Io)?;
+            ensure_inside(root, &canonical, path)?;
+            break;
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => {
+                return Err(ZfError::Tool(format!("path escapes workspace: {path}")));
+            }
+        }
+    }
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -112,5 +152,58 @@ mod tests {
         let root = canonical_root(dir.path()).unwrap();
         let err = resolve_in_root_allow_missing(&root, "missing/new.txt").unwrap_err();
         assert!(matches!(err, ZfError::Io(_)));
+    }
+
+    #[test]
+    fn write_resolver_allows_nested_missing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_root(dir.path()).unwrap();
+        let resolved = resolve_for_write(&root, "a/b/c/new.txt").unwrap();
+        assert_eq!(resolved, root.join("a").join("b").join("c").join("new.txt"));
+    }
+
+    #[test]
+    fn write_resolver_allows_existing_file_inside_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hi").unwrap();
+        let root = canonical_root(dir.path()).unwrap();
+        assert_eq!(
+            resolve_for_write(&root, "note.txt").unwrap(),
+            root.join("note.txt")
+        );
+    }
+
+    #[test]
+    fn write_resolver_rejects_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_root(dir.path()).unwrap();
+        for path in ["../evil.txt", "a/../../evil.txt", "a/../b/evil.txt"] {
+            let err = resolve_for_write(&root, path).unwrap_err();
+            assert!(
+                err.to_string().contains("escapes workspace"),
+                "path {path} should be rejected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_resolver_rejects_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = canonical_root(dir.path()).unwrap();
+        let requested = outside.path().join("evil.txt");
+        let err = resolve_for_write(&root, requested.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("escapes workspace"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_resolver_rejects_symlinked_ancestor_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let root = canonical_root(dir.path()).unwrap();
+        let err = resolve_for_write(&root, "link/missing/deep/out.txt").unwrap_err();
+        assert!(err.to_string().contains("escapes workspace"));
     }
 }
