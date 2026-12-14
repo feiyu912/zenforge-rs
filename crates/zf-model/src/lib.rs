@@ -3,6 +3,7 @@ pub mod provider;
 pub mod retry;
 pub mod routing;
 pub mod sse;
+pub mod swappable;
 
 pub use fake::FakeModel;
 pub use provider::{AnthropicClient, OpenAiClient};
@@ -11,6 +12,7 @@ pub use routing::{
     RouteContext, RoutedModelClient, RoutingModelClient, RoutingPolicy, TaskRoutingPolicy,
 };
 pub use sse::SseParser;
+pub use swappable::SwappableModelClient;
 
 use async_trait::async_trait;
 use zf_core::{Message, Result, TokenUsage, ToolCall, ToolSpec};

@@ -101,6 +101,31 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
 <main>
   <div>
     <section>
+      <h2>Model Provider <span class="pill" id="modelPill">loading…</span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <select id="modelPreset" style="flex:1">
+          <option value="opencode">OpenCode Zen (DeepSeek)</option>
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic</option>
+          <option value="fake">Fake Offline</option>
+        </select>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="modelBaseUrl" placeholder="Base URL" style="flex:1" />
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="modelId" placeholder="Model ID" style="flex:1" />
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="modelApiKey" type="password" placeholder="API Key (blank keeps current)" style="flex:1" autocomplete="off" />
+      </div>
+      <div class="row">
+        <button id="saveModel">Save &amp; Apply</button>
+      </div>
+      <div class="card" id="modelState" style="margin-top:10px"></div>
+    </section>
+
+    <section>
       <h2>Start a run</h2>
       <textarea id="prompt" placeholder="Describe the task…"></textarea>
       <div class="row" style="margin-top:8px">
@@ -345,9 +370,65 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   };
   $("searchMem").onclick = () => refreshMemories($("memQuery").value.trim());
 
+  // ---- model provider --------------------------------------------------
+  // Defaults each preset fills in; mirrors the server-side presets.
+  const PRESETS = {
+    opencode:  { baseUrl: "https://opencode.ai/zen/v1", model: "deepseek-v4.1-flash" },
+    openai:    { baseUrl: "https://api.openai.com/v1",  model: "gpt-4o-mini" },
+    anthropic: { baseUrl: "https://api.anthropic.com",  model: "claude-sonnet-4-5" },
+    fake:      { baseUrl: "",                           model: "fake" },
+  };
+  function renderModel(v) {
+    const pill = $("modelPill");
+    pill.textContent = v.provider + (v.api_key_set ? " · key set" : " · no key");
+    const box = $("modelState"); box.replaceChildren();
+    box.appendChild(card(
+      "active: " + v.provider,
+      (v.base_url || "(built-in)") + " · " + (v.model || "-") + " · " +
+      (v.api_key_set ? "api key set" : "api key unset"),
+      null
+    ));
+  }
+
+  async function refreshModel() {
+    let v;
+    try { v = await jget("/config/model"); }
+    catch (e) { $("modelState").replaceChildren(placeholder(e.message)); return; }
+    $("modelPreset").value = v.provider;
+    $("modelBaseUrl").value = v.base_url || "";
+    $("modelId").value = v.model || "";
+    // Never populate the secret; the field stays blank to mean "unchanged".
+    $("modelApiKey").value = "";
+    $("modelApiKey").placeholder = v.api_key_set ? "API Key (set — blank keeps it)" : "API Key";
+    renderModel(v);
+  }
+
+  $("modelPreset").onchange = () => {
+    const p = PRESETS[$("modelPreset").value];
+    if (!p) return;
+    $("modelBaseUrl").value = p.baseUrl;
+    $("modelId").value = p.model;
+  };
+  $("saveModel").onclick = async () => {
+    const body = {
+      provider: $("modelPreset").value,
+      base_url: $("modelBaseUrl").value.trim(),
+      model: $("modelId").value.trim(),
+      api_key: $("modelApiKey").value.trim(),
+    };
+    const btn = $("saveModel");
+    btn.disabled = true;
+    try {
+      const v = await jpost("/config/model", body);
+      $("modelApiKey").value = "";
+      renderModel(v);
+    } catch (e) { alert(e.message); }
+    finally { btn.disabled = false; }
+  };
+
   // ---- boot ------------------------------------------------------------
   refreshRuns(); refreshApprovals(); refreshJobs(); refreshGoals();
-  refreshSchedules(); refreshMemories();
+  refreshSchedules(); refreshMemories(); refreshModel();
   setInterval(() => { refreshApprovals(); refreshJobs(); }, 4000);
 })();
 </script>

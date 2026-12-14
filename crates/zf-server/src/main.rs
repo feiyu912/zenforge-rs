@@ -20,10 +20,12 @@ use std::time::Duration;
 use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
 use zf_core::{Config, ToolCall};
 use zf_mcp::{bridge::register_mcp_tools, client::McpClient, transport::StdioTransport};
-use zf_model::{AnthropicClient, CompletionResponse, ModelClient, OpenAiClient};
+use zf_model::{
+    AnthropicClient, CompletionResponse, ModelClient, OpenAiClient, SwappableModelClient,
+};
 use zf_policy::{Policy, RuleSet};
 use zf_runtime::{Gates, Runner};
-use zf_server::{AppState, CyclingFakeModel, serve};
+use zf_server::{AppState, CyclingFakeModel, ModelConfig, ModelConfigManager, ProviderKind, serve};
 use zf_store::{CheckpointStore, EventLog, JsonlEventLog, SqliteStore};
 use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool};
 use zf_tools::ToolRegistry;
@@ -33,6 +35,7 @@ enum Provider {
     Fake,
     Openai,
     Anthropic,
+    Opencode,
 }
 
 impl Provider {
@@ -41,6 +44,16 @@ impl Provider {
             Provider::Fake => "fake",
             Provider::Openai => "openai",
             Provider::Anthropic => "anthropic",
+            Provider::Opencode => "opencode",
+        }
+    }
+
+    fn kind(self) -> ProviderKind {
+        match self {
+            Provider::Fake => ProviderKind::Fake,
+            Provider::Openai => ProviderKind::Openai,
+            Provider::Anthropic => ProviderKind::Anthropic,
+            Provider::Opencode => ProviderKind::Opencode,
         }
     }
 }
@@ -50,6 +63,9 @@ struct Args {
     addr: String,
     data_dir: PathBuf,
     provider: Provider,
+    /// Whether `--provider` was given, so an explicit flag wins over any
+    /// persisted `/config/model` selection.
+    provider_explicit: bool,
     policy: Option<PathBuf>,
     approve_auto: bool,
     no_sandbox: bool,
@@ -76,6 +92,7 @@ impl Args {
         let mut addr = String::from("127.0.0.1:8787");
         let mut data_dir = PathBuf::from(".zenforge-rs");
         let mut provider = Provider::Fake;
+        let mut provider_explicit = false;
         let mut policy = None;
         let mut approve_auto = false;
         let mut no_sandbox = false;
@@ -105,8 +122,10 @@ impl Args {
                         "fake" => Provider::Fake,
                         "openai" => Provider::Openai,
                         "anthropic" => Provider::Anthropic,
+                        "opencode" => Provider::Opencode,
                         other => return Err(format!("unknown provider `{other}`")),
                     };
+                    provider_explicit = true;
                 }
                 "--policy" => {
                     policy = Some(PathBuf::from(
@@ -150,7 +169,7 @@ impl Args {
                 other => {
                     return Err(format!(
                         "unknown argument `{other}`\nusage: zf-server [--addr <host:port>] [--data-dir <path>] \
-[--provider fake|openai|anthropic] [--policy <file>] [--approve-auto] [--no-sandbox] \
+[--provider fake|openai|anthropic|opencode] [--policy <file>] [--approve-auto] [--no-sandbox] \
 [--skills <dir>] [--streaming] [--subagents] [--mcp [--] <cmd> [args...] [-- ...]]"
                     ));
                 }
@@ -160,6 +179,7 @@ impl Args {
             addr,
             data_dir,
             provider,
+            provider_explicit,
             policy,
             approve_auto,
             no_sandbox,
@@ -210,10 +230,11 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, subagents: {})",
     serve(state, addr).await
 }
 
-/// Builds the model the provider selects.
+/// Builds the starting model for `provider`.
 ///
-/// The real providers read their credentials from the environment and report
-/// a missing key as a clear startup error.
+/// `openai`/`anthropic` read their credentials from the environment and
+/// report a missing key as a clear startup error. `opencode` needs no key:
+/// it falls back to the public anonymous credential.
 fn build_model(
     provider: Provider,
     script: Vec<CompletionResponse>,
@@ -226,7 +247,44 @@ fn build_model(
         Provider::Anthropic => AnthropicClient::from_env()
             .map(|client| Arc::new(client) as Arc<dyn ModelClient>)
             .map_err(std::io::Error::other),
+        Provider::Opencode => Ok(Arc::new(zf_model::OpenAiClient::new(
+            std::env::var("OPENCODE_API_KEY").unwrap_or_else(|_| "public".to_string()),
+            std::env::var("OPENCODE_BASE_URL")
+                .unwrap_or_else(|_| zf_server::OPENCODE_BASE_URL.to_string()),
+            std::env::var("OPENCODE_MODEL")
+                .unwrap_or_else(|_| zf_server::OPENCODE_MODEL.to_string()),
+        ))),
     }
+}
+
+/// Builds the effective startup model configuration and its client.
+///
+/// An explicit `--provider` wins over any persisted `/config/model`
+/// selection; otherwise `model-config.json` is loaded from the data dir; and
+/// with neither present the fake provider is used. `--provider fake` yields
+/// no client here because the caller supplies the demo script.
+fn startup_model(
+    args: &Args,
+    script: Vec<CompletionResponse>,
+) -> std::io::Result<(ModelConfig, Arc<dyn ModelClient>)> {
+    if !args.provider_explicit
+        && let Some(saved) = ModelConfigManager::load(&args.data_dir)?
+    {
+        let client = saved.build_client().map_err(std::io::Error::other)? as Arc<dyn ModelClient>;
+        return Ok((saved, client));
+    }
+
+    let mut config = ModelConfig::fake();
+    config.provider = args.provider.kind();
+    config.base_url = args.provider.kind().default_base_url().to_string();
+    config.model = args.provider.kind().default_model().to_string();
+    let client = build_model(args.provider, script)?;
+    if args.provider == Provider::Openai {
+        config.api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+    } else if args.provider == Provider::Anthropic {
+        config.api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    }
+    Ok((config, client))
 }
 
 /// Resolves every pending request as approved, on behalf of the operator.
@@ -338,7 +396,11 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         ),
         CompletionResponse::text("task complete"),
     ];
-    let model = build_model(args.provider, script)?;
+    let (startup_config, startup_client) = startup_model(args, script)?;
+    let swappable = Arc::new(SwappableModelClient::new(startup_client));
+    let model: Arc<dyn ModelClient> = swappable.clone();
+    let model_config =
+        ModelConfigManager::new(Arc::clone(&swappable), startup_config, &args.data_dir);
 
     let event_log = Arc::new(JsonlEventLog::new(args.data_dir.join("sessions")));
     let checkpoints = Arc::new(
@@ -429,7 +491,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         Some(goals),
     )
     .with_schedules(schedules)
-    .with_memories(memories))
+    .with_memories(memories)
+    .with_model_config(model_config))
 }
 
 #[cfg(test)]
