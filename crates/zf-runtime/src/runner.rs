@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
 use zf_core::{
@@ -42,6 +42,10 @@ pub struct Runner {
     /// [`RunRegistration`], whose `Drop` performs the removal even when the
     /// drive unwinds.
     cancels: CancelRegistry,
+    /// Whether model calls stream their assistant text as `ModelDelta`
+    /// events. Off by default so the recorded event sequence is unchanged
+    /// unless a caller opts in.
+    streaming: bool,
 }
 
 impl Runner {
@@ -62,7 +66,20 @@ impl Runner {
             gates: None,
             events,
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            streaming: false,
         }
+    }
+
+    /// Enables or disables streamed model calls for this runner.
+    ///
+    /// With streaming on, each model call is driven through
+    /// [`ModelClient::complete_streamed`] and every delta is recorded as an
+    /// [`Event::ModelDelta`] between the request and the final response. Off
+    /// (the default), calls go through [`ModelClient::complete`] and the
+    /// event sequence is unchanged.
+    pub fn with_streaming(mut self, enabled: bool) -> Self {
+        self.streaming = enabled;
+        self
     }
 
     /// Installs the policy/approval gates a tool call must pass.
@@ -305,10 +322,39 @@ impl Runner {
             .await?;
 
             let request = CompletionRequest::new(messages.clone()).with_tools(tool_specs.clone());
-            let completed = tokio::select! {
-                result = self.model.complete(request) => result,
-                _ = cancel.cancelled() => {
-                    return self.finish_cancelled(run_id, seq, messages).await;
+            let completed = if self.streaming {
+                // Drive the streamed call and the delta forwarding together so
+                // cancellation still interrupts the model future, while each
+                // delta is recorded in arrival order before the response.
+                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                let model_fut = self.model.complete_streamed(request, Some(tx));
+                tokio::pin!(model_fut);
+                let result = loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return self.finish_cancelled(run_id, seq, messages).await;
+                        }
+                        Some(delta) = rx.recv() => {
+                            self.emit(seq, run_id, Event::ModelDelta { content: delta })
+                                .await?;
+                        }
+                        result = &mut model_fut => break result,
+                    }
+                };
+                // A delta can race the completion; forward what is still
+                // buffered so the deltas keep their order ahead of the
+                // response.
+                while let Ok(delta) = rx.try_recv() {
+                    self.emit(seq, run_id, Event::ModelDelta { content: delta })
+                        .await?;
+                }
+                result
+            } else {
+                tokio::select! {
+                    result = self.model.complete(request) => result,
+                    _ = cancel.cancelled() => {
+                        return self.finish_cancelled(run_id, seq, messages).await;
+                    }
                 }
             };
             let response = match completed {
@@ -1181,5 +1227,46 @@ mod tests {
             !runner.is_running(&run_id),
             "the Drop guard must unregister an unwound run"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_one_delta_between_request_and_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Arc::new(
+            Runner::new(
+                Arc::new(FakeModel::new(vec![CompletionResponse::text(
+                    "streamed ok",
+                )])),
+                ToolRegistry::new(),
+                event_log.clone(),
+                Arc::new(MemoryCheckpointStore::default()),
+                Config {
+                    max_steps: 4,
+                    workspace_root: dir.path().to_path_buf(),
+                },
+            )
+            .with_streaming(true),
+        );
+
+        let outcome = runner.run("go").await.unwrap();
+        assert_eq!(outcome.content, "streamed ok");
+
+        let events = event_log.read_all(&outcome.run_id).await.unwrap();
+        let types: Vec<&str> = events.iter().map(|e| e.event.type_name()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "run_started",
+                "model_request",
+                "model_delta",
+                "model_response",
+                "run_completed",
+            ]
+        );
+        match &events[2].event {
+            Event::ModelDelta { content } => assert_eq!(content, "streamed ok"),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }
