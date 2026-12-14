@@ -1,0 +1,41 @@
+//! `zf-web`: model-agnostic, free-first web retrieval infrastructure.
+//!
+//! Layers:
+//!
+//! * [`provider`] — uniform `SearchProvider`/`FetchProvider` traits and the
+//!   built-in backends (SearXNG, DuckDuckGo, Wikipedia, Exa, Tavily, Brave).
+//! * [`router`] — priority fallback with temporary circuit breaking, optional
+//!   concurrent RRF fusion, and URL-normalization dedup.
+//! * [`cache`] — persistent SQLite (WAL) cache at `<data-dir>/web-cache.db`.
+//! * [`fetch`] — fail-closed SSRF-safe fetching, HTML→Markdown, optional Jina
+//!   L2 fallback, and the untrusted-document boundary wrapper.
+//! * [`bm25`] — English/Chinese mixed BM25 chunk recall.
+//! * [`tools`] — the four read-only model tools (`web_search`, `web_fetch`,
+//!   `web_batch_fetch`, `web_find`).
+
+pub mod bm25;
+pub mod cache;
+pub mod fetch;
+pub mod provider;
+pub mod router;
+pub mod tools;
+
+pub use bm25::{
+    Bm25Index, Chunk, ScoredChunk, chunk_markdown, render_hits as render_passages, tokenize,
+};
+pub use cache::{CACHE_FILE, FETCH_TTL, SEARCH_TTL, WebCache};
+pub use fetch::{
+    FetchOptions, JINA_READER_PREFIX, L2_MIN_CHARS, RawFetch, build_client, fetch_page, fetch_raw,
+    html_to_markdown, validate_redirect_target, validate_url, wrap_untrusted,
+};
+pub use provider::{
+    BraveProvider, DuckDuckGoProvider, ExaProvider, FetchProvider, FetchedPage, SearchHit,
+    SearchProvider, SearxngProvider, TavilyProvider, WikipediaProvider, parse_brave, parse_exa,
+    parse_searxng, parse_tavily, parse_wikipedia,
+};
+pub use router::{DEFAULT_COOLDOWN, FallbackSearchRouter, RoutedSearch, normalize_url, rrf_merge};
+pub use tools::{
+    BATCH_CONCURRENCY, BuildError, PER_DOMAIN_CONCURRENCY, WebBatchFetchTool, WebConfig,
+    WebConfigUpdate, WebConfigView, WebFetchTool, WebFindTool, WebSearchTool, WebSettings,
+    WebToolContext, build_tools,
+};

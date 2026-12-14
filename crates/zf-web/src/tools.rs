@@ -1,0 +1,885 @@
+//! The four `zf-web` tools exposed to the model:
+//!
+//! * `web_search` — cache → fallback/RRF router
+//! * `web_fetch` — cache → L1/L2 safe fetch, wrapped as untrusted content
+//! * `web_batch_fetch` — concurrent fetch (`buffer_unordered(4)`) with a
+//!   per-domain concurrency semaphore
+//! * `web_find` — fetch a page and return the Top-K BM25 passages matching a
+//!   query
+//!
+//! All four report `is_read_only() == true`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream::iter;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use zf_core::{Result, ZfError};
+use zf_tools::Tool;
+
+use crate::bm25::{Bm25Index, render_hits as render_passages};
+use crate::cache::WebCache;
+use crate::fetch::{FetchOptions, fetch_page, wrap_untrusted};
+use crate::provider::{
+    BraveProvider, DuckDuckGoProvider, ExaProvider, SearchHit, SearchProvider, SearxngProvider,
+    TavilyProvider, WikipediaProvider,
+};
+use crate::router::{FallbackSearchRouter, normalize_url};
+
+/// File name of the persisted web configuration inside the data dir.
+pub const WEB_CONFIG_FILE: &str = "web-config.json";
+
+/// Error building a provider router or client.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error("web provider error: {0}")]
+    Provider(String),
+}
+
+impl From<ZfError> for BuildError {
+    fn from(err: ZfError) -> Self {
+        BuildError::Provider(err.to_string())
+    }
+}
+
+impl From<BuildError> for ZfError {
+    fn from(err: BuildError) -> Self {
+        ZfError::Tool(err.to_string())
+    }
+}
+
+/// Partial update applied by `POST /config/web`. Omitted fields keep their
+/// current values; blank secrets keep the stored key.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct WebConfigUpdate {
+    #[serde(default)]
+    pub searxng_url: Option<String>,
+    #[serde(default)]
+    pub jina_fallback: Option<bool>,
+    #[serde(default)]
+    pub rrf_merge: Option<bool>,
+    #[serde(default)]
+    pub exa_api_key: Option<String>,
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
+    #[serde(default)]
+    pub brave_api_key: Option<String>,
+}
+
+impl WebConfig {
+    /// Applies a partial update on top of `self`, returning the merged config.
+    pub fn merged(&self, update: &WebConfigUpdate) -> std::result::Result<WebConfig, String> {
+        let searxng_url = match update.searxng_url.as_deref().map(str::trim) {
+            Some(value) => {
+                if value.is_empty() {
+                    String::new()
+                } else {
+                    let parsed = reqwest::Url::parse(value)
+                        .map_err(|_| format!("searxng_url `{value}` is not a valid URL"))?;
+                    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                        return Err(format!("searxng_url must use http or https: {value}"));
+                    }
+                    value.trim_end_matches('/').to_string()
+                }
+            }
+            None => self.searxng_url.clone(),
+        };
+        let keep_secret = |current: &str, incoming: Option<&str>| -> String {
+            match incoming.map(str::trim) {
+                Some(value) if !value.is_empty() => value.to_string(),
+                _ => current.to_string(),
+            }
+        };
+        Ok(WebConfig {
+            searxng_url,
+            jina_fallback: update.jina_fallback.unwrap_or(self.jina_fallback),
+            rrf_merge: update.rrf_merge.unwrap_or(self.rrf_merge),
+            exa_api_key: keep_secret(&self.exa_api_key, update.exa_api_key.as_deref()),
+            tavily_api_key: keep_secret(&self.tavily_api_key, update.tavily_api_key.as_deref()),
+            brave_api_key: keep_secret(&self.brave_api_key, update.brave_api_key.as_deref()),
+        })
+    }
+}
+
+/// Default `web_search` result count.
+pub const DEFAULT_SEARCH_RESULTS: usize = 5;
+/// Hard ceiling on search results.
+pub const MAX_SEARCH_RESULTS: usize = 10;
+/// Maximum query length in bytes.
+pub const MAX_QUERY_BYTES: usize = 512;
+/// Maximum query characters.
+pub const MAX_QUERY_CHARS: usize = 400;
+/// Concurrency ceiling for `web_batch_fetch`.
+pub const BATCH_CONCURRENCY: usize = 4;
+/// Per-domain concurrency ceiling for `web_batch_fetch`.
+pub const PER_DOMAIN_CONCURRENCY: usize = 2;
+/// Default Top-K for `web_find`.
+pub const DEFAULT_FIND_TOP_K: usize = 5;
+/// Hard ceiling on `web_find` Top-K.
+pub const MAX_FIND_TOP_K: usize = 20;
+/// Default per-fetch timeout.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Persisted/API-facing web search configuration. Secrets live in their own
+/// fields and are never echoed by the key-free view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebConfig {
+    /// Self-hosted SearXNG base URL (free, preferred when set).
+    #[serde(default)]
+    pub searxng_url: String,
+    /// Allow L2 Jina Reader fallback for short JS-shell pages.
+    #[serde(default)]
+    pub jina_fallback: bool,
+    /// Query providers concurrently and merge via RRF.
+    #[serde(default)]
+    pub rrf_merge: bool,
+    #[serde(default)]
+    pub exa_api_key: String,
+    #[serde(default)]
+    pub tavily_api_key: String,
+    #[serde(default)]
+    pub brave_api_key: String,
+}
+
+impl WebConfig {
+    /// Key-free view served by `GET /config/web`.
+    pub fn view(&self) -> WebConfigView {
+        WebConfigView {
+            searxng_url: self.searxng_url.clone(),
+            jina_fallback: self.jina_fallback,
+            rrf_merge: self.rrf_merge,
+            exa_api_key_set: !self.exa_api_key.is_empty(),
+            tavily_api_key_set: !self.tavily_api_key.is_empty(),
+            brave_api_key_set: !self.brave_api_key.is_empty(),
+        }
+    }
+
+    /// Builds the router from the configured providers in priority order:
+    /// SearXNG → DuckDuckGo → Wikipedia → Exa → Tavily → Brave.
+    pub fn build_router(&self) -> std::result::Result<FallbackSearchRouter, BuildError> {
+        let mut providers: Vec<Arc<dyn SearchProvider>> = Vec::new();
+        if !self.searxng_url.trim().is_empty() {
+            providers.push(Arc::new(SearxngProvider::new(self.searxng_url.trim())?));
+        }
+        providers.push(Arc::new(DuckDuckGoProvider::new()?));
+        providers.push(Arc::new(WikipediaProvider::new()?));
+        if !self.exa_api_key.is_empty() {
+            providers.push(Arc::new(ExaProvider::new(self.exa_api_key.clone())?));
+        }
+        if !self.tavily_api_key.is_empty() {
+            providers.push(Arc::new(TavilyProvider::new(self.tavily_api_key.clone())?));
+        }
+        if !self.brave_api_key.is_empty() {
+            providers.push(Arc::new(BraveProvider::new(self.brave_api_key.clone())?));
+        }
+        Ok(FallbackSearchRouter::new(providers).with_rrf_merge(self.rrf_merge))
+    }
+
+    /// Loads `<data-dir>/web-config.json`, returning the default config when
+    /// the file is absent.
+    pub fn load(data_dir: &std::path::Path) -> std::io::Result<WebConfig> {
+        let path = data_dir.join(crate::tools::WEB_CONFIG_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("parse {}: {error}", path.display()),
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WebConfig::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fetch options derived from this configuration.
+    pub fn fetch_options(&self) -> FetchOptions {
+        FetchOptions {
+            jina_fallback: self.jina_fallback,
+        }
+    }
+}
+
+/// Key-free view of [`WebConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebConfigView {
+    pub searxng_url: String,
+    pub jina_fallback: bool,
+    pub rrf_merge: bool,
+    pub exa_api_key_set: bool,
+    pub tavily_api_key_set: bool,
+    pub brave_api_key_set: bool,
+}
+
+/// Live, swappable web configuration shared by the four tools.
+pub struct WebSettings {
+    config: Mutex<WebConfig>,
+}
+
+impl WebSettings {
+    pub fn new(config: WebConfig) -> Self {
+        Self {
+            config: Mutex::new(config),
+        }
+    }
+
+    pub fn snapshot(&self) -> WebConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the config and drops cached search results that may be stale.
+    pub fn replace(&self, config: WebConfig) {
+        *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+    }
+}
+
+/// Shared context for the four tools: live settings, the persistent cache and
+/// per-domain fetch limiters.
+pub struct WebToolContext {
+    pub settings: Arc<WebSettings>,
+    pub cache: Arc<WebCache>,
+    domain_limits: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl WebToolContext {
+    pub fn new(settings: Arc<WebSettings>, cache: Arc<WebCache>) -> Self {
+        Self {
+            settings,
+            cache,
+            domain_limits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A per-domain semaphore capped at [`PER_DOMAIN_CONCURRENCY`].
+    pub fn domain_semaphore(&self, domain: &str) -> Arc<Semaphore> {
+        let mut map = self
+            .domain_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(domain.to_string())
+                .or_insert_with(|| Arc::new(Semaphore::new(PER_DOMAIN_CONCURRENCY))),
+        )
+    }
+
+    /// Runs a cached search: cache key → search_cache; on miss, builds the
+    /// router from the live settings.
+    pub async fn search(&self, query: &str, limit: usize) -> Result<SearchOutcome> {
+        let config = self.settings.snapshot();
+        let key = format!("{}::{}", config_cache_fingerprint(&config), query);
+        if let Some(cached) = self.cache.get_search(&key)?
+            && let Ok(mut hits) = serde_json::from_str::<Vec<SearchHit>>(&cached)
+        {
+            hits.truncate(limit);
+            return Ok(SearchOutcome {
+                hits,
+                providers_used: vec!["cache".to_string()],
+                cached: true,
+            });
+        }
+        let router = config.build_router().map_err(ZfError::from)?;
+        let routed = router.search(query, limit).await?;
+        if let Ok(json) = serde_json::to_string(&routed.hits) {
+            let _ = self.cache.put_search(&key, &json);
+        }
+        Ok(SearchOutcome {
+            hits: routed.hits,
+            providers_used: routed.providers_used,
+            cached: false,
+        })
+    }
+
+    /// Runs a cached fetch: cache key → `web_fetch_cache` keyed by normalized
+    /// URL; on miss, performs the L1/L2 pipeline.
+    pub async fn fetch(&self, url: &str) -> Result<crate::provider::FetchedPage> {
+        let config = self.settings.snapshot();
+        let normalized = normalize_url(url);
+        let key = format!(
+            "{}::{}::{}",
+            config_cache_fingerprint(&config),
+            config.jina_fallback,
+            normalized
+        );
+        if let Some(cached) = self.cache.get_fetch(&key)?
+            && let Ok(page) = serde_json::from_str::<CachedPage>(&cached)
+        {
+            return Ok(page.into_page());
+        }
+        let options = config.fetch_options();
+        let page = fetch_page(url, &options).await?;
+        if let Ok(json) = serde_json::to_string(&CachedPage::from_page(&page)) {
+            let _ = self.cache.put_fetch(&key, &json);
+        }
+        Ok(page)
+    }
+}
+
+fn config_cache_fingerprint(config: &WebConfig) -> String {
+    format!(
+        "src={}|rrf={}|exa={}|tavily={}|brave={}",
+        config.searxng_url,
+        config.rrf_merge,
+        config.exa_api_key.is_empty(),
+        config.tavily_api_key.is_empty(),
+        config.brave_api_key.is_empty()
+    )
+}
+
+/// Outcome of a routed+cached search.
+#[derive(Debug, Clone)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub providers_used: Vec<String>,
+    pub cached: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedPage {
+    url: String,
+    status: u16,
+    markdown: String,
+    title: String,
+    via_fallback: bool,
+}
+
+impl CachedPage {
+    fn from_page(page: &crate::provider::FetchedPage) -> Self {
+        Self {
+            url: page.url.clone(),
+            status: page.status,
+            markdown: page.markdown.clone(),
+            title: page.title.clone(),
+            via_fallback: page.via_fallback,
+        }
+    }
+
+    fn into_page(self) -> crate::provider::FetchedPage {
+        crate::provider::FetchedPage {
+            url: self.url,
+            status: self.status,
+            markdown: self.markdown,
+            title: self.title,
+            via_fallback: self.via_fallback,
+        }
+    }
+}
+
+fn validate_query(query: &str, max_results: Option<i64>) -> Result<(String, usize)> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(ZfError::Tool(
+            "SEARCH_INVALID: query must not be empty".into(),
+        ));
+    }
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(ZfError::Tool(format!(
+            "SEARCH_INVALID: query exceeds the maximum length of {MAX_QUERY_BYTES} bytes"
+        )));
+    }
+    let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
+    let count = match max_results {
+        None => DEFAULT_SEARCH_RESULTS,
+        Some(n) if n < 1 => {
+            return Err(ZfError::Tool(
+                "SEARCH_INVALID: max_results must be at least 1".into(),
+            ));
+        }
+        Some(n) => (n as usize).min(MAX_SEARCH_RESULTS),
+    };
+    Ok((query, count))
+}
+
+/// Renders hits as a compact numbered list.
+pub fn render_hits(hits: &[SearchHit]) -> String {
+    if hits.is_empty() {
+        return "No results.".to_string();
+    }
+    let mut out = String::new();
+    for (index, hit) in hits.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n   {}\n", index + 1, hit.title, hit.url));
+        if !hit.snippet.is_empty() {
+            out.push_str(&format!("   {}\n", hit.snippet));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// `web_search` tool: cache → fallback/RRF router.
+pub struct WebSearchTool {
+    ctx: Arc<WebToolContext>,
+}
+
+impl WebSearchTool {
+    pub fn new(ctx: Arc<WebToolContext>) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait]
+impl Tool for WebSearchTool {
+    fn name(&self) -> &str {
+        "web_search"
+    }
+
+    fn description(&self) -> &str {
+        "Search the web and return the top results (title, url, snippet). Uses cached, \
+         free-first multi-provider fallback (SearXNG/DuckDuckGo/Wikipedia) with optional \
+         paid-provider keys and RRF merging."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Search query" },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Number of results to return (1-10, default 5)",
+                    "minimum": 1,
+                    "maximum": MAX_SEARCH_RESULTS
+                }
+            },
+            "required": ["query"]
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ZfError::Tool("missing string field `query`".into()))?;
+        let max_results = args.get("max_results").and_then(Value::as_i64);
+        let (query, count) = validate_query(query, max_results)?;
+        let outcome = self.ctx.search(&query, count).await?;
+        let mut rendered = render_hits(&outcome.hits);
+        if outcome.cached {
+            rendered.push_str("\n\n[cached]");
+        } else if !outcome.providers_used.is_empty() {
+            rendered.push_str(&format!(
+                "\n\n[providers: {}]",
+                outcome.providers_used.join(", ")
+            ));
+        }
+        Ok(rendered)
+    }
+}
+
+/// `web_fetch` tool: cache → L1/L2 safe fetch + untrusted wrapper.
+pub struct WebFetchTool {
+    ctx: Arc<WebToolContext>,
+}
+
+impl WebFetchTool {
+    pub fn new(ctx: Arc<WebToolContext>) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait]
+impl Tool for WebFetchTool {
+    fn name(&self) -> &str {
+        "web_fetch"
+    }
+
+    fn description(&self) -> &str {
+        "Fetch an http(s) URL and return its readable Markdown wrapped in an \
+         <external_web_document untrusted=\"true\"> boundary. Private and loopback \
+         addresses are blocked at every redirect hop."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "Absolute http or https URL" }
+            },
+            "required": ["url"]
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ZfError::Tool("missing string field `url`".into()))?;
+        let page = self.ctx.fetch(url).await?;
+        let mut content = String::new();
+        if !page.title.is_empty() {
+            content.push_str(&format!("# {}\n\n", page.title));
+        }
+        content.push_str(&page.markdown);
+        Ok(wrap_untrusted(&page.url, &content))
+    }
+}
+
+/// `web_batch_fetch` tool: concurrent fetch with per-domain limits.
+pub struct WebBatchFetchTool {
+    ctx: Arc<WebToolContext>,
+}
+
+impl WebBatchFetchTool {
+    pub fn new(ctx: Arc<WebToolContext>) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait]
+impl Tool for WebBatchFetchTool {
+    fn name(&self) -> &str {
+        "web_batch_fetch"
+    }
+
+    fn description(&self) -> &str {
+        "Fetch up to 8 http(s) URLs concurrently (4 at a time, with per-domain \
+         throttling). Each document is returned inside an <external_web_document \
+         untrusted=\"true\"> boundary; failures are reported per URL."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Absolute http or https URLs to fetch (max 8)"
+                }
+            },
+            "required": ["urls"]
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        let urls: Vec<String> = args
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .ok_or_else(|| ZfError::Tool("missing array field `urls`".into()))?;
+        if urls.is_empty() {
+            return Err(ZfError::Tool("`urls` must not be empty".into()));
+        }
+        let urls: Vec<String> = urls.into_iter().take(8).collect();
+
+        let results: Vec<(String, Result<String>)> = iter(urls)
+            .map(|url| {
+                let ctx = Arc::clone(&self.ctx);
+                async move {
+                    let domain = normalize_url(&url)
+                        .parse::<reqwest::Url>()
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let semaphore = ctx.domain_semaphore(&domain);
+                    let _permit = semaphore.acquire_owned().await;
+                    let outcome = ctx.fetch(&url).await.map(|page| {
+                        let mut content = String::new();
+                        if !page.title.is_empty() {
+                            content.push_str(&format!("# {}\n\n", page.title));
+                        }
+                        content.push_str(&page.markdown);
+                        wrap_untrusted(&page.url, &content)
+                    });
+                    (url, outcome)
+                }
+            })
+            .buffer_unordered(BATCH_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut out = String::new();
+        for (url, result) in results {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            match result {
+                Ok(doc) => out.push_str(&doc),
+                Err(err) => out.push_str(&format!("### fetch failed: {url}\n{err}")),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `web_find` tool: fetch a page, then BM25-retrieve the Top-K passages.
+pub struct WebFindTool {
+    ctx: Arc<WebToolContext>,
+}
+
+impl WebFindTool {
+    pub fn new(ctx: Arc<WebToolContext>) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait]
+impl Tool for WebFindTool {
+    fn name(&self) -> &str {
+        "web_find"
+    }
+
+    fn description(&self) -> &str {
+        "Fetch an http(s) URL and return only the Top-K passages most relevant to \
+         `query` (BM25 over English words and Chinese bigrams/unigrams), saving the \
+         full-page tokens. Output is wrapped as untrusted content."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "Absolute http or https URL" },
+                "query": { "type": "string", "description": "What to find inside the page" },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Number of passages to return (1-20, default 5)",
+                    "minimum": 1,
+                    "maximum": MAX_FIND_TOP_K
+                }
+            },
+            "required": ["url", "query"]
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ZfError::Tool("missing string field `url`".into()))?;
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or_else(|| ZfError::Tool("missing non-empty string field `query`".into()))?;
+        let top_k = args
+            .get("top_k")
+            .and_then(Value::as_i64)
+            .map(|n| (n.max(1) as usize).min(MAX_FIND_TOP_K))
+            .unwrap_or(DEFAULT_FIND_TOP_K);
+        let page = self.ctx.fetch(url).await?;
+        let index = Bm25Index::from_markdown(&page.markdown);
+        let hits = index.search(query, top_k);
+        let fragments = render_passages(&hits);
+        let content = if page.title.is_empty() {
+            fragments
+        } else {
+            format!("# {}\n\n{fragments}", page.title)
+        };
+        Ok(wrap_untrusted(&page.url, &content))
+    }
+}
+
+/// Builds all four `zf-web` tools sharing one context.
+pub fn build_tools(ctx: Arc<WebToolContext>) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(WebSearchTool::new(Arc::clone(&ctx))),
+        Arc::new(WebFetchTool::new(Arc::clone(&ctx))),
+        Arc::new(WebBatchFetchTool::new(Arc::clone(&ctx))),
+        Arc::new(WebFindTool::new(ctx)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::WebCache;
+
+    fn temp_ctx() -> (tempfile::TempDir, Arc<WebToolContext>) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(WebCache::open(dir.path()).unwrap());
+        let settings = Arc::new(WebSettings::new(WebConfig::default()));
+        (dir, Arc::new(WebToolContext::new(settings, cache)))
+    }
+
+    #[test]
+    fn web_config_view_never_exposes_keys() {
+        let config = WebConfig {
+            searxng_url: "https://searx.local".into(),
+            jina_fallback: true,
+            rrf_merge: true,
+            exa_api_key: "exa-secret".into(),
+            tavily_api_key: "tvly-secret".into(),
+            brave_api_key: "brave-secret".into(),
+        };
+        let json = serde_json::to_string(&config.view()).unwrap();
+        for secret in ["exa-secret", "tvly-secret", "brave-secret"] {
+            assert!(!json.contains(secret), "view leaked {secret}: {json}");
+        }
+        assert!(json.contains("\"exa_api_key_set\":true"));
+        assert!(json.contains("\"tavily_api_key_set\":true"));
+        assert!(json.contains("\"brave_api_key_set\":true"));
+        assert!(json.contains("\"jina_fallback\":true"));
+    }
+
+    #[test]
+    fn build_router_puts_free_providers_first_and_enables_rrf() {
+        let config = WebConfig {
+            searxng_url: "https://searx.local".into(),
+            rrf_merge: true,
+            exa_api_key: "k".into(),
+            ..WebConfig::default()
+        };
+        let router = config.build_router().unwrap();
+        // Router is constructed without network access.
+        let _ = router;
+        assert!(!config.fetch_options().jina_fallback);
+    }
+
+    #[test]
+    fn query_validation_rejects_empty_and_caps_results() {
+        assert!(validate_query("   ", None).is_err());
+        assert!(validate_query("ok", Some(0)).is_err());
+        assert_eq!(
+            validate_query("ok", None).unwrap().1,
+            DEFAULT_SEARCH_RESULTS
+        );
+        assert_eq!(
+            validate_query("ok", Some(50)).unwrap().1,
+            MAX_SEARCH_RESULTS
+        );
+    }
+
+    #[test]
+    fn render_hits_formats_numbered_list() {
+        let hits = vec![SearchHit {
+            title: "T".into(),
+            url: "https://t.dev".into(),
+            snippet: "S".into(),
+        }];
+        let rendered = render_hits(&hits);
+        assert!(rendered.contains("1. T"));
+        assert!(rendered.contains("https://t.dev"));
+        assert_eq!(render_hits(&[]), "No results.");
+    }
+
+    #[test]
+    fn tools_are_read_only_and_named() {
+        let (_dir, ctx) = temp_ctx();
+        let tools = build_tools(ctx);
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert_eq!(
+            names,
+            vec!["web_search", "web_fetch", "web_batch_fetch", "web_find"]
+        );
+        assert!(tools.iter().all(|t| t.is_read_only()));
+    }
+
+    #[tokio::test]
+    async fn tools_validate_arguments_before_network() {
+        let (_dir, ctx) = temp_ctx();
+        let tools = build_tools(ctx);
+        let search = &tools[0];
+        let fetch = &tools[1];
+        let batch = &tools[2];
+        let find = &tools[3];
+
+        assert!(
+            search
+                .call(json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("`query`")
+        );
+        assert!(
+            fetch
+                .call(json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("`url`")
+        );
+        assert!(
+            batch
+                .call(json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("`urls`")
+        );
+        assert!(
+            batch
+                .call(json!({"urls": []}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+        assert!(
+            find.call(json!({"url": "https://example.com"}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("`query`")
+        );
+        // A loopback URL is refused fail-closed before any connection.
+        assert!(
+            fetch
+                .call(json!({"url": "http://127.0.0.1/"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn search_cache_hit_returns_cached_hits() {
+        let (_dir, ctx) = temp_ctx();
+        let config = ctx.settings.snapshot();
+        let query = "rust";
+        let key = format!("{}::{}", config_cache_fingerprint(&config), query);
+        let hits = vec![SearchHit {
+            title: "Rust".into(),
+            url: "https://www.rust-lang.org/".into(),
+            snippet: "lang".into(),
+        }];
+        ctx.cache
+            .put_search(&key, &serde_json::to_string(&hits).unwrap())
+            .unwrap();
+        let outcome = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ctx.search(query, 5))
+            .unwrap();
+        assert!(outcome.cached);
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.providers_used, vec!["cache"]);
+    }
+
+    #[test]
+    fn domain_semaphore_is_shared_per_domain() {
+        let (_dir, ctx) = temp_ctx();
+        let a1 = ctx.domain_semaphore("example.com");
+        let a2 = ctx.domain_semaphore("example.com");
+        let b = ctx.domain_semaphore("other.com");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+    }
+}

@@ -1,0 +1,715 @@
+//! Model-agnostic search and fetch provider traits plus the built-in
+//! free-first search backends.
+//!
+//! `SearxngProvider` (self-hosted, free), `DuckDuckGoProvider` (key-free HTML)
+//! and `WikipediaProvider` (key-free MediaWiki API) need no API key. The
+//! remaining providers (`Exa`, `Tavily`, `Brave`) activate only when a key is
+//! configured.
+
+use async_trait::async_trait;
+use serde_json::Value;
+use zf_core::{Result, ZfError};
+use zf_tools::html_text::html_to_text;
+
+/// Maximum response body accepted from a search backend, in bytes.
+pub const MAX_RESPONSE_BYTES: usize = 2_000_000;
+/// Upper bound on snippet length in characters.
+pub const MAX_SNIPPET_CHARS: usize = 400;
+/// Per-request timeout for search calls.
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+const USER_AGENT: &str =
+    "Mozilla/5.0 (compatible; zenforge/0.1; +https://github.com/feiyu912/zenforge)";
+
+const DUCKDUCKGO_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+const WIKIPEDIA_API: &str = "https://zh.wikipedia.org/w/api.php";
+const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
+const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
+const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+
+/// One uniform search hit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Uniform search backend.
+#[async_trait]
+pub trait SearchProvider: Send + Sync {
+    /// Stable backend name (`searxng`, `duckduckgo`, ...).
+    fn name(&self) -> &str;
+
+    /// Runs a query and returns at most `limit` hits.
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>>;
+}
+
+/// Uniform page fetcher used by the L1/L2 fetch pipeline.
+#[async_trait]
+pub trait FetchProvider: Send + Sync {
+    fn name(&self) -> &str;
+    /// Fetches `url` and returns clean Markdown (or an error string for a
+    /// fail-closed refusal).
+    async fn fetch(&self, url: &str) -> Result<FetchedPage>;
+}
+
+/// Result of a fetch provider call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPage {
+    /// Final URL after any validated redirects.
+    pub url: String,
+    /// HTTP status observed at the final hop.
+    pub status: u16,
+    /// Clean Markdown (or plain text) body.
+    pub markdown: String,
+    /// Header/title extracted from the source if available.
+    pub title: String,
+    /// True when the page came from the L2 reader fallback.
+    pub via_fallback: bool,
+}
+
+fn build_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|err| ZfError::Tool(format!("WEB_PROVIDER_ERROR: build client: {err}")))
+}
+
+fn provider_err(provider: &str, message: impl std::fmt::Display) -> ZfError {
+    ZfError::Tool(format!("WEB_PROVIDER_ERROR: {provider}: {message}"))
+}
+
+/// Truncates and collapses a snippet to [`MAX_SNIPPET_CHARS`].
+fn truncate_snippet(snippet: &str) -> String {
+    let collapsed = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(MAX_SNIPPET_CHARS).collect()
+}
+
+async fn read_capped(response: reqwest::Response, provider: &str) -> Result<String> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| provider_err(provider, format!("read body: {err}")))?;
+    let slice = &bytes[..bytes.len().min(MAX_RESPONSE_BYTES)];
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// Percent-decodes `input` (`+` as space) for query strings / wrapped links.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn attr_value(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let idx = lower.find(&needle)?;
+    let rest = &attrs[idx + needle.len()..];
+    let first = rest.chars().next()?;
+    if first == '"' || first == '\'' {
+        let end = rest[1..].find(first)?;
+        Some(rest[1..1 + end].to_string())
+    } else {
+        let end = rest
+            .find([' ', '\t', '\r', '\n', '>'])
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+/// Unwraps a DuckDuckGo `uddg=` redirect link into the real destination.
+fn unwrap_ddg_href(href: &str) -> String {
+    let href = href.trim();
+    let absolute = if href.starts_with("//") {
+        format!("https:{href}")
+    } else if href.starts_with('/') {
+        format!("https://duckduckgo.com{href}")
+    } else {
+        href.to_string()
+    };
+    if let Some(pos) = absolute.find("uddg=") {
+        let rest = &absolute[pos + "uddg=".len()..];
+        let end = rest.find('&').unwrap_or(rest.len());
+        return percent_decode(&rest[..end]);
+    }
+    absolute
+}
+
+/// Parses the DuckDuckGo HTML results page into hits.
+pub fn parse_duckduckgo(html: &str, max_results: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("class=\"") {
+        let after = &rest[start + "class=\"".len()..];
+        let Some(quote_end) = after.find('"') else {
+            break;
+        };
+        let class = &after[..quote_end];
+        let tag_start = rest[..start].rfind('<').unwrap_or(0);
+        let tag = &rest[tag_start..];
+        let Some(gt) = tag.find('>') else {
+            break;
+        };
+        let consumed = tag_start + gt + 1;
+        let is_result_block = class.split_whitespace().any(|token| token == "result");
+        rest = &rest[consumed..];
+        if !is_result_block || hits.len() >= max_results {
+            continue;
+        }
+        let block = rest;
+        let block_end = block
+            .find("class=\"result ")
+            .or_else(|| block.find("class=\"result\""))
+            .unwrap_or(block.len());
+        let block = &block[..block_end];
+        if let Some(hit) = parse_ddg_block(block) {
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+fn parse_ddg_block(block: &str) -> Option<SearchHit> {
+    let anchor = block.find("result__a")?;
+    let anchor_tag_start = block[..anchor].rfind('<')?;
+    let anchor_tag_end = anchor + block[anchor..].find('>')?;
+    let attrs = &block[anchor_tag_start..anchor_tag_end];
+    let href = attr_value(attrs, "href")?;
+    let url = unwrap_ddg_href(&href);
+    let title = html_to_text(&block[anchor_tag_end + 1..]);
+    let title = title.lines().next().unwrap_or("").trim().to_string();
+    let snippet = block
+        .find("result__snippet")
+        .and_then(|s| {
+            let tag_end = s + block[s..].find('>')? + 1;
+            let close = tag_end + block[tag_end..].find("</a>")?;
+            Some(html_to_text(&block[tag_end..close]))
+        })
+        .unwrap_or_default();
+    if url.is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(SearchHit {
+        title,
+        url,
+        snippet: truncate_snippet(&snippet),
+    })
+}
+
+/// SearXNG search provider (self-hosted, JSON output).
+pub struct SearxngProvider {
+    endpoint: String,
+    client: reqwest::Client,
+}
+
+impl SearxngProvider {
+    /// Builds a provider against `base_url`; `format=json` is appended.
+    pub fn new(base_url: impl Into<String>) -> Result<Self> {
+        let endpoint = format!("{}/search", base_url.into().trim_end_matches('/'));
+        Ok(Self {
+            endpoint,
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for SearxngProvider {
+    fn name(&self) -> &str {
+        "searxng"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let response = self
+            .client
+            .get(&self.endpoint)
+            .query(&[("q", query), ("format", "json")])
+            .send()
+            .await
+            .map_err(|err| provider_err("searxng", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "searxng",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "searxng").await?;
+        parse_searxng(&body, limit)
+    }
+}
+
+/// Parses SearXNG JSON (`{"results":[{title,url,content}]}`) into hits.
+pub fn parse_searxng(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| provider_err("searxng", format!("invalid JSON: {err}")))?;
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(max_results)
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&url)
+                .to_string();
+            let snippet = item
+                .get("content")
+                .and_then(Value::as_str)
+                .map(truncate_snippet)
+                .unwrap_or_default();
+            Some(SearchHit {
+                title,
+                url,
+                snippet,
+            })
+        })
+        .collect())
+}
+
+/// Key-free DuckDuckGo HTML search provider.
+pub struct DuckDuckGoProvider {
+    client: reqwest::Client,
+}
+
+impl DuckDuckGoProvider {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for DuckDuckGoProvider {
+    fn name(&self) -> &str {
+        "duckduckgo"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let response = self
+            .client
+            .post(DUCKDUCKGO_ENDPOINT)
+            .form(&[("q", query)])
+            .send()
+            .await
+            .map_err(|err| provider_err("duckduckgo", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "duckduckgo",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "duckduckgo").await?;
+        Ok(parse_duckduckgo(&body, limit))
+    }
+}
+
+/// Key-free Wikipedia search via the MediaWiki API, routed to `zh` or `en`
+/// based on whether the query contains CJK characters.
+pub struct WikipediaProvider {
+    client: reqwest::Client,
+}
+
+impl WikipediaProvider {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+/// Picks the Wikipedia language edition for a query.
+pub fn wikipedia_lang(query: &str) -> &'static str {
+    if query.chars().any(is_han_char) {
+        "zh"
+    } else {
+        "en"
+    }
+}
+
+fn is_han_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0xF900..=0xFAFF
+    )
+}
+
+#[async_trait]
+impl SearchProvider for WikipediaProvider {
+    fn name(&self) -> &str {
+        "wikipedia"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let lang = wikipedia_lang(query);
+        let endpoint = if lang == "zh" {
+            WIKIPEDIA_API.to_string()
+        } else {
+            WIKIPEDIA_API.replace("/zh.", "/en.")
+        };
+        let response = self
+            .client
+            .get(&endpoint)
+            .query(&[
+                ("action", "query".to_string()),
+                ("list", "search".to_string()),
+                ("srsearch", query.to_string()),
+                ("format", "json".to_string()),
+                ("srlimit", limit.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|err| provider_err("wikipedia", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "wikipedia",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "wikipedia").await?;
+        parse_wikipedia(&body, lang, limit)
+    }
+}
+
+/// Parses a MediaWiki `list=search` JSON response into hits.
+pub fn parse_wikipedia(body: &str, lang: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| provider_err("wikipedia", format!("invalid JSON: {err}")))?;
+    let results = value
+        .get("query")
+        .and_then(|q| q.get("search"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(max_results)
+        .filter_map(|item| {
+            let title = item.get("title")?.as_str()?.to_string();
+            let slug = title.replace(' ', "_");
+            let url = format!("https://{lang}.wikipedia.org/wiki/{slug}");
+            let snippet = item
+                .get("snippet")
+                .and_then(Value::as_str)
+                .map(html_to_text)
+                .map(|s| truncate_snippet(&s))
+                .unwrap_or_default();
+            Some(SearchHit {
+                title,
+                url,
+                snippet,
+            })
+        })
+        .collect())
+}
+
+/// Exa neural search provider (requires API key).
+pub struct ExaProvider {
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl ExaProvider {
+    pub fn new(api_key: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            api_key: api_key.into(),
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for ExaProvider {
+    fn name(&self) -> &str {
+        "exa"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let payload = serde_json::json!({
+            "query": query,
+            "numResults": limit,
+            "contents": { "text": { "maxCharacters": 300 } },
+        });
+        let response = self
+            .client
+            .post(EXA_ENDPOINT)
+            .header("x-api-key", &self.api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| provider_err("exa", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "exa",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "exa").await?;
+        parse_exa(&body, limit)
+    }
+}
+
+/// Parses an Exa `/search` JSON response.
+pub fn parse_exa(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| provider_err("exa", format!("invalid JSON: {err}")))?;
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(max_results)
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&url)
+                .to_string();
+            let snippet = item
+                .get("text")
+                .or_else(|| item.get("snippet"))
+                .and_then(Value::as_str)
+                .map(truncate_snippet)
+                .unwrap_or_default();
+            Some(SearchHit {
+                title,
+                url,
+                snippet,
+            })
+        })
+        .collect())
+}
+
+/// Tavily search provider (requires API key).
+pub struct TavilyProvider {
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl TavilyProvider {
+    pub fn new(api_key: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            api_key: api_key.into(),
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for TavilyProvider {
+    fn name(&self) -> &str {
+        "tavily"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let payload = serde_json::json!({
+            "query": query,
+            "max_results": limit,
+            "search_depth": "basic",
+        });
+        let response = self
+            .client
+            .post(TAVILY_ENDPOINT)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| provider_err("tavily", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "tavily",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "tavily").await?;
+        parse_tavily(&body, limit)
+    }
+}
+
+/// Parses a Tavily `/search` JSON response.
+pub fn parse_tavily(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| provider_err("tavily", format!("invalid JSON: {err}")))?;
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(max_results)
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&url)
+                .to_string();
+            let snippet = item
+                .get("content")
+                .and_then(Value::as_str)
+                .map(truncate_snippet)
+                .unwrap_or_default();
+            Some(SearchHit {
+                title,
+                url,
+                snippet,
+            })
+        })
+        .collect())
+}
+
+/// Brave Web Search provider (requires API key).
+pub struct BraveProvider {
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl BraveProvider {
+    pub fn new(api_key: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            api_key: api_key.into(),
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for BraveProvider {
+    fn name(&self) -> &str {
+        "brave"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let response = self
+            .client
+            .get(BRAVE_ENDPOINT)
+            .header("X-Subscription-Token", &self.api_key)
+            .header("Accept", "application/json")
+            .query(&[("q", query), ("count", &limit.to_string())])
+            .send()
+            .await
+            .map_err(|err| provider_err("brave", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "brave",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "brave").await?;
+        parse_brave(&body, limit)
+    }
+}
+
+/// Parses a Brave Web Search JSON response.
+pub fn parse_brave(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| provider_err("brave", format!("invalid JSON: {err}")))?;
+    let results = value
+        .get("web")
+        .and_then(|web| web.get("results"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(max_results)
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&url)
+                .to_string();
+            let snippet = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(html_to_text)
+                .map(|d| truncate_snippet(&d))
+                .unwrap_or_default();
+            Some(SearchHit {
+                title,
+                url,
+                snippet,
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_searxng_json() {
+        let body =
+            r#"{"results":[{"title":"Rust","url":"https://rust-lang.org","content":"fast"}]}"#;
+        let hits = parse_searxng(body, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Rust");
+    }
+
+    #[test]
+    fn parses_exa_and_tavily_and_brave() {
+        let exa = r#"{"results":[{"title":"E","url":"https://e.dev","text":"exa text"}]}"#;
+        assert_eq!(parse_exa(exa, 5).unwrap()[0].snippet, "exa text");
+        let tavily = r#"{"results":[{"title":"T","url":"https://t.dev","content":"tavily"}]}"#;
+        assert_eq!(parse_tavily(tavily, 5).unwrap()[0].url, "https://t.dev");
+        let brave = r#"{"web":{"results":[{"title":"B","url":"https://b.dev","description":"d &amp; e"}]}}"#;
+        assert_eq!(parse_brave(brave, 5).unwrap()[0].snippet, "d & e");
+    }
+
+    #[test]
+    fn wikipedia_routes_chinese_queries_to_zh() {
+        assert_eq!(wikipedia_lang("网页检索"), "zh");
+        assert_eq!(wikipedia_lang("rust language"), "en");
+        let zh =
+            r#"{"query":{"search":[{"title":"Rust 语言","snippet":"<span>系统</span>编程"}]}}"#;
+        let hits = parse_wikipedia(zh, "zh", 5).unwrap();
+        assert_eq!(hits[0].url, "https://zh.wikipedia.org/wiki/Rust_语言");
+        assert_eq!(hits[0].snippet, "系统编程");
+    }
+
+    #[test]
+    fn duckduckgo_real_url_is_decoded() {
+        let html = r#"<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F&rut=x">Rust</a><a class="result__snippet">Fast</a></div>"#;
+        let hits = parse_duckduckgo(html, 5);
+        assert_eq!(hits[0].url, "https://www.rust-lang.org/");
+        assert_eq!(hits[0].snippet, "Fast");
+    }
+
+    #[test]
+    fn percent_decode_handles_plus_and_percent() {
+        assert_eq!(percent_decode("a%20b+c%2Fd"), "a b c/d");
+        assert_eq!(percent_decode("100%zz"), "100%zz");
+    }
+}

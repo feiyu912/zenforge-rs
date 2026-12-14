@@ -1,0 +1,20 @@
+[package]
+name = "zf-web"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+zf-core.workspace = true
+zf-tools = { path = "../zf-tools" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time", "sync", "fs", "rt-multi-thread", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+futures-util = "0.3"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
