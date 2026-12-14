@@ -7,6 +7,16 @@ members = [
     "crates/zf-tools",
     "crates/zf-runtime",
     "crates/zf-cli",
+    "crates/zf-approval",
+    "crates/zf-policy",
+    "crates/zf-sandbox",
+    "crates/zf-server",
+    "crates/zf-mcp",
+    "crates/zf-workflow",
+    "crates/zf-skills",
+    "crates/zf-subagent",
+    "crates/zf-jobs",
+    "crates/zf-goals",
 ]
 
 [workspace.package]

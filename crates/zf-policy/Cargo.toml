@@ -1,0 +1,5 @@
+[package]
+name = "zf-policy"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
