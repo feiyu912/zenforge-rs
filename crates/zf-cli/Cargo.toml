@@ -21,6 +21,8 @@ zf-workflow = { path = "../zf-workflow" }
 zf-mcp = { path = "../zf-mcp" }
 zf-skills = { path = "../zf-skills" }
 zf-subagent = { path = "../zf-subagent" }
+zf-config.workspace = true
+zf-prompt.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

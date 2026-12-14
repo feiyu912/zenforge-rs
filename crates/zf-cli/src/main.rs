@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
-use zf_core::{Config, RunId, ToolCall};
+use zf_core::{Config, Event, RunId, ToolCall};
 use zf_mcp::bridge::register_mcp_tools;
 use zf_mcp::client::McpClient;
 use zf_mcp::transport::StdioTransport;
@@ -581,8 +581,10 @@ fn server_label(program: &str, used: &mut HashSet<String>) -> String {
 
 /// Assembles the runner over an already-built registry.
 ///
-/// Adds the gates the flags asked for, folds in the `--skills` block, and
-/// switches the model calls to the streamed path when `--streaming` is set.
+/// Adds the gates the flags asked for, folds the discovered project
+/// instructions and the `--skills` block into an ordered system-prompt
+/// extension, and switches the model calls to the streamed path when
+/// `--streaming` is set.
 fn assemble_runner(
     model: Arc<dyn ModelClient>,
     tools: ToolRegistry,
@@ -591,6 +593,7 @@ fn assemble_runner(
     skills: Option<&Path>,
     streaming: bool,
 ) -> anyhow::Result<(Runner, Arc<JsonlEventLog>)> {
+    let workspace = context.config.workspace_root.clone();
     let mut runner = Runner::new(
         model,
         tools,
@@ -601,14 +604,46 @@ fn assemble_runner(
     if let Some(gates) = gates {
         runner = runner.with_gates(gates);
     }
+
+    let mut prompt = zf_prompt::Registry::new();
+    let instructions = zf_config::discover(
+        &workspace,
+        &zf_config::InstructionsConfig {
+            global_path: zf_config::user_config_dir().map(|dir| dir.join("AGENTS.md")),
+            ..zf_config::InstructionsConfig::default()
+        },
+    )
+    .with_context(|| format!("discover instructions under {}", workspace.display()))?;
+    let rendered = instructions.render();
+    if !rendered.is_empty() {
+        prompt
+            .add_section(zf_prompt::Section::new(
+                "project:instructions",
+                zf_prompt::OrderProjectRules,
+                rendered,
+            ))
+            .map_err(anyhow::Error::from)?;
+    }
+
     if let Some(dir) = skills {
         // An empty skills directory renders no block, leaving the base prompt
         // untouched instead of appending a blank section.
         let block = zf_skills::load_system_prompt(dir)
             .with_context(|| format!("load skills from {}", dir.display()))?;
         if let Some(block) = block {
-            runner = runner.with_system_prompt(block);
+            prompt
+                .add_section(zf_prompt::Section::new(
+                    "skills:catalog",
+                    zf_prompt::OrderSkillCatalog,
+                    block,
+                ))
+                .map_err(anyhow::Error::from)?;
         }
+    }
+
+    let extra = prompt.render().map_err(anyhow::Error::from)?;
+    if !extra.is_empty() {
+        runner = runner.with_system_prompt(extra);
     }
     if streaming {
         runner = runner.with_streaming(true);
@@ -618,7 +653,22 @@ fn assemble_runner(
 
 async fn print_outcome(outcome: &RunOutcome, event_log: &JsonlEventLog) -> anyhow::Result<()> {
     let events = event_log.read_all(&outcome.run_id).await?;
+    let prompt = events
+        .iter()
+        .find_map(|record| match &record.event {
+            Event::RunStarted { prompt, .. } => Some(prompt.as_str()),
+            _ => None,
+        })
+        .unwrap_or(&outcome.content);
     println!("run_id: {}", outcome.run_id);
+    println!(
+        "title: {}",
+        zf_prompt::fallback(
+            prompt,
+            zf_prompt::DEFAULT_FALLBACK_MAX_WORDS,
+            zf_prompt::DEFAULT_FALLBACK_MAX_BYTES,
+        )
+    );
     println!("content: {}", outcome.content);
     println!("events: {}", events.len());
     Ok(())
