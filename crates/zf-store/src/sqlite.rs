@@ -130,23 +130,53 @@ impl SqliteStore {
         .await
     }
 
+    /// Appends `records` for `run_id` inside a single transaction.
+    ///
+    /// One `COMMIT` for a batch is dramatically cheaper than one per record,
+    /// and the cached insert statement stays prepared across every row.
+    pub async fn append_batch(&self, run_id: &RunId, records: &[EventRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let run_id = run_id.clone();
+        let records = records.to_vec();
+        self.with_connection(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            {
+                let mut stmt = tx
+                    .prepare_cached("INSERT INTO events (run_id, seq, payload) VALUES (?1, ?2, ?3)")
+                    .map_err(sqlite_err)?;
+                for record in &records {
+                    let payload = serde_json::to_string(record)?;
+                    stmt.execute(params![run_id.0, seq_to_i64(record.seq)?, payload])
+                        .map_err(sqlite_err)?;
+                }
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Returns the most recent checkpoints saved with `seq` for `run_id`.
     pub async fn load_at(&self, run_id: &RunId, seq: u64) -> Result<Option<Checkpoint>> {
         let run_id = run_id.clone();
         self.with_connection(move |conn| {
-            let row = conn
-                .query_row(
+            let seq = seq_to_i64(seq)?;
+            let mut stmt = conn
+                .prepare_cached(
                     "SELECT seq, state, messages FROM checkpoint_history \
                      WHERE run_id = ?1 AND seq = ?2 ORDER BY rowid DESC LIMIT 1",
-                    params![run_id.0, seq_to_i64(seq)?],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
                 )
+                .map_err(sqlite_err)?;
+            let row = stmt
+                .query_row(params![run_id.0, seq], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
                 .optional()
                 .map_err(sqlite_err)?;
             row.map(|(seq, state, messages)| decode_checkpoint(&run_id, seq, &state, &messages))
@@ -183,12 +213,13 @@ impl EventLog for SqliteStore {
         let run_id = run_id.clone();
         let record = record.clone();
         self.with_connection(move |conn| {
+            let seq = seq_to_i64(record.seq)?;
             let payload = serde_json::to_string(&record)?;
-            conn.execute(
-                "INSERT INTO events (run_id, seq, payload) VALUES (?1, ?2, ?3)",
-                params![run_id.0, seq_to_i64(record.seq)?, payload],
-            )
-            .map_err(sqlite_err)?;
+            let mut stmt = conn
+                .prepare_cached("INSERT INTO events (run_id, seq, payload) VALUES (?1, ?2, ?3)")
+                .map_err(sqlite_err)?;
+            stmt.execute(params![run_id.0, seq, payload])
+                .map_err(sqlite_err)?;
             Ok(())
         })
         .await
@@ -198,7 +229,7 @@ impl EventLog for SqliteStore {
         let run_id = run_id.clone();
         self.with_connection(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT payload FROM events WHERE run_id = ?1 ORDER BY seq ASC")
+                .prepare_cached("SELECT payload FROM events WHERE run_id = ?1 ORDER BY seq ASC")
                 .map_err(sqlite_err)?;
             let rows = stmt
                 .query_map(params![run_id.0], |row| row.get::<_, String>(0))
@@ -227,22 +258,32 @@ impl CheckpointStore for SqliteStore {
             let messages = serde_json::to_string(&checkpoint.messages)?;
 
             let tx = conn.transaction().map_err(sqlite_err)?;
-            tx.execute(
-                "INSERT INTO checkpoints (run_id, seq, state, messages) \
-                 VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(run_id) DO UPDATE SET \
-                     seq = excluded.seq, \
-                     state = excluded.state, \
-                     messages = excluded.messages",
-                params![checkpoint.run_id.0, seq, state, messages],
-            )
-            .map_err(sqlite_err)?;
-            tx.execute(
-                "INSERT INTO checkpoint_history (run_id, seq, state, messages) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![checkpoint.run_id.0, seq, state, messages],
-            )
-            .map_err(sqlite_err)?;
+            {
+                let mut upsert = tx
+                    .prepare_cached(
+                        "INSERT INTO checkpoints (run_id, seq, state, messages) \
+                         VALUES (?1, ?2, ?3, ?4) \
+                         ON CONFLICT(run_id) DO UPDATE SET \
+                             seq = excluded.seq, \
+                             state = excluded.state, \
+                             messages = excluded.messages",
+                    )
+                    .map_err(sqlite_err)?;
+                upsert
+                    .execute(params![checkpoint.run_id.0, seq, state, messages])
+                    .map_err(sqlite_err)?;
+            }
+            {
+                let mut history = tx
+                    .prepare_cached(
+                        "INSERT INTO checkpoint_history (run_id, seq, state, messages) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .map_err(sqlite_err)?;
+                history
+                    .execute(params![checkpoint.run_id.0, seq, state, messages])
+                    .map_err(sqlite_err)?;
+            }
             tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
@@ -252,25 +293,31 @@ impl CheckpointStore for SqliteStore {
     async fn load(&self, run_id: &RunId) -> Result<Option<Checkpoint>> {
         let run_id = run_id.clone();
         self.with_connection(move |conn| {
-            let row = conn
-                .query_row(
-                    "SELECT seq, state, messages FROM checkpoints WHERE run_id = ?1",
-                    params![run_id.0],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(sqlite_err)?;
+            let row = load_checkpoint_row(conn, &run_id.0)?;
             row.map(|(seq, state, messages)| decode_checkpoint(&run_id, seq, &state, &messages))
                 .transpose()
         })
         .await
     }
+}
+
+/// Reads the latest checkpoint row for `run_id` via a cached statement.
+fn load_checkpoint_row(
+    conn: &mut Connection,
+    run_id: &str,
+) -> Result<Option<(i64, String, String)>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT seq, state, messages FROM checkpoints WHERE run_id = ?1")
+        .map_err(sqlite_err)?;
+    stmt.query_row(params![run_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })
+    .optional()
+    .map_err(sqlite_err)
 }
 
 fn sqlite_err(error: rusqlite::Error) -> ZfError {
@@ -399,6 +446,32 @@ mod tests {
         assert_eq!(store.load_at(&run_id, 99).await.unwrap(), None);
         assert_eq!(store.load(&RunId::new()).await.unwrap(), None);
         assert!(store.load_history(&RunId::new()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_batch_writes_all_rows_in_one_commit() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run_id = RunId::new();
+        let batch: Vec<EventRecord> = (0..5u64)
+            .map(|seq| {
+                EventRecord::new(
+                    seq,
+                    Event::RunCompleted {
+                        content: format!("done-{seq}"),
+                    },
+                )
+            })
+            .collect();
+        store.append_batch(&run_id, &batch).await.unwrap();
+
+        let events = store.read_all(&run_id).await.unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        // An empty batch is a no-op.
+        store.append_batch(&run_id, &[]).await.unwrap();
+        assert_eq!(store.read_all(&run_id).await.unwrap().len(), 5);
     }
 
     #[tokio::test]
