@@ -9,7 +9,7 @@ pub use retry::retry_async;
 pub use sse::SseParser;
 
 use async_trait::async_trait;
-use zf_core::{Message, Result, ToolCall, ToolSpec};
+use zf_core::{Message, Result, TokenUsage, ToolCall, ToolSpec};
 
 /// One model call: the conversation so far plus the optional protocol
 /// extensions a provider may honour.
@@ -47,6 +47,8 @@ impl CompletionRequest {
 pub struct CompletionResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    /// Provider-reported usage, when the provider returned it.
+    pub usage: Option<TokenUsage>,
 }
 
 impl CompletionResponse {
@@ -54,6 +56,7 @@ impl CompletionResponse {
         Self {
             content: content.into(),
             tool_calls: Vec::new(),
+            usage: None,
         }
     }
 
@@ -61,7 +64,13 @@ impl CompletionResponse {
         Self {
             content: content.into(),
             tool_calls,
+            usage: None,
         }
+    }
+
+    pub fn with_usage(mut self, usage: TokenUsage) -> Self {
+        self.usage = Some(usage);
+        self
     }
 }
 

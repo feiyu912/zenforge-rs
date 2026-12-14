@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zf_core::{Message, Result, Role, ToolCall, ToolSpec, ZfError};
+use zf_core::{Message, Result, Role, TokenUsage, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
 use crate::sse::SseParser;
@@ -103,6 +103,9 @@ impl OpenAiClient {
     pub(crate) fn build_stream_body(&self, request: &CompletionRequest) -> Value {
         let mut body = self.build_body(request);
         body["stream"] = json!(true);
+        // Ask for the usage frame and the final chunk would otherwise omit
+        // token counts entirely.
+        body["stream_options"] = json!({"include_usage": true});
         body
     }
 
@@ -116,6 +119,7 @@ impl OpenAiClient {
     fn parse_body(body: &str) -> Result<CompletionResponse> {
         let response: ChatResponse = serde_json::from_str(body)
             .map_err(|err| ZfError::Model(format!("openai returned invalid JSON: {err}")))?;
+        let usage = response.usage.and_then(ChatUsage::to_token_usage);
         let choice = response
             .choices
             .into_iter()
@@ -145,6 +149,7 @@ impl OpenAiClient {
         Ok(CompletionResponse {
             content: message.content.unwrap_or_default(),
             tool_calls,
+            usage,
         })
     }
 }
@@ -179,6 +184,7 @@ impl ModelClient for OpenAiClient {
         let mut parser = SseParser::new();
         let mut content = String::new();
         let mut calls: BTreeMap<u32, PendingToolCall> = BTreeMap::new();
+        let mut usage: Option<TokenUsage> = None;
         let mut response = response;
         let mut finished = false;
 
@@ -190,7 +196,8 @@ impl ModelClient for OpenAiClient {
             .map_err(|err| ZfError::Model(format!("openai stream read failed: {err}")))?
         {
             for payload in parser.feed(&chunk) {
-                finished = apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())?;
+                finished =
+                    apply_stream_frame(&payload, &mut content, &mut calls, &mut usage, delta.as_ref())?;
                 if finished {
                     break;
                 }
@@ -203,7 +210,7 @@ impl ModelClient for OpenAiClient {
         // pending event in the parser.
         if !finished {
             for payload in parser.finish() {
-                if apply_stream_frame(&payload, &mut content, &mut calls, delta.as_ref())? {
+                if apply_stream_frame(&payload, &mut content, &mut calls, &mut usage, delta.as_ref())? {
                     break;
                 }
             }
@@ -216,6 +223,7 @@ impl ModelClient for OpenAiClient {
         Ok(CompletionResponse {
             content,
             tool_calls,
+            usage,
         })
     }
 }
@@ -260,6 +268,7 @@ fn apply_stream_frame(
     payload: &str,
     content: &mut String,
     calls: &mut BTreeMap<u32, PendingToolCall>,
+    usage: &mut Option<TokenUsage>,
     delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<bool> {
     if payload.trim() == "[DONE]" {
@@ -268,6 +277,13 @@ fn apply_stream_frame(
 
     let chunk: ChatChunk = serde_json::from_str(payload)
         .map_err(|err| ZfError::Model(format!("openai stream frame was not JSON: {err}")))?;
+    // The usage frame is sent with an empty `choices` array, so it must be
+    // read before the choice is inspected.
+    if let Some(raw) = chunk.usage
+        && let Some(parsed) = raw.to_token_usage()
+    {
+        *usage = Some(parsed);
+    }
     let Some(choice) = chunk.choices.into_iter().next() else {
         // Keep-alive and usage-only frames carry no choices.
         return Ok(false);
@@ -354,6 +370,43 @@ fn tool_body(spec: &ToolSpec) -> Value {
 struct ChatResponse {
     #[serde(default)]
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+}
+
+/// The `usage` object OpenAI returns on non-streaming responses and on the
+/// final `stream_options.include_usage` chunk.
+#[derive(Debug, Deserialize)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+impl ChatUsage {
+    fn to_token_usage(self) -> Option<TokenUsage> {
+        if self.prompt_tokens == 0 && self.completion_tokens == 0 {
+            return None;
+        }
+        let cached = self
+            .prompt_tokens_details
+            .map(|details| details.cached_tokens)
+            .unwrap_or_default();
+        Some(TokenUsage::new(
+            self.prompt_tokens,
+            self.completion_tokens,
+            cached,
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,6 +441,8 @@ struct ChatFunctionCall {
 struct ChatChunk {
     #[serde(default)]
     choices: Vec<ChatChunkChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -651,6 +706,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_usage_including_cached_tokens() {
+        let fixture = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+                "prompt_tokens_details": {"cached_tokens": 3}
+            }
+        }"#;
+        let response = OpenAiClient::parse_body(fixture).unwrap();
+        assert_eq!(response.usage, Some(TokenUsage::new(11, 7, 3)));
+    }
+
+    #[test]
+    fn omits_usage_when_absent_or_zero() {
+        let absent = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
+        assert_eq!(
+            OpenAiClient::parse_body(absent).unwrap().usage,
+            None,
+            "a response without a usage object carries no usage"
+        );
+
+        let zero = r#"{"choices":[{"message":{"content":"hi"}}],
+                      "usage":{"prompt_tokens":0,"completion_tokens":0}}"#;
+        assert_eq!(
+            OpenAiClient::parse_body(zero).unwrap().usage,
+            None,
+            "an all-zero usage object is treated as absent"
+        );
+    }
+
+    #[test]
     fn parses_null_content_without_tool_calls() {
         let fixture = r#"{"choices": [{"message": {"role": "assistant", "content": null}}]}"#;
         let response = OpenAiClient::parse_body(fixture).unwrap();
@@ -699,6 +787,10 @@ mod tests {
         let streamed = serde_json::to_value(client.build_stream_body(&request)).unwrap();
 
         assert_eq!(streamed["stream"], serde_json::json!(true));
+        assert_eq!(
+            streamed["stream_options"],
+            serde_json::json!({"include_usage": true})
+        );
         assert_eq!(streamed["model"], plain["model"]);
         assert_eq!(streamed["messages"], plain["messages"]);
     }
@@ -756,6 +848,8 @@ mod stream_tests {
          \"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\
          \"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9,\
+         \"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n",
         "data: [DONE]\n\n",
     );
 
@@ -776,10 +870,12 @@ mod stream_tests {
         assert_eq!(response.tool_calls[1].call_id, "call_2");
         assert_eq!(response.tool_calls[1].name, "echo");
         assert_eq!(response.tool_calls[1].args, serde_json::json!({}));
+        assert_eq!(response.usage, Some(TokenUsage::new(20, 9, 5)));
 
         let request = server.request().await;
         assert!(request.starts_with("POST /chat/completions "));
         assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("\"include_usage\":true"));
     }
 
     #[tokio::test]

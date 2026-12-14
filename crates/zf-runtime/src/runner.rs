@@ -403,6 +403,7 @@ impl Runner {
                 Event::ModelResponse {
                     content: response.content.clone(),
                     tool_calls: response.tool_calls.clone(),
+                    usage: response.usage,
                 },
             )
             .await?;
