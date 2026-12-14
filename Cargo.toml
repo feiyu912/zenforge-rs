@@ -17,6 +17,7 @@ members = [
     "crates/zf-subagent",
     "crates/zf-jobs",
     "crates/zf-goals",
+    "crates/zf-compaction",
 ]
 
 [workspace.package]
@@ -41,3 +42,4 @@ zf-store = { path = "crates/zf-store" }
 zf-model = { path = "crates/zf-model" }
 zf-tools = { path = "crates/zf-tools" }
 zf-runtime = { path = "crates/zf-runtime" }
+zf-compaction = { path = "crates/zf-compaction" }
