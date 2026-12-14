@@ -45,6 +45,7 @@ use zf_store::JsonlEventLog;
 use zf_wire::StreamCursor;
 
 pub mod cycling_model;
+pub mod memory_tools;
 pub mod model_config;
 mod webui;
 
@@ -188,6 +189,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/runs", post(create_run))
         .route("/runs/{run_id}", get(get_run))
+        .route("/runs/{run_id}/messages", post(continue_run_endpoint))
         .route("/runs/{run_id}/events", get(run_events))
         .route("/runs/{run_id}/cancel", post(cancel_run))
         .route("/approvals", get(list_approvals))
@@ -295,6 +297,89 @@ async fn create_run(
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "run_id": name })),
+    )
+        .into_response()
+}
+
+/// Appends a new user message to an existing run and drives the next turn
+/// using the checkpointed multi-turn conversation history.
+async fn continue_run_endpoint(
+    State(state): State<AppState>,
+    UrlPath(run_id): UrlPath<String>,
+    Query(params): Query<CreateRunParams>,
+    Json(body): Json<CreateRunRequest>,
+) -> Response {
+    let id = RunId(run_id.clone());
+    if params.wait {
+        return match state.runner.continue_run(&id, &body.prompt).await {
+            Ok(outcome) => {
+                state.set_run_status(
+                    outcome.run_id.0.clone(),
+                    RunStatus::Completed {
+                        content: outcome.content.clone(),
+                    },
+                );
+                Json(CreateRunResponse {
+                    run_id: outcome.run_id.0,
+                    content: outcome.content,
+                })
+                .into_response()
+            }
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+
+    state.set_run_status(run_id.clone(), RunStatus::Running);
+    let registration = state.runner.pre_register(&id);
+    let spawning_state = state.clone();
+    let spawned_id = id.clone();
+    let prompt = body.prompt;
+    let drive = async move {
+        let _registration = registration;
+        match spawning_state
+            .runner
+            .continue_run(&spawned_id, &prompt)
+            .await
+        {
+            Ok(outcome) => {
+                spawning_state.set_run_status(
+                    spawned_id.0,
+                    RunStatus::Completed {
+                        content: outcome.content.clone(),
+                    },
+                );
+                Ok(outcome.content)
+            }
+            Err(error) => {
+                let error = error.to_string();
+                spawning_state.set_run_status(
+                    spawned_id.0,
+                    RunStatus::Failed {
+                        error: error.clone(),
+                    },
+                );
+                Err(error)
+            }
+        }
+    };
+    if let Some(jobs) = state.jobs.as_ref() {
+        let job_id = jobs.submit("run", drive);
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "run_id": run_id, "job_id": job_id })),
+        )
+            .into_response();
+    }
+    tokio::spawn(async move {
+        let _ = drive.await;
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "run_id": run_id })),
     )
         .into_response()
 }

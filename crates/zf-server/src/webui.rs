@@ -506,17 +506,6 @@ function renderThread() {
   $('activeTitle').textContent = run.title || run.id;
   $('stopBtn').style.display = run.status === 'running' ? '' : 'none';
 
-  const traceHtml = run.events.length ? `
-    <details class="trace" ${run.status === 'running' ? 'open' : ''}>
-      <summary>Worked &middot; ${run.events.length} events &rsaquo;</summary>
-      <div class="trace-list">
-        ${run.events.map((ev) => {
-          const cls = ev.type === 'run_failed' || ev.type === 'run_cancelled' ? 'err' : ev.type === 'run_completed' ? 'ok' : '';
-          return `<div class="trace-item ${cls}"><span class="tag">#${ev.seq} ${esc(ev.type)}</span>${esc(ev.summary)}</div>`;
-        }).join('')}
-      </div>
-    </details>` : '';
-
   const approvalHtml = approvalsCache.map((a) => `
     <div class="approval-banner">
       <div class="title">Approval required &middot; ${esc(a.kind)}</div>
@@ -528,16 +517,28 @@ function renderThread() {
       </div>
     </div>`).join('');
 
-  const bodyContent = run.content || (run.error ? `**Error:** ${run.error}` : (run.status === 'running' ? '_Thinking..._' : ''));
-
-  el.innerHTML = `
-    <div class="msg-user">${esc(run.prompt)}</div>
-    <div class="msg-assistant">
-      ${traceHtml}
-      ${approvalHtml}
-      <div class="md">${renderMarkdown(bodyContent)}</div>
-      ${run.status !== 'running' ? `<div class="msg-actions"><button id="copyAns">Copy</button><span>${esc(run.status)}</span></div>` : ''}
-    </div>`;
+  el.innerHTML = run.turns.map((turn, idx) => {
+    const isLast = idx === run.turns.length - 1;
+    const traceHtml = turn.events.length ? `
+      <details class="trace" ${turn.status === 'running' ? 'open' : ''}>
+        <summary>Worked &middot; ${turn.events.length} events &rsaquo;</summary>
+        <div class="trace-list">
+          ${turn.events.map((ev) => {
+            const cls = ev.type === 'run_failed' || ev.type === 'run_cancelled' ? 'err' : ev.type === 'run_completed' ? 'ok' : '';
+            return `<div class="trace-item ${cls}"><span class="tag">#${ev.seq} ${esc(ev.type)}</span>${esc(ev.summary)}</div>`;
+          }).join('')}
+        </div>
+      </details>` : '';
+    const bodyContent = turn.content || (turn.error ? `**Error:** ${turn.error}` : (turn.status === 'running' ? '_Thinking..._' : ''));
+    return `
+      <div class="msg-user">${esc(turn.prompt)}</div>
+      <div class="msg-assistant">
+        ${traceHtml}
+        ${isLast ? approvalHtml : ''}
+        <div class="md">${renderMarkdown(bodyContent)}</div>
+        ${turn.status !== 'running' ? `<div class="msg-actions"><button data-copy-turn="${idx}">Copy</button><span>${esc(turn.status)}</span></div>` : ''}
+      </div>`;
+  }).join('');
 
   el.querySelectorAll('[data-approve]').forEach((b) => {
     b.onclick = () => resolveApproval(b.dataset.approve, b.dataset.dec);
@@ -549,8 +550,13 @@ function renderThread() {
       b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1200);
     };
   });
-  const copyAns = $('copyAns');
-  if (copyAns) copyAns.onclick = () => { navigator.clipboard?.writeText(run.content || ''); copyAns.textContent = 'Copied'; };
+  el.querySelectorAll('[data-copy-turn]').forEach((b) => {
+    b.onclick = () => {
+      const t = run.turns[Number(b.dataset.copyTurn)];
+      if (t) navigator.clipboard?.writeText(t.content || '');
+      b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1200);
+    };
+  });
   $('threadWrap').scrollTop = $('threadWrap').scrollHeight;
 }
 
@@ -566,29 +572,33 @@ function summarizeEvent(rec) {
   }
 }
 
-function subscribeRun(run) {
+function subscribeRun(run, turn, afterSeq) {
   if (sse) { sse.close(); sse = null; }
   $('liveDot').classList.add('on');
   $('liveLabel').textContent = 'Streaming';
-  sse = new EventSource(`/runs/${encodeURIComponent(run.id)}/events`);
+  const query = afterSeq !== null && afterSeq !== undefined ? `?after_seq=${encodeURIComponent(afterSeq)}` : '';
+  sse = new EventSource(`/runs/${encodeURIComponent(run.id)}/events${query}`);
   const onEvent = (ev) => {
     try {
       const rec = JSON.parse(ev.data);
+      if (typeof rec.seq === 'number' && rec.seq > run.lastSeq) run.lastSeq = rec.seq;
       if (rec.type === 'model_delta' && typeof rec.content === 'string') {
-        run.content = (run.content || '') + rec.content;
+        turn.content = (turn.content || '') + rec.content;
         renderThread();
         return;
       }
-      if (!run.events.some((e) => e.seq === rec.seq)) {
-        run.events.push({ seq: rec.seq, type: rec.type, summary: summarizeEvent(rec) });
+      if (!turn.events.some((e) => e.seq === rec.seq)) {
+        turn.events.push({ seq: rec.seq, type: rec.type, summary: summarizeEvent(rec) });
       }
       if (rec.type === 'run_completed') {
+        turn.status = 'completed';
         run.status = 'completed';
-        run.content = rec.content || run.content;
+        turn.content = rec.content || turn.content;
         finishStream();
       } else if (rec.type === 'run_failed' || rec.type === 'run_cancelled') {
+        turn.status = 'failed';
         run.status = 'failed';
-        run.error = rec.error || rec.type;
+        turn.error = rec.error || rec.type;
         finishStream();
       }
       renderSidebar();
@@ -598,7 +608,7 @@ function subscribeRun(run) {
   ['run_started','run_resumed','run_forked','model_request','model_delta','model_response','tool_call','tool_result','context_compacted','run_completed','run_failed','run_cancelled']
     .forEach((t) => sse.addEventListener(t, onEvent));
   sse.onerror = () => {
-    if (run.status !== 'running') finishStream();
+    if (turn.status !== 'running') finishStream();
   };
 }
 
@@ -614,7 +624,10 @@ function selectRun(id) {
   renderSidebar();
   renderThread();
   const run = activeRun();
-  if (run && (run.status === 'running' || !run.events.length)) subscribeRun(run);
+  const lastTurn = run?.turns?.[run.turns.length - 1];
+  if (run && lastTurn && (lastTurn.status === 'running' || !lastTurn.events.length)) {
+    subscribeRun(run, lastTurn, null);
+  }
 }
 
 async function startRun() {
@@ -623,24 +636,44 @@ async function startRun() {
   if (!prompt) return;
   input.value = '';
   input.style.height = 'auto';
+  const existing = activeRun();
+  const newTurn = { prompt, content: '', error: '', status: 'running', events: [] };
   try {
-    const res = await api('/runs', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-    });
-    const run = {
-      id: res.run_id, prompt, title: prompt.slice(0, 36),
-      status: 'running', content: '', error: '', events: [],
-      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
-    runs.unshift(run);
-    activeRunId = run.id;
+    if (existing) {
+      const afterSeq = existing.lastSeq >= 0 ? existing.lastSeq : null;
+      existing.status = 'running';
+      existing.turns.push(newTurn);
+      renderSidebar();
+      renderThread();
+      await api(`/runs/${encodeURIComponent(existing.id)}/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      });
+      subscribeRun(existing, newTurn, afterSeq);
+    } else {
+      const res = await api('/runs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      });
+      const run = {
+        id: res.run_id, title: prompt.slice(0, 36),
+        status: 'running', lastSeq: -1, turns: [newTurn],
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      };
+      runs.unshift(run);
+      activeRunId = run.id;
+      renderSidebar();
+      renderThread();
+      subscribeRun(run, newTurn, null);
+    }
+  } catch (e) {
+    newTurn.status = 'failed';
+    newTurn.error = e.message;
+    if (existing) existing.status = 'failed';
     renderSidebar();
     renderThread();
-    subscribeRun(run);
-  } catch (e) {
-    alert(`Failed to start run: ${e.message}`);
   }
 }
 
@@ -754,8 +787,8 @@ async function renderDrawer() {
         </div>
         ${list.map((m) => `<div class="card"><div class="title">${esc(m.id || m.scope || 'memory')}</div><div class="sub">${esc(m.content || m.text || '')}</div></div>`).join('') || '<div class="muted">No memories yet</div>'}`;
       $('addMem').onclick = async () => {
-        const content = $('memText').value.trim(); if (!content) return;
-        await api('/memories', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content }) });
+        const text = $('memText').value.trim(); if (!text) return;
+        await api('/memories', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, scope: 'user' }) });
         renderDrawer();
       };
     }

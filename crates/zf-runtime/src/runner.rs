@@ -351,6 +351,50 @@ impl Runner {
         })
     }
 
+    /// Appends a new user turn to an existing run and drives it from the
+    /// checkpointed conversation history.
+    ///
+    /// Unlike [`Runner::resume`], this works on completed runs so a server or
+    /// chat UI can hold multi-turn conversations under one stable [`RunId`].
+    pub async fn continue_run(&self, run_id: &RunId, prompt: &str) -> Result<RunOutcome> {
+        let checkpoint = self
+            .checkpoints
+            .load(run_id)
+            .await?
+            .ok_or_else(|| ZfError::Store(format!("no checkpoint for run {run_id}")))?;
+
+        let log_max_seq = match self.event_log.read_all(run_id).await {
+            Ok(records) => records.iter().map(|record| record.seq).max(),
+            Err(_) => None,
+        };
+        let base_seq = log_max_seq.map_or(checkpoint.seq, |seq| seq.max(checkpoint.seq));
+        let mut seq = base_seq + 1;
+        self.emit(
+            &mut seq,
+            run_id,
+            Event::RunResumed {
+                run_id: run_id.clone(),
+                from_seq: base_seq,
+            },
+        )
+        .await?;
+
+        let mut messages = checkpoint.messages;
+        messages.push(Message::user(prompt));
+
+        let cancel = self.pre_register(run_id);
+        let result = self
+            .drive(run_id, &mut seq, &mut messages, cancel.token())
+            .await;
+        self.trace_run_end(run_id, &result);
+        let (content, usage) = result?;
+        Ok(RunOutcome {
+            run_id: run_id.clone(),
+            content,
+            usage,
+        })
+    }
+
     /// Starts a new run seeded with the parent's checkpointed messages.
     ///
     /// The new run gets a fresh [`RunId`], emits its own `RunStarted` (carrying
