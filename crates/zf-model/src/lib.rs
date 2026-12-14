@@ -2,7 +2,7 @@ pub mod fake;
 pub mod provider;
 
 pub use fake::FakeModel;
-pub use provider::OpenAiClient;
+pub use provider::{AnthropicClient, OpenAiClient};
 
 use async_trait::async_trait;
 use zf_core::{Message, Result, ToolCall};
