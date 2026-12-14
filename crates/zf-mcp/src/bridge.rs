@@ -15,7 +15,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use zf_core::{Result as ZfResult, ZfError};
-use zf_tools::Tool;
+use zf_tools::{Tool, ToolRegistry};
 
 use crate::McpError;
 use crate::client::{McpClient, McpTool};
@@ -72,4 +72,29 @@ impl Tool for McpToolAdapter {
 /// Turns one MCP failure into a tool error that names the exposed tool.
 fn map_mcp_error(prefixed_name: &str, error: &McpError) -> ZfError {
     ZfError::Tool(format!("mcp tool `{prefixed_name}`: {error}"))
+}
+
+/// Registers every tool `client` advertises and returns the registered names.
+///
+/// Each tool is registered as `<server_label>.<tool>`; whitespace in
+/// `server_label` becomes `-` so the dotted prefix stays one token for a
+/// model. Names are returned in the server's advertisement order.
+pub async fn register_mcp_tools(
+    registry: &mut ToolRegistry,
+    client: Arc<McpClient>,
+    server_label: &str,
+) -> Result<Vec<String>, McpError> {
+    let prefix: String = server_label
+        .chars()
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .collect();
+
+    let tools = client.list_tools().await?;
+    let mut registered = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let adapter = McpToolAdapter::new(&prefix, tool, Arc::clone(&client));
+        registered.push(adapter.prefixed_name.clone());
+        registry.register(Arc::new(adapter));
+    }
+    Ok(registered)
 }
