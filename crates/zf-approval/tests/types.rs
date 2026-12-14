@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use uuid::Uuid;
-use zf_approval::{ApprovalKind, ApprovalRequest, Approver, Decision};
+use zf_approval::{ApprovalKind, ApprovalRequest, Approver, Decision, GrantPattern};
 use zf_core::RunId;
 
 #[test]
@@ -72,6 +72,29 @@ fn approvers_serialize_as_tagged_alternatives() {
     assert_eq!(
         serde_json::from_value::<Approver>(serde_json::to_value(&rule).unwrap()).unwrap(),
         rule
+    );
+}
+
+#[test]
+fn grant_patterns_serialize_as_tagged_alternatives() {
+    let prefix = GrantPattern::CommandPrefix(vec!["git".to_owned(), "status".to_owned()]);
+    assert_eq!(
+        serde_json::to_value(&prefix).unwrap(),
+        json!({ "command_prefix": ["git", "status"] })
+    );
+    assert_eq!(
+        serde_json::from_value::<GrantPattern>(serde_json::to_value(&prefix).unwrap()).unwrap(),
+        prefix
+    );
+
+    let tool = GrantPattern::ToolName("read_file".to_owned());
+    assert_eq!(
+        serde_json::to_value(&tool).unwrap(),
+        json!({ "tool_name": "read_file" })
+    );
+    assert_eq!(
+        serde_json::from_value::<GrantPattern>(serde_json::to_value(&tool).unwrap()).unwrap(),
+        tool
     );
 }
 
