@@ -30,12 +30,14 @@
 
 #[cfg(target_os = "linux")]
 pub mod bwrap;
+pub mod denial;
 mod parse_plain;
 mod prechecks;
 pub mod seatbelt;
 
 #[cfg(target_os = "linux")]
 pub use bwrap::BwrapSandbox;
+pub use denial::{SandboxDenial, classify_denial};
 pub use parse_plain::parse_plain;
 pub use prechecks::{Level, PrecheckFinding, blocks, precheck};
 pub use seatbelt::SeatbeltSandbox;
