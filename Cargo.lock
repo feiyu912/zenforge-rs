@@ -2578,6 +2578,7 @@ dependencies = [
  "zf-store",
  "zf-subagent",
  "zf-tools",
+ "zf-wire",
 ]
 
 [[package]]
