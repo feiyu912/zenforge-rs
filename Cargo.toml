@@ -28,6 +28,7 @@ members = [
     "crates/zf-hooks",
     "crates/zf-redact",
     "crates/zf-telemetry",
+    "crates/zf-wire",
 ]
 
 [workspace.package]
