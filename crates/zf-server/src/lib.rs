@@ -37,7 +37,10 @@ use zf_approval::{ApprovalBroker, Approver, Decision as ApprovalDecision};
 use zf_core::{Event as RunEvent, EventRecord, RunId};
 use zf_goals::GoalStore;
 use zf_jobs::JobManager;
+use zf_memory::FileStore as MemoryFileStore;
+use zf_memory::Store as MemoryStoreTrait;
 use zf_runtime::Runner;
+use zf_schedule::File as ScheduleFile;
 use zf_store::JsonlEventLog;
 
 pub mod cycling_model;
@@ -88,6 +91,10 @@ pub struct AppState {
     pub jobs: Option<Arc<JobManager>>,
     /// Backing store for the goal endpoints; `None` answers `404`.
     pub goals: Option<Arc<dyn GoalStore>>,
+    /// Durable schedules backing `/schedules`; `None` answers `404`.
+    pub schedules: Option<Arc<Mutex<ScheduleFile>>>,
+    /// Durable memories backing `/memories`; `None` answers `404`.
+    pub memories: Option<Arc<MemoryFileStore>>,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
@@ -123,8 +130,22 @@ impl AppState {
             approvals,
             jobs,
             goals,
+            schedules: None,
+            memories: None,
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Wires the durable schedule store behind `/schedules`.
+    pub fn with_schedules(mut self, schedules: Arc<Mutex<ScheduleFile>>) -> Self {
+        self.schedules = Some(schedules);
+        self
+    }
+
+    /// Wires the durable memory store behind `/memories`.
+    pub fn with_memories(mut self, memories: Arc<MemoryFileStore>) -> Self {
+        self.memories = Some(memories);
+        self
     }
 
     /// Returns the tracked status of `run_id`, if this process started it.
@@ -158,6 +179,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jobs/{job_id}", get(get_job))
         .route("/goals", post(create_goal).get(list_goals))
         .route("/goals/{goal_id}", get(get_goal))
+        .route("/schedules", get(list_schedules).post(create_schedule))
+        .route("/memories", get(list_memories).post(create_memory))
         .with_state(state)
 }
 
@@ -598,6 +621,192 @@ async fn resolve_approval(
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(error) => (
             StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Lists every stored schedule, soonest first.
+async fn list_schedules(State(state): State<AppState>) -> Response {
+    let Some(schedules) = state.schedules.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "schedules are not configured" })),
+        )
+            .into_response();
+    };
+    let entries = schedules
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .list();
+    Json(serde_json::json!({ "schedules": entries })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateScheduleRequest {
+    spec: String,
+    task: String,
+    #[serde(default)]
+    workspace: String,
+}
+
+/// Creates one schedule from `{"spec": "every 1h", "task": "..."}`.
+///
+/// `201 Created` with the stored entry (id, next run time); `400` when the spec
+/// or task is invalid, `404` when no schedule store is configured.
+async fn create_schedule(
+    State(state): State<AppState>,
+    Json(body): Json<CreateScheduleRequest>,
+) -> Response {
+    let Some(schedules) = state.schedules.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "schedules are not configured" })),
+        )
+            .into_response();
+    };
+    let entry = zf_schedule::Entry {
+        workspace: body.workspace,
+        ..zf_schedule::Entry::new(body.spec, body.task)
+    };
+    let result = schedules
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add(entry, chrono::Utc::now());
+    match result {
+        Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListMemoriesParams {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    query: Option<String>,
+}
+
+/// Lists the memories visible to a project, optionally filtered by a
+/// case-insensitive substring of `query`.
+///
+/// `?scope=project&project=<name>&query=<text>`; the scope defaults to `user`.
+async fn list_memories(
+    State(state): State<AppState>,
+    Query(params): Query<ListMemoriesParams>,
+) -> Response {
+    let Some(memories) = state.memories.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "memories are not configured" })),
+        )
+            .into_response();
+    };
+    let scope = match zf_memory::parse_scope(&params.scope) {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match memories.list(scope, &params.project).await {
+        Ok(entries) => {
+            let needle = params
+                .query
+                .as_deref()
+                .map(|query| query.trim().to_lowercase())
+                .filter(|query| !query.is_empty());
+            let filtered: Vec<zf_memory::Entry> = match needle {
+                None => entries,
+                Some(needle) => entries
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.text.to_lowercase().contains(&needle)
+                            || entry
+                                .tags
+                                .iter()
+                                .any(|tag| tag.to_lowercase().contains(&needle))
+                    })
+                    .collect(),
+            };
+            Json(serde_json::json!({ "memories": filtered })).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateMemoryRequest {
+    text: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// Appends one memory from `{"text": "...", "scope": "user"}`.
+///
+/// `201 Created` with the stored entry; `400` for an unknown scope or a blank
+/// text, `404` when no memory store is configured.
+async fn create_memory(
+    State(state): State<AppState>,
+    Json(body): Json<CreateMemoryRequest>,
+) -> Response {
+    let Some(memories) = state.memories.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "memories are not configured" })),
+        )
+            .into_response();
+    };
+    if body.text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "memory text is required" })),
+        )
+            .into_response();
+    }
+    let scope = match zf_memory::parse_scope(&body.scope) {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let entry = zf_memory::Entry {
+        id: zf_memory::id(scope, &body.project, &body.text),
+        tags: body.tags,
+        project: body.project,
+        ..zf_memory::Entry::new(scope, body.text)
+    };
+    match memories.append(vec![entry.clone()]).await {
+        Ok(0) => Json(serde_json::json!({ "memory": entry, "inserted": false })).into_response(),
+        Ok(_) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "memory": entry })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": error.to_string() })),
         )
             .into_response(),
