@@ -368,15 +368,18 @@ async fn cancelling_stops_the_run_at_the_next_step_boundary() {
         config(&dir),
     ));
 
-    let cancel = runner.cancel_handle();
+    let run_id = RunId::new();
     let handle = tokio::spawn({
         let runner = runner.clone();
-        async move { runner.run("read hello.txt").await }
+        let run_id = run_id.clone();
+        async move { runner.run_with_id(run_id, "read hello.txt").await }
     });
 
     started_rx.recv().await.unwrap();
-    cancel.cancel();
-    model.release.notify_one();
+    // Cancelling while the model call is still in flight must interrupt it
+    // immediately (select! at the call site), not at the next step boundary.
+    // The model is deliberately never released: the cancel branch must win.
+    runner.cancel_run(&run_id);
 
     let outcome = handle.await.unwrap();
     assert!(outcome.is_err(), "a cancelled run must not complete");
@@ -395,19 +398,12 @@ async fn cancelling_stops_the_run_at_the_next_step_boundary() {
     let types: Vec<&str> = events.iter().map(|e| e.event.type_name()).collect();
     assert_eq!(
         types,
-        vec![
-            "run_started",
-            "model_request",
-            "model_response",
-            "tool_call",
-            "tool_result",
-            "run_cancelled",
-        ]
+        vec!["run_started", "model_request", "run_cancelled"],
+        "cancellation during the model call must not emit a model response or tool events"
     );
-    assert_eq!(
-        tool_results(&events),
-        vec![("hello from disk\n".to_string(), false)],
-        "the tool requested before the cancel still ran"
+    assert!(
+        tool_results(&events).is_empty(),
+        "nothing runs after the model call was interrupted"
     );
 
     let checkpoint = checkpoints.load(&RunId(run_id)).await.unwrap().unwrap();

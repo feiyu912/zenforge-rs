@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
@@ -31,9 +32,11 @@ pub struct Runner {
     config: Config,
     gates: Option<Gates>,
     events: broadcast::Sender<EventRecord>,
-    /// The token the next `drive` observes. `resume` and `fork` replace it so a
-    /// cancelled run does not poison the continuation.
-    cancel: Mutex<CancellationToken>,
+    /// One cancellation token per in-flight run. A run registers its token
+    /// when it starts and removes it when it finishes, so cancelling one run
+    /// can never touch another and a finished run's token cannot poison
+    /// later runs on the same runner.
+    cancels: Mutex<HashMap<RunId, CancellationToken>>,
 }
 
 impl Runner {
@@ -53,7 +56,7 @@ impl Runner {
             config,
             gates: None,
             events,
-            cancel: Mutex::new(CancellationToken::new()),
+            cancels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -76,26 +79,37 @@ impl Runner {
         self.events.subscribe()
     }
 
-    /// Returns a handle that cancels the run this runner drives next (or the
-    /// one in flight). A cancelled run stops at the next step boundary: the
-    /// driver emits [`Event::RunCancelled`], checkpoints the run as failed and
-    /// returns `ZfError::Run("cancelled")`.
+    /// Cancels the run with `run_id` if it is in flight.
     ///
-    /// With the handle taken from a shared runner, call [`CancellationToken::cancel`]
-    /// on it to deliver the cancellation.
-    pub fn cancel_handle(&self) -> CancellationToken {
-        self.lock_cancel().clone()
+    /// The driver observes the cancellation at the next await point (model
+    /// call, tool execution, approval wait, or step boundary): it emits
+    /// [`Event::RunCancelled`], checkpoints the run as failed and returns
+    /// `ZfError::Run("cancelled")`. Unknown or already-finished runs are a
+    /// no-op, and other in-flight runs are never affected.
+    pub fn cancel_run(&self, run_id: &RunId) {
+        if let Some(token) = self.lock_cancels().get(run_id) {
+            token.cancel();
+        }
     }
 
-    fn lock_cancel(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
-        self.cancel.lock().unwrap_or_else(PoisonError::into_inner)
+    /// True while a cancellation token is registered for `run_id`.
+    pub fn is_running(&self, run_id: &RunId) -> bool {
+        self.lock_cancels().contains_key(run_id)
     }
 
-    /// Replaces the cancellation token, returning the fresh one.
-    fn fresh_cancel_token(&self) -> CancellationToken {
+    fn lock_cancels(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, CancellationToken>> {
+        self.cancels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers a fresh token for the run, replacing any stale one.
+    fn register_token(&self, run_id: &RunId) -> CancellationToken {
         let token = CancellationToken::new();
-        *self.lock_cancel() = token.clone();
+        self.lock_cancels().insert(run_id.clone(), token.clone());
         token
+    }
+
+    fn unregister_token(&self, run_id: &RunId) {
+        self.lock_cancels().remove(run_id);
     }
 
     pub async fn run(&self, prompt: &str) -> Result<RunOutcome> {
@@ -124,10 +138,10 @@ impl Runner {
         self.checkpoint(&run_id, started_seq, CheckpointState::Created, &messages)
             .await?;
 
-        let cancel = self.cancel_handle();
-        let content = self
-            .drive(&run_id, &mut seq, &mut messages, &cancel)
-            .await?;
+        let cancel = self.register_token(&run_id);
+        let result = self.drive(&run_id, &mut seq, &mut messages, &cancel).await;
+        self.unregister_token(&run_id);
+        let content = result?;
         Ok(RunOutcome { run_id, content })
     }
 
@@ -184,8 +198,10 @@ impl Runner {
         .await?;
 
         let mut messages = checkpoint.messages;
-        let cancel = self.fresh_cancel_token();
-        let content = self.drive(run_id, &mut seq, &mut messages, &cancel).await?;
+        let cancel = self.register_token(run_id);
+        let result = self.drive(run_id, &mut seq, &mut messages, &cancel).await;
+        self.unregister_token(run_id);
+        let content = result?;
         Ok(RunOutcome {
             run_id: run_id.clone(),
             content,
@@ -235,10 +251,10 @@ impl Runner {
         .await?;
 
         let mut messages = parent_checkpoint.messages;
-        let cancel = self.fresh_cancel_token();
-        let content = self
-            .drive(&run_id, &mut seq, &mut messages, &cancel)
-            .await?;
+        let cancel = self.register_token(&run_id);
+        let result = self.drive(&run_id, &mut seq, &mut messages, &cancel).await;
+        self.unregister_token(&run_id);
+        let content = result?;
         Ok(RunOutcome { run_id, content })
     }
 
@@ -264,18 +280,7 @@ impl Runner {
         let tool_specs = self.tool_specs();
         for _step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
-                let cancelled_seq = self
-                    .emit(
-                        seq,
-                        run_id,
-                        Event::RunCancelled {
-                            run_id: run_id.clone(),
-                        },
-                    )
-                    .await?;
-                self.checkpoint(run_id, cancelled_seq, CheckpointState::Failed, messages)
-                    .await?;
-                return Err(ZfError::Run("cancelled".to_string()));
+                return self.finish_cancelled(run_id, seq, messages).await;
             }
 
             self.emit(
@@ -288,7 +293,13 @@ impl Runner {
             .await?;
 
             let request = CompletionRequest::new(messages.clone()).with_tools(tool_specs.clone());
-            let response = match self.model.complete(request).await {
+            let completed = tokio::select! {
+                result = self.model.complete(request) => result,
+                _ = cancel.cancelled() => {
+                    return self.finish_cancelled(run_id, seq, messages).await;
+                }
+            };
+            let response = match completed {
                 Ok(response) => response,
                 Err(error) => {
                     let failed_seq = self
@@ -348,7 +359,12 @@ impl Runner {
                 )
                 .await?;
 
-                let (output, is_error) = self.execute_call(run_id, &call).await;
+                let (output, is_error) = tokio::select! {
+                    outcome = self.execute_call(run_id, &call) => outcome,
+                    _ = cancel.cancelled() => {
+                        return self.finish_cancelled(run_id, seq, messages).await;
+                    }
+                };
 
                 self.emit(
                     seq,
@@ -383,6 +399,30 @@ impl Runner {
         self.checkpoint(run_id, failed_seq, CheckpointState::Failed, messages)
             .await?;
         Err(error)
+    }
+
+    /// Emits the cancellation terminal event, checkpoints the run as failed
+    /// and returns the cancellation error. Used by every await point that
+    /// observes cancellation so the recorded trace is identical regardless of
+    /// where it happened.
+    async fn finish_cancelled(
+        &self,
+        run_id: &RunId,
+        seq: &mut u64,
+        messages: &[Message],
+    ) -> Result<String> {
+        let cancelled_seq = self
+            .emit(
+                seq,
+                run_id,
+                Event::RunCancelled {
+                    run_id: run_id.clone(),
+                },
+            )
+            .await?;
+        self.checkpoint(run_id, cancelled_seq, CheckpointState::Failed, messages)
+            .await?;
+        Err(ZfError::Run("cancelled".to_string()))
     }
 
     /// The registry's tools as protocol definitions for the model.
@@ -958,5 +998,88 @@ mod tests {
             Event::RunResumed { from_seq, .. } => assert_eq!(*from_seq, 4),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    struct SlowEchoModel {
+        delay: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for SlowEchoModel {
+        async fn complete(&self, _request: CompletionRequest) -> Result<CompletionResponse> {
+            tokio::time::sleep(self.delay).await;
+            Ok(CompletionResponse::text("slow ok"))
+        }
+    }
+
+    fn slow_runner(dir: &std::path::Path, delay: std::time::Duration) -> Arc<Runner> {
+        Arc::new(Runner::new(
+            Arc::new(SlowEchoModel { delay }),
+            ToolRegistry::new(),
+            Arc::new(JsonlEventLog::new(dir.join("sessions"))),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.to_path_buf(),
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_run_leaves_others_and_later_runs_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = slow_runner(dir.path(), std::time::Duration::from_millis(150));
+
+        let run_a = RunId::new();
+        let run_b = RunId::new();
+        let a = {
+            let runner = runner.clone();
+            let id = run_a.clone();
+            tokio::spawn(async move { runner.run_with_id(id, "a").await })
+        };
+        let b = {
+            let runner = runner.clone();
+            let id = run_b.clone();
+            tokio::spawn(async move { runner.run_with_id(id, "b").await })
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        runner.cancel_run(&run_a);
+
+        let a_result = a.await.unwrap();
+        let b_result = b.await.unwrap();
+        assert!(a_result.is_err(), "run A must be cancelled");
+        assert_eq!(b_result.unwrap().content, "slow ok", "run B must finish");
+        assert!(!runner.is_running(&run_a), "finished runs unregister");
+
+        // Cancelling A must not poison later runs on the same runner.
+        let c = runner.run("c").await.unwrap();
+        assert_eq!(c.content, "slow ok");
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_an_inflight_model_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = slow_runner(dir.path(), std::time::Duration::from_secs(5));
+        let run_id = RunId::new();
+
+        let handle = {
+            let runner = runner.clone();
+            let id = run_id.clone();
+            tokio::spawn(async move { runner.run_with_id(id, "slow").await })
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        runner.cancel_run(&run_id);
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("cancellation must interrupt the in-flight model call")
+            .unwrap();
+        let error = match outcome {
+            Ok(_) => panic!("a cancelled run must return an error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cancelled"), "{error}");
     }
 }
