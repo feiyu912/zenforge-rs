@@ -178,9 +178,7 @@ impl Runner {
 
             let response = match self
                 .model
-                .complete(CompletionRequest {
-                    messages: messages.clone(),
-                })
+                .complete(CompletionRequest::new(messages.clone()))
                 .await
             {
                 Ok(response) => response,

@@ -40,7 +40,7 @@ mod tests {
             CompletionResponse::text("first"),
             CompletionResponse::text("second"),
         ]);
-        let request = CompletionRequest { messages: vec![] };
+        let request = CompletionRequest::new(vec![]);
 
         assert_eq!(
             model.complete(request.clone()).await.unwrap().content,
