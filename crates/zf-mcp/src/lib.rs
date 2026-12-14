@@ -6,6 +6,7 @@
 //! prompt APIs, and the server side are intentionally out of scope.
 
 pub mod jsonrpc;
+pub mod transport;
 
 /// Errors produced by the MCP client or its transports.
 #[derive(Debug, thiserror::Error)]
