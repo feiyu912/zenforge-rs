@@ -119,7 +119,7 @@ impl OpenAiClient {
     fn parse_body(body: &str) -> Result<CompletionResponse> {
         let response: ChatResponse = serde_json::from_str(body)
             .map_err(|err| ZfError::Model(format!("openai returned invalid JSON: {err}")))?;
-        let usage = response.usage.and_then(ChatUsage::to_token_usage);
+        let usage = response.usage.and_then(ChatUsage::into_token_usage);
         let choice = response
             .choices
             .into_iter()
@@ -196,8 +196,13 @@ impl ModelClient for OpenAiClient {
             .map_err(|err| ZfError::Model(format!("openai stream read failed: {err}")))?
         {
             for payload in parser.feed(&chunk) {
-                finished =
-                    apply_stream_frame(&payload, &mut content, &mut calls, &mut usage, delta.as_ref())?;
+                finished = apply_stream_frame(
+                    &payload,
+                    &mut content,
+                    &mut calls,
+                    &mut usage,
+                    delta.as_ref(),
+                )?;
                 if finished {
                     break;
                 }
@@ -210,7 +215,13 @@ impl ModelClient for OpenAiClient {
         // pending event in the parser.
         if !finished {
             for payload in parser.finish() {
-                if apply_stream_frame(&payload, &mut content, &mut calls, &mut usage, delta.as_ref())? {
+                if apply_stream_frame(
+                    &payload,
+                    &mut content,
+                    &mut calls,
+                    &mut usage,
+                    delta.as_ref(),
+                )? {
                     break;
                 }
             }
@@ -280,7 +291,7 @@ fn apply_stream_frame(
     // The usage frame is sent with an empty `choices` array, so it must be
     // read before the choice is inspected.
     if let Some(raw) = chunk.usage
-        && let Some(parsed) = raw.to_token_usage()
+        && let Some(parsed) = raw.into_token_usage()
     {
         *usage = Some(parsed);
     }
@@ -393,7 +404,7 @@ struct PromptTokensDetails {
 }
 
 impl ChatUsage {
-    fn to_token_usage(self) -> Option<TokenUsage> {
+    fn into_token_usage(self) -> Option<TokenUsage> {
         if self.prompt_tokens == 0 && self.completion_tokens == 0 {
             return None;
         }

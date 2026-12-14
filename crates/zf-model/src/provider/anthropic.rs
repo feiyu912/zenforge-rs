@@ -311,9 +311,7 @@ fn apply_stream_frame(
                 usage.absorb(&block);
             }
         }
-        StreamEvent::MessageDelta {
-            usage: Some(block),
-        } => usage.absorb(&block),
+        StreamEvent::MessageDelta { usage: Some(block) } => usage.absorb(&block),
         StreamEvent::ContentBlockStart {
             index,
             content_block: Some(StartedBlock::ToolUse { id, name }),
