@@ -9,7 +9,7 @@ use zf_core::{Message, Result, Role, TokenUsage, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
 use crate::sse::SseParser;
-use crate::{CompletionRequest, CompletionResponse, ModelClient};
+use crate::{CompletionRequest, CompletionResponse, ModelClient, ReasoningEffort};
 
 /// Environment variable holding the API key. Required by [`AnthropicClient::from_env`].
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
@@ -29,6 +29,7 @@ pub struct AnthropicClient {
     api_key: String,
     base_url: String,
     model: String,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl AnthropicClient {
@@ -67,7 +68,15 @@ impl AnthropicClient {
             api_key: api_key.into(),
             base_url,
             model: model.into(),
+            reasoning_effort: None,
         }
+    }
+
+    /// Sets the client-wide default reasoning effort. A request's own
+    /// `reasoning_effort` takes precedence when set.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     fn messages_url(&self) -> String {
@@ -123,6 +132,13 @@ impl AnthropicClient {
         }
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools.iter().map(tool_body).collect::<Vec<Value>>());
+        }
+        let effort = request.reasoning_effort.or(self.reasoning_effort);
+        if let Some(budget) = effort.and_then(ReasoningEffort::anthropic_budget) {
+            // The API requires `max_tokens` to exceed the thinking budget.
+            let max_tokens = request.max_tokens.unwrap_or(MAX_TOKENS).max(budget + 1);
+            body["max_tokens"] = json!(max_tokens);
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         }
         body
     }
@@ -891,6 +907,61 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_maps_to_thinking_budget_with_larger_max_tokens() {
+        let client = client();
+        for (effort, budget) in [
+            (ReasoningEffort::Low, 1024),
+            (ReasoningEffort::Medium, 4096),
+            (ReasoningEffort::High, 16384),
+        ] {
+            let request = CompletionRequest::new(vec![Message::user("hi")])
+                .with_reasoning_effort(Some(effort));
+            let value = serde_json::to_value(client.build_body(&request)).unwrap();
+            assert_eq!(
+                value["thinking"],
+                serde_json::json!({"type": "enabled", "budget_tokens": budget})
+            );
+            let max_tokens = value["max_tokens"].as_u64().unwrap();
+            assert!(
+                max_tokens > budget as u64,
+                "max_tokens {max_tokens} must exceed budget {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_or_absent_effort_omits_thinking() {
+        let client = client();
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        let value = serde_json::to_value(client.build_body(&plain)).unwrap();
+        assert_eq!(value["thinking"], Value::Null);
+        assert_eq!(value["max_tokens"], serde_json::json!(MAX_TOKENS));
+
+        let auto = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::Auto));
+        assert_eq!(
+            serde_json::to_value(client.build_body(&auto)).unwrap()["thinking"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn client_default_effort_applies_and_request_override_wins() {
+        let client = client().with_reasoning_effort(Some(ReasoningEffort::Medium));
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        assert_eq!(
+            serde_json::to_value(client.build_body(&plain)).unwrap()["thinking"]["budget_tokens"],
+            serde_json::json!(4096)
+        );
+        let overridden = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::High));
+        assert_eq!(
+            serde_json::to_value(client.build_body(&overridden)).unwrap()["thinking"]["budget_tokens"],
+            serde_json::json!(16384)
+        );
+    }
+
+    #[test]
     fn request_carries_api_key_version_and_endpoint() {
         let client = client();
         let body = client.build_body(&CompletionRequest::new(vec![]));
@@ -988,6 +1059,7 @@ fn local_client(base_url: &str) -> AnthropicClient {
         api_key: "sk-ant-test".into(),
         base_url: base_url.into(),
         model: "claude-test".into(),
+        reasoning_effort: None,
     }
 }
 
