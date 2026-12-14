@@ -333,6 +333,71 @@ async fn cancel_endpoint_stops_an_in_flight_run() {
 }
 
 #[tokio::test]
+async fn cancel_immediately_after_202_is_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let runner = Runner::new(
+        Arc::new(SlowModel),
+        ToolRegistry::with_builtins(dir.path()).unwrap(),
+        event_log.clone(),
+        Arc::new(MemoryCheckpointStore::default()),
+        Config {
+            max_steps: 4,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let app = build_router(AppState::new(Arc::new(runner), event_log));
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs", "slow"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Cancel with no delay at all: the run id is already registered, so this
+    // covers the window between the `202` and the background driver starting.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/runs/{run_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let status = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(get_request(&format!("/runs/{run_id}")))
+                .await
+                .unwrap();
+            let value = response_json(response).await;
+            if value["status"] == "failed" {
+                return value;
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("a pre-registered run must observe the early cancel");
+
+    assert!(
+        status["error"].as_str().unwrap().contains("cancelled"),
+        "status: {status}"
+    );
+}
+
+#[tokio::test]
 async fn approval_endpoints_list_and_resolve_requests() {
     let dir = tempfile::tempdir().unwrap();
     let broker = Arc::new(ApprovalBroker::new());
