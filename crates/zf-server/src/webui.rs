@@ -203,7 +203,22 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   .btn.err { background: rgba(241, 96, 110, 0.14); border-color: rgba(241, 96, 110, 0.45); color: var(--err); }
 
   /* Floating Composer */
-  .composer-wrap { padding: 8px 20px 18px; flex-shrink: 0; }
+  .composer-wrap { padding: 8px 20px 18px; flex-shrink: 0; position: relative; }
+  .slash-menu {
+    position: absolute; left: 50%; transform: translateX(-50%); bottom: 100%;
+    width: min(780px, calc(100% - 40px)); margin-bottom: 6px;
+    background: #141720; border: 1px solid var(--border-strong); border-radius: 12px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65); padding: 6px; display: none; z-index: 30;
+    max-height: 260px; overflow-y: auto;
+  }
+  .slash-menu.open { display: block; }
+  .slash-item {
+    display: flex; align-items: center; justify-content: space-between; width: 100%;
+    padding: 8px 10px; border-radius: 8px; text-align: left; font-size: 13px; color: var(--text-2);
+  }
+  .slash-item:hover, .slash-item.active { background: var(--hover); color: var(--text); }
+  .slash-item .cmd { font-family: var(--mono); color: var(--accent); font-weight: 600; }
+  .slash-item .desc { font-size: 12px; color: var(--text-3); }
   .composer {
     max-width: 780px; margin: 0 auto;
     background: linear-gradient(180deg, #13151c, #101218);
@@ -415,8 +430,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     </div>
 
     <div class="composer-wrap">
+      <div class="slash-menu" id="slashMenu"></div>
       <div class="composer">
-        <textarea id="prompt" rows="1" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+        <textarea id="prompt" rows="1" placeholder="Ask anything, type / for commands... (Enter to send, Shift+Enter for newline)"></textarea>
         <div class="composer-bar">
           <div class="composer-pills">
             <button class="model-pill" id="modelPill" title="Switch model profile">
@@ -1246,7 +1262,30 @@ async function renderDrawer() {
     } else if (activeTab === 'schedules') {
       const d = await api('/schedules');
       const list = d.schedules || [];
-      body.innerHTML = list.length ? list.map((s) => `<div class="card"><div class="title">${esc(s.name || s.id)}</div><div class="sub">${esc(s.spec || s.cron || '')}</div></div>`).join('') : '<div class="muted">No schedules</div>';
+      body.innerHTML = `
+        <div class="stack">
+          <input class="field" id="schedSpec" placeholder="Spec (e.g. every 1h or */10 * * * *)" />
+          <input class="field" id="schedTask" placeholder="Task prompt to run..." />
+          <button class="btn primary" id="addSched">Add Schedule</button>
+        </div>
+        ${list.map((s) => `
+          <div class="card">
+            <div class="title">${esc(s.spec || s.id)}</div>
+            <div class="sub">${esc(s.task || '')}</div>
+            <div class="btn-row" style="margin-top:8px">
+              <button class="btn" data-run-sched="${esc(s.task || '')}">Run Now</button>
+            </div>
+          </div>`).join('') || '<div class="muted">No schedules yet</div>'}`;
+      $('addSched').onclick = async () => {
+        const spec = $('schedSpec').value.trim();
+        const task = $('schedTask').value.trim();
+        if (!spec || !task) return;
+        await api('/schedules', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ spec, task }) });
+        renderDrawer();
+      };
+      body.querySelectorAll('[data-run-sched]').forEach((b) => {
+        b.onclick = () => { $('prompt').value = b.dataset.runSched; startRun(); };
+      });
     } else if (activeTab === 'memories') {
       const d = await api('/memories');
       const list = d.memories || [];
@@ -1281,12 +1320,68 @@ function openDrawerTab(tab) {
 $('newChat').onclick = () => { activeRunId = null; finishStream(); renderSidebar(); renderThread(); $('prompt').focus(); };
 $('sendBtn').onclick = startRun;
 $('stopBtn').onclick = cancelActiveRun;
+const SLASH_COMMANDS = [
+  { cmd: '/new', desc: 'Start a new conversation', run: () => $('newChat').click() },
+  { cmd: '/model', desc: 'Manage Model Profiles & test connection', run: () => openSettings('models') },
+  { cmd: '/workspace', desc: 'Configure Workspace, Sandbox & Approval mode', run: () => openSettings('runtime') },
+  { cmd: '/memory', desc: 'Inspect or save durable cross-conversation memories', run: () => openDrawerTab('memories') },
+  { cmd: '/schedule', desc: 'Create or trigger scheduled tasks', run: () => openDrawerTab('schedules') },
+  { cmd: '/goal', desc: 'Inspect or create tracked goals', run: () => openDrawerTab('goals') },
+  { cmd: '/approvals', desc: 'Review pending tool approvals', run: () => openDrawerTab('approvals') },
+  { cmd: '/search', desc: 'Ask agent to search the web using web_search', insert: 'Use web_search to look up ' },
+  { cmd: '/review', desc: 'Ask agent to review recent workspace changes', insert: 'Inspect git status and review recent workspace changes.' },
+];
+let slashIdx = 0;
+let slashFiltered = [];
+
+function hideSlash() {
+  $('slashMenu').classList.remove('open');
+  slashFiltered = [];
+}
+
+function execSlash(item) {
+  hideSlash();
+  if (item.run) {
+    $('prompt').value = '';
+    item.run();
+  } else if (item.insert) {
+    $('prompt').value = item.insert;
+    $('prompt').focus();
+  }
+}
+
+function updateSlashMenu() {
+  const val = $('prompt').value;
+  if (!val.startsWith('/') || val.includes('\n')) { hideSlash(); return; }
+  const q = val.trim().toLowerCase();
+  slashFiltered = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  if (!slashFiltered.length) { hideSlash(); return; }
+  slashIdx = Math.min(slashIdx, slashFiltered.length - 1);
+  const menu = $('slashMenu');
+  menu.innerHTML = slashFiltered.map((c, i) => `
+    <button class="slash-item ${i === slashIdx ? 'active' : ''}" data-sidx="${i}">
+      <span class="cmd">${esc(c.cmd)}</span>
+      <span class="desc">${esc(c.desc)}</span>
+    </button>`).join('');
+  menu.classList.add('open');
+  menu.querySelectorAll('.slash-item').forEach((b) => {
+    b.onclick = () => execSlash(slashFiltered[Number(b.dataset.sidx)]);
+  });
+}
+
 $('prompt').addEventListener('keydown', (e) => {
+  if ($('slashMenu').classList.contains('open') && slashFiltered.length) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); slashIdx = (slashIdx + 1) % slashFiltered.length; updateSlashMenu(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); slashIdx = (slashIdx - 1 + slashFiltered.length) % slashFiltered.length; updateSlashMenu(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); hideSlash(); return; }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); execSlash(slashFiltered[slashIdx]); return; }
+  }
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); startRun(); }
 });
 $('prompt').addEventListener('input', (e) => {
   e.target.style.height = 'auto';
   e.target.style.height = Math.min(e.target.scrollHeight, 200) + 'px';
+  updateSlashMenu();
 });
 $('toggleDrawer').onclick = () => {
   const open = $('drawer').classList.toggle('open');
