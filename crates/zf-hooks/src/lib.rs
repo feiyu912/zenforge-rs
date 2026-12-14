@@ -26,7 +26,7 @@ mod engine;
 mod middleware;
 
 pub use engine::{Engine, EngineOptions, HookRunner, ProcessOutput, ProcessRunner};
-pub use middleware::{HookDecision, HookMiddleware, ToolHook};
+pub use middleware::{HookDecision, HookMiddleware, ToolHook, run_one as run_tool_hook};
 
 use std::collections::BTreeMap;
 use std::time::Duration;

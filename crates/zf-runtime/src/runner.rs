@@ -11,9 +11,12 @@ use zf_core::{
     Config, Event, EventRecord, Message, Result, Role, RunId, TokenUsage, ToolCall, ToolSpec,
     ZfError,
 };
+use zf_hooks::{Engine, HookDecision, ToolHook, run_tool_hook};
 use zf_model::{CompletionRequest, ModelClient};
 use zf_policy::Decision as PolicyDecision;
+use zf_redact::{Redactor, redact_json};
 use zf_store::{Checkpoint, CheckpointState, CheckpointStore, EventLog};
+use zf_telemetry::TraceSink;
 use zf_tools::ToolRegistry;
 
 use crate::gates::Gates;
@@ -65,6 +68,12 @@ pub struct Runner {
     /// Upper bound on how many consecutive read-only tool calls run
     /// concurrently within one model turn. Always at least one.
     max_tool_concurrency: usize,
+    /// Pre/PostToolUse hooks a tool call must pass.
+    hooks: Option<Arc<Engine>>,
+    /// Redacts sensitive values before they are written to the event log.
+    redactor: Option<Arc<Redactor>>,
+    /// Destination for optional trace spans around each run and tool call.
+    telemetry: Option<Arc<dyn TraceSink>>,
 }
 
 impl Runner {
@@ -89,7 +98,47 @@ impl Runner {
             system_prompt: None,
             compactor: None,
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
+            hooks: None,
+            redactor: None,
+            telemetry: None,
         }
+    }
+
+    /// Installs Pre/PostToolUse lifecycle hooks.
+    ///
+    /// Every tool call is dispatched through the engine: a blocking
+    /// `PreToolUse` outcome refuses the call before it runs, and a blocking
+    /// `PostToolUse` outcome turns a successful call into a recorded error.
+    /// Hooks run serially within the turn's authorization phase. Without this
+    /// (or with `None`) tool calls are dispatched directly.
+    pub fn with_hooks(mut self, engine: Arc<Engine>) -> Self {
+        self.hooks = Some(engine);
+        self
+    }
+
+    /// Redacts sensitive values in each event before it is written to the
+    /// event log.
+    ///
+    /// Tool results and model requests are scrubbed string-wise and
+    /// secret-named fields (API keys, tokens, passwords, ...) are replaced
+    /// wholesale, so credentials a tool or the model surface never reach the
+    /// durable log. The in-memory conversation the model sees is untouched.
+    /// Without this (or with `None`) events are logged verbatim.
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+
+    /// Records a [`zf_telemetry::TraceEvent`] per run (`run.started`,
+    /// `run.completed`, `run.failed`, `run.cancelled`) and per tool call
+    /// (`tool.call` with its duration and error flag) to `sink`.
+    ///
+    /// Trace delivery is best-effort: a sink error is ignored so a failing
+    /// collector can never fail a run. Without this (or with `None`) no spans
+    /// are emitted.
+    pub fn with_telemetry(mut self, sink: Arc<dyn TraceSink>) -> Self {
+        self.telemetry = Some(sink);
+        self
     }
 
     /// Sets how many consecutive read-only tool calls in one model turn run
@@ -226,6 +275,7 @@ impl Runner {
         let result = self
             .drive(&run_id, &mut seq, &mut messages, cancel.token())
             .await;
+        self.trace_run_end(&run_id, &result);
         let (content, usage) = result?;
         Ok(RunOutcome {
             run_id,
@@ -292,6 +342,7 @@ impl Runner {
         let result = self
             .drive(run_id, &mut seq, &mut messages, cancel.token())
             .await;
+        self.trace_run_end(run_id, &result);
         let (content, usage) = result?;
         Ok(RunOutcome {
             run_id: run_id.clone(),
@@ -347,6 +398,7 @@ impl Runner {
         let result = self
             .drive(&run_id, &mut seq, &mut messages, cancel.token())
             .await;
+        self.trace_run_end(&run_id, &result);
         let (content, usage) = result?;
         Ok(RunOutcome {
             run_id,
@@ -381,6 +433,18 @@ impl Runner {
             .map(|message| message.content.clone())
             .unwrap_or_default();
         let mut total_usage = TokenUsage::default();
+        let prompt = match &self.redactor {
+            Some(redactor) => redactor.redact_str(&run_input),
+            None => run_input.clone(),
+        };
+        self.trace(
+            "run.started",
+            run_id,
+            serde_json::Map::from_iter([(
+                "prompt".to_string(),
+                serde_json::Value::from(prompt_excerpt(&prompt)),
+            )]),
+        );
 
         for step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
@@ -690,13 +754,27 @@ impl Runner {
             auth.push(self.authorize_call(run_id, call).await.err());
         }
 
-        // `call_flags` still marks pure read-only calls for batching; a call
-        // whose authorization failed holds no tool work, so it is treated as
-        // a lone (already-resolved) call in the default per-call path below.
+        // `call_flags` still marks pure read-only calls for batching. A call
+        // whose authorization failed, or that a `PreToolUse` hook refused,
+        // holds no tool work, so it is treated as a lone (already-resolved)
+        // call in the per-call path below.
+        let hooks = self.hooks.as_deref();
+        let mut pre_blocks: Vec<Option<String>> = Vec::with_capacity(calls.len());
+        for (call, denied) in calls.iter().zip(&auth) {
+            let reason = match (denied, hooks) {
+                (Some(_), _) => None,
+                (None, Some(engine)) => self.pre_tool_block(run_id, engine, call).await,
+                (None, None) => None,
+            };
+            pre_blocks.push(reason);
+        }
         let executable: Vec<bool> = call_flags
             .iter()
             .zip(&auth)
-            .map(|(read_only, denied)| *read_only && denied.is_none())
+            .zip(&pre_blocks)
+            .map(|((read_only, denied), blocked)| {
+                *read_only && denied.is_none() && blocked.is_none()
+            })
             .collect();
 
         for range in execution_ranges(&executable) {
@@ -707,32 +785,166 @@ impl Runner {
                     .map(|call| async move { self.run_authorized(run_id, &call).await })
                     .buffered(max);
                 for call in &owned {
-                    let (output, is_error) = tokio::select! {
+                    let result = tokio::select! {
                         outcome = outcomes.next() => outcome.expect("buffered yields one per input"),
                         _ = cancel.cancelled() => {
                             return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
                         }
                     };
-                    self.record_result(seq, run_id, messages, call, output, is_error)
+                    self.finish_call(seq, run_id, messages, call, result, hooks)
                         .await?;
                 }
             } else {
                 let index = range.start;
                 let call = &calls[index];
-                let (output, is_error) = match &auth[index] {
-                    Some(reason) => (reason.clone(), true),
-                    None => tokio::select! {
+                let result = match (&auth[index], &pre_blocks[index]) {
+                    (Some(reason), _) | (_, Some(reason)) => ToolResult::failed(reason.clone()),
+                    (None, None) => tokio::select! {
                         outcome = self.run_authorized(run_id, call) => outcome,
                         _ = cancel.cancelled() => {
                             return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
                         }
                     },
                 };
-                self.record_result(seq, run_id, messages, call, output, is_error)
+                self.finish_call(seq, run_id, messages, call, result, hooks)
                     .await?;
             }
         }
         Ok(None)
+    }
+
+    /// Dispatches `call`'s `PreToolUse` hooks, returning a refusal reason when
+    /// a hook blocks the call. Hook failures never block (the engine reports
+    /// them; fail-closed hooks become blocks on their own).
+    async fn pre_tool_block(
+        &self,
+        run_id: &RunId,
+        engine: &Engine,
+        call: &ToolCall,
+    ) -> Option<String> {
+        let hook = ToolHook {
+            session_id: run_id.0.clone(),
+            run_id: run_id.0.clone(),
+            tool_name: call.name.clone(),
+            arguments: json_object(&call.args),
+            ..ToolHook::default()
+        };
+        let (decision, _) = run_tool_hook(engine, hook, |_arguments| async {
+            (String::new(), String::new())
+        })
+        .await
+        .ok()?;
+        hook_block_reason(&decision)
+    }
+
+    /// Applies `call`'s `PostToolUse` hooks to a completed result, then
+    /// records it. A blocking post-hook turns a successful call into an error;
+    /// hook feedback is surfaced as the trace note for the call.
+    async fn finish_call(
+        &self,
+        seq: &mut u64,
+        run_id: &RunId,
+        messages: &mut Vec<Message>,
+        call: &ToolCall,
+        result: ToolResult,
+        engine: Option<&Engine>,
+    ) -> Result<()> {
+        let mut output = result.output;
+        let mut is_error = result.is_error;
+
+        if let Some(engine) = engine {
+            let hook = ToolHook {
+                session_id: run_id.0.clone(),
+                run_id: run_id.0.clone(),
+                tool_name: call.name.clone(),
+                arguments: json_object(&call.args),
+                output: if is_error {
+                    String::new()
+                } else {
+                    output.clone()
+                },
+                error: if is_error {
+                    output.clone()
+                } else {
+                    String::new()
+                },
+            };
+            let parked = output.clone();
+            // The middleware dispatches PreToolUse again (identity here: this
+            // call already ran), then PostToolUse around this already-computed
+            // result. A hook dispatch error is non-fatal: the tool ran, so its
+            // own result stands.
+            if let Ok((decision, _)) = run_tool_hook(engine, hook, move |_arguments| async move {
+                (parked, String::new())
+            })
+            .await
+                && let Some(reason) = hook_block_reason(&decision)
+            {
+                output = reason;
+                is_error = true;
+            }
+        }
+
+        self.trace(
+            "tool.call",
+            run_id,
+            serde_json::Map::from_iter([
+                (
+                    "tool".to_string(),
+                    serde_json::Value::from(call.name.clone()),
+                ),
+                (
+                    "call_id".to_string(),
+                    serde_json::Value::from(call.call_id.clone()),
+                ),
+                ("is_error".to_string(), serde_json::Value::from(is_error)),
+            ]),
+        );
+        self.record_result(seq, run_id, messages, call, output, is_error)
+            .await
+    }
+
+    /// Emits one trace event to the configured sink, ignoring delivery
+    /// errors so a failing collector never fails the run.
+    fn trace(
+        &self,
+        event_type: &str,
+        run_id: &RunId,
+        data: serde_json::Map<String, serde_json::Value>,
+    ) {
+        let Some(sink) = &self.telemetry else {
+            return;
+        };
+        let event = zf_telemetry::TraceEvent::new(event_type, run_id.0.clone())
+            .with_timestamp(Utc::now().timestamp_millis())
+            .with_fields(data);
+        let _ = sink.emit(&event);
+    }
+
+    /// Emits the run's terminal trace based on its drive outcome.
+    fn trace_run_end(&self, run_id: &RunId, result: &Result<(String, TokenUsage)>) {
+        if self.telemetry.is_none() {
+            return;
+        }
+        let mut data = serde_json::Map::new();
+        match result {
+            Ok((content, usage)) => {
+                data.insert("phase".into(), "completed".into());
+                data.insert("content_len".into(), content.len().into());
+                data.insert("input_tokens".into(), usage.input_tokens.into());
+                data.insert("output_tokens".into(), usage.output_tokens.into());
+                self.trace("run.completed", run_id, data);
+            }
+            Err(error) if error.to_string().contains("cancelled") => {
+                data.insert("phase".into(), "cancelled".into());
+                self.trace("run.cancelled", run_id, data);
+            }
+            Err(error) => {
+                data.insert("phase".into(), "failed".into());
+                data.insert("error".into(), error.to_string().into());
+                self.trace("run.failed", run_id, data);
+            }
+        }
     }
 
     /// Emits one call's `ToolResult` and appends its tool message.
@@ -785,23 +997,23 @@ impl Runner {
     /// Runs one already-authorized call. A sandboxed shell command the sandbox
     /// profile refused is escalated once per [`Runner::escalate_denial`] when
     /// policy permits.
-    async fn run_authorized(&self, run_id: &RunId, call: &ToolCall) -> (String, bool) {
+    async fn run_authorized(&self, run_id: &RunId, call: &ToolCall) -> ToolResult {
         let Some(tool) = self.tools.get(&call.name) else {
-            return (format!("unknown tool: {}", call.name), true);
+            return ToolResult::failed(format!("unknown tool: {}", call.name));
         };
         let command = shell_command(&call.name, &call.args);
         match tool.call(call.args.clone()).await {
-            Ok(output) => (output, false),
+            Ok(output) => ToolResult::ok(output),
             Err(error) => {
                 let message = error.to_string();
                 if let Some(command) = command
-                    && let Some(output) = self
+                    && let Some((output, is_error)) = self
                         .escalate_denial(run_id, command, &call.args, &message)
                         .await
                 {
-                    return output;
+                    return ToolResult { output, is_error };
                 }
-                (message, true)
+                ToolResult::failed(message)
             }
         }
     }
@@ -961,6 +1173,10 @@ impl Runner {
 
     async fn emit(&self, seq: &mut u64, run_id: &RunId, event: Event) -> Result<u64> {
         let record_seq = *seq;
+        let event = match &self.redactor {
+            Some(redactor) => redact_event(&event, redactor),
+            None => event,
+        };
         let record = EventRecord {
             seq: record_seq,
             ts: Utc::now(),
@@ -1016,6 +1232,126 @@ impl Drop for RunRegistration {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.run_id);
     }
+}
+
+/// The outcome of one authorized tool call.
+struct ToolResult {
+    output: String,
+    is_error: bool,
+}
+
+impl ToolResult {
+    fn ok(output: String) -> Self {
+        Self {
+            output,
+            is_error: false,
+        }
+    }
+
+    fn failed(output: String) -> Self {
+        Self {
+            output,
+            is_error: true,
+        }
+    }
+}
+
+/// The refusal reason a hook decision carries, if the call is blocked.
+fn hook_block_reason(decision: &HookDecision) -> Option<String> {
+    decision
+        .blocked
+        .then(|| format!("blocked by hook: {}", decision.reason))
+}
+
+/// `value` as a JSON object, the shape [`ToolHook`] carries; non-object
+/// arguments become empty.
+fn json_object(value: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+/// A short, single-line excerpt of a prompt for a trace event.
+fn prompt_excerpt(prompt: &str) -> String {
+    const LIMIT: usize = 120;
+    let trimmed = prompt.trim();
+    if trimmed.chars().count() <= LIMIT {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(LIMIT).collect();
+        format!("{head}…")
+    }
+}
+
+/// Returns a copy of `event` with sensitive values removed, keeping the
+/// redaction focused on the two fields that carry free-form text a tool or
+/// model could leak a credential through.
+fn redact_event(event: &Event, redactor: &Redactor) -> Event {
+    match event {
+        Event::ToolResult {
+            call_id,
+            output,
+            is_error,
+        } => Event::ToolResult {
+            call_id: call_id.clone(),
+            output: redactor.redact_str(output),
+            is_error: *is_error,
+        },
+        Event::ModelRequest { messages } => Event::ModelRequest {
+            messages: redact_messages(messages, redactor),
+        },
+        Event::ModelResponse {
+            content,
+            tool_calls,
+            usage,
+        } => Event::ModelResponse {
+            content: redactor.redact_str(content),
+            tool_calls: redact_tool_calls(tool_calls),
+            usage: *usage,
+        },
+        Event::ToolCall {
+            call_id,
+            name,
+            args,
+        } => Event::ToolCall {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            args: redact_json(args),
+        },
+        Event::ModelDelta { content } => Event::ModelDelta {
+            content: redactor.redact_str(content),
+        },
+        Event::RunCompleted { content } => Event::RunCompleted {
+            content: redactor.redact_str(content),
+        },
+        Event::RunStarted { run_id, prompt } => Event::RunStarted {
+            run_id: run_id.clone(),
+            prompt: redactor.redact_str(prompt),
+        },
+        other => other.clone(),
+    }
+}
+
+fn redact_messages(messages: &[Message], redactor: &Redactor) -> Vec<Message> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut redacted = message.clone();
+        if !redacted.content.is_empty() {
+            redacted.content = redactor.redact_str(&redacted.content);
+        }
+        redacted.tool_calls = redact_tool_calls(&redacted.tool_calls);
+        out.push(redacted);
+    }
+    out
+}
+
+fn redact_tool_calls(calls: &[ToolCall]) -> Vec<ToolCall> {
+    calls
+        .iter()
+        .map(|call| ToolCall {
+            call_id: call.call_id.clone(),
+            name: call.name.clone(),
+            args: redact_json(&call.args),
+        })
+        .collect()
 }
 
 /// The standing grant an `ApprovedForSession` decision records.
