@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::RunId;
 use crate::message::{Message, ToolCall};
+use crate::usage::TokenUsage;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -21,6 +22,10 @@ pub enum Event {
     ModelResponse {
         content: String,
         tool_calls: Vec<ToolCall>,
+        /// Provider-reported token usage for this call, when the provider
+        /// included it in the response.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
     },
     /// One incremental slice of an assistant message that is still arriving.
     ///
@@ -54,6 +59,18 @@ pub enum Event {
         parent_run_id: RunId,
         parent_seq: u64,
     },
+    /// The run's conversation was compacted: the oldest messages were
+    /// shadowed by one summary message. `reason` is `pressure`, `overflow`
+    /// or `manual`.
+    ContextCompacted {
+        id: String,
+        reason: String,
+        step: u32,
+        tokens_before: u64,
+        tokens_after: u64,
+        shadowed_messages: usize,
+        pruned_results: usize,
+    },
 }
 
 impl Event {
@@ -70,6 +87,7 @@ impl Event {
             Event::RunFailed { .. } => "run_failed",
             Event::RunCancelled { .. } => "run_cancelled",
             Event::RunForked { .. } => "run_forked",
+            Event::ContextCompacted { .. } => "context_compacted",
         }
     }
 }
@@ -215,5 +233,60 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn context_compacted_roundtrips_with_stats() {
+        let record = EventRecord::new(
+            6,
+            Event::ContextCompacted {
+                id: "cmpct_1".into(),
+                reason: "pressure".into(),
+                step: 2,
+                tokens_before: 900,
+                tokens_after: 120,
+                shadowed_messages: 7,
+                pruned_results: 1,
+            },
+        );
+        assert_eq!(record.event.type_name(), "context_compacted");
+
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.contains("\"type\":\"context_compacted\""));
+        assert!(line.contains("\"tokens_before\":900"));
+        assert!(line.contains("\"shadowed_messages\":7"));
+
+        let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+    }
+
+    #[test]
+    fn model_response_usage_is_optional_and_omitted_when_absent() {
+        let without = EventRecord::new(
+            7,
+            Event::ModelResponse {
+                content: "hi".into(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        );
+        let line = serde_json::to_string(&without).unwrap();
+        assert!(!line.contains("usage"), "{line}");
+        assert_eq!(
+            serde_json::from_str::<EventRecord>(&line).unwrap(),
+            without
+        );
+
+        let with = EventRecord::new(
+            8,
+            Event::ModelResponse {
+                content: "hi".into(),
+                tool_calls: Vec::new(),
+                usage: Some(crate::TokenUsage::new(10, 4, 2)),
+            },
+        );
+        let back: EventRecord =
+            serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
     }
 }
