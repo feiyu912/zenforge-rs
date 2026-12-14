@@ -3,3 +3,11 @@ name = "zf-sandbox"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+shell-words = "1.1"
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
