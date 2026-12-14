@@ -1,8 +1,10 @@
 pub mod fake;
 pub mod provider;
+pub mod sse;
 
 pub use fake::FakeModel;
 pub use provider::{AnthropicClient, OpenAiClient};
+pub use sse::SseParser;
 
 use async_trait::async_trait;
 use zf_core::{Message, Result, ToolCall};
