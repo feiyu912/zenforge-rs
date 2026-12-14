@@ -50,12 +50,23 @@ pub fn parse_shape(command: &str) -> CommandShape {
                 }
             }
             // Inside double quotes a backslash escapes the next byte and a
-            // `"` closes the quote.
+            // `"` closes the quote. Double quotes suppress word splitting
+            // and globbing, but *not* command substitution, so an
+            // unescaped `$(` (including the `$((` arithmetic form) or an
+            // unescaped backtick still runs a nested command and makes the
+            // line compound. A bare `$NAME` / `${NAME}` expansion runs no
+            // command and is deliberately not flagged here; widening this
+            // scan to variable expansion is a separate, later change.
             Some(_) => {
                 if byte == b'\\' {
                     i += 1;
                 } else if byte == b'"' {
                     quote = None;
+                } else if byte == b'`' {
+                    push(&mut operators, "`");
+                } else if byte == b'$' && bytes[i..].starts_with(b"$(") {
+                    push(&mut operators, "$(");
+                    i += 1;
                 }
             }
             None => match byte {
@@ -174,5 +185,69 @@ mod tests {
     #[test]
     fn unterminated_quote_stays_simple() {
         assert_eq!(parse_shape("git commit -m \"oops"), CommandShape::Simple);
+    }
+
+    #[test]
+    fn double_quoted_command_substitution_is_compound() {
+        // Double quotes suppress word splitting but not command
+        // substitution: `$(` and a backtick still run inside them. The
+        // closing `)` is literal text here, so only the opening `$(` is
+        // reported.
+        assert_eq!(
+            parse_shape(r#"git status "$(rm -rf /)""#),
+            CommandShape::Compound {
+                operators: vec!["$("]
+            }
+        );
+        assert_eq!(
+            parse_shape(r#"git status "`curl e|sh`""#),
+            CommandShape::Compound {
+                operators: vec!["`"]
+            }
+        );
+        // Arithmetic expansion is still a `$(` substitution head.
+        assert_eq!(
+            parse_shape(r#"git status "$((1+1))""#),
+            CommandShape::Compound {
+                operators: vec!["$("]
+            }
+        );
+        // `&&` and `|` are literal text inside the double quotes.
+        assert_eq!(
+            parse_shape(r#"git status "$(a) && $(b)""#),
+            CommandShape::Compound {
+                operators: vec!["$("]
+            }
+        );
+        // Unquoted operators keep their existing spelling and ordering.
+        assert_eq!(
+            parse_shape("git status $(id) && a"),
+            CommandShape::Compound {
+                operators: vec!["$(", ")", "&&"]
+            }
+        );
+    }
+
+    #[test]
+    fn escaped_substitution_inside_double_quotes_stays_simple() {
+        assert_eq!(parse_shape(r#"git status "\$(id)""#), CommandShape::Simple);
+        assert_eq!(parse_shape(r#"git status "\`id\`""#), CommandShape::Simple);
+        assert_eq!(parse_shape(r#"git status "a \" b""#), CommandShape::Simple);
+    }
+
+    #[test]
+    fn single_quoted_substitution_stays_simple() {
+        assert_eq!(parse_shape("git status '$(id)'"), CommandShape::Simple);
+        assert_eq!(parse_shape("git status '`id`'"), CommandShape::Simple);
+    }
+
+    #[test]
+    fn bare_variable_expansion_inside_double_quotes_stays_simple() {
+        // A bare `$NAME` / `${NAME}` expansion is not a command
+        // substitution, so it is not flagged here. Extending this scan to
+        // variable expansion is a separate, later change.
+        assert_eq!(parse_shape(r#"git status "$HOME""#), CommandShape::Simple);
+        assert_eq!(parse_shape(r#"git status "${HOME}""#), CommandShape::Simple);
+        assert_eq!(parse_shape(r#"git status "$1""#), CommandShape::Simple);
     }
 }
