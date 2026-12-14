@@ -19,6 +19,7 @@ members = [
     "crates/zf-goals",
     "crates/zf-compaction",
     "crates/zf-config",
+    "crates/zf-prompt",
 ]
 
 [workspace.package]
@@ -45,3 +46,4 @@ zf-tools = { path = "crates/zf-tools" }
 zf-runtime = { path = "crates/zf-runtime" }
 zf-compaction = { path = "crates/zf-compaction" }
 zf-config = { path = "crates/zf-config" }
+zf-prompt = { path = "crates/zf-prompt" }
