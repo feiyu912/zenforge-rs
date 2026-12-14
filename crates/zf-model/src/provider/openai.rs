@@ -399,9 +399,20 @@ fn tool_body(spec: &ToolSpec) -> Value {
     })
 }
 
+/// Deserializes `null` as `T::default()` so OpenAI-compatible gateways that
+/// emit explicit `null` for empty lists or strings (for example
+/// `"tool_calls": null`) decode cleanly alongside omitted fields.
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     choices: Vec<ChatChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
@@ -411,9 +422,9 @@ struct ChatResponse {
 /// final `stream_options.include_usage` chunk.
 #[derive(Debug, Deserialize)]
 struct ChatUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
@@ -421,7 +432,7 @@ struct ChatUsage {
 
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     cached_tokens: u64,
 }
 
@@ -451,13 +462,13 @@ struct ChatChoice {
 struct ChatResponseMessage {
     #[serde(default)]
     content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Vec<ChatToolCall>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatToolCall {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     id: String,
     function: ChatFunctionCall,
 }
@@ -465,14 +476,14 @@ struct ChatToolCall {
 #[derive(Debug, Deserialize)]
 struct ChatFunctionCall {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     arguments: String,
 }
 
 /// One `data:` frame of a streamed completion.
 #[derive(Debug, Deserialize)]
 struct ChatChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     choices: Vec<ChatChunkChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
@@ -480,7 +491,7 @@ struct ChatChunk {
 
 #[derive(Debug, Deserialize)]
 struct ChatChunkChoice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     delta: ChatDelta,
 }
 
@@ -488,7 +499,7 @@ struct ChatChunkChoice {
 struct ChatDelta {
     #[serde(default)]
     content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Vec<ChatDeltaToolCall>,
 }
 
@@ -889,6 +900,29 @@ fn opencode_base_url_attaches_session_header() {
         session.starts_with("ses_"),
         "expected x-opencode-session header, got `{session}`"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn parses_explicit_null_tool_calls_and_usage_fields() {
+    let body = r#"{
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "hello back",
+                "tool_calls": null
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 4,
+            "prompt_tokens_details": { "cached_tokens": null }
+        }
+    }"#;
+    let parsed = OpenAiClient::parse_body(body).expect("null tool_calls should parse");
+    assert_eq!(parsed.content, "hello back");
+    assert!(parsed.tool_calls.is_empty());
+    assert_eq!(parsed.usage.unwrap().input_tokens, 12);
 }
 
 #[cfg(test)]
