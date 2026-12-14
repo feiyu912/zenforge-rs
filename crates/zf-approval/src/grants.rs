@@ -32,6 +32,11 @@ impl GrantPattern {
                 !prefix.is_empty() && argv_starts_with(command, prefix)
             }
             (Self::ToolName(name), ApprovalKind::ToolCall { name: tool, .. }) => name == tool,
+            // A session that already approved a command beyond the sandbox
+            // also covers the same command's later escalations.
+            (Self::CommandPrefix(prefix), ApprovalKind::SandboxEscalation { command, .. }) => {
+                !prefix.is_empty() && argv_starts_with(command, prefix)
+            }
             _ => false,
         }
     }
