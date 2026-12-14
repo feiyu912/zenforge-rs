@@ -404,12 +404,17 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         }
     }
 
+    let goals: Arc<dyn zf_goals::GoalStore> = Arc::new(
+        zf_goals::JsonlGoalStore::open(args.data_dir.join("goals.jsonl"))
+            .await
+            .map_err(|error| std::io::Error::other(format!("open goal store: {error}")))?,
+    );
     Ok(AppState::with_services(
         Arc::new(runner),
         event_log,
         Some(broker),
         Some(Arc::new(zf_jobs::JobManager::new())),
-        None,
+        Some(goals),
     ))
 }
 
