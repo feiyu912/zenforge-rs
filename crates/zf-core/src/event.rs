@@ -38,6 +38,11 @@ pub enum Event {
     RunFailed {
         error: String,
     },
+    RunForked {
+        run_id: RunId,
+        parent_run_id: RunId,
+        parent_seq: u64,
+    },
 }
 
 impl Event {
@@ -51,6 +56,7 @@ impl Event {
             Event::ToolResult { .. } => "tool_result",
             Event::RunCompleted { .. } => "run_completed",
             Event::RunFailed { .. } => "run_failed",
+            Event::RunForked { .. } => "run_forked",
         }
     }
 }
@@ -93,6 +99,23 @@ mod tests {
         assert!(line.contains("\"type\":\"tool_result\""));
         assert!(line.contains("\"seq\":7"));
         let back: EventRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, record);
+    }
+
+    #[test]
+    fn run_forked_roundtrips_with_lineage() {
+        let parent = RunId::new();
+        let record = EventRecord::new(
+            0,
+            Event::RunForked {
+                run_id: RunId::new(),
+                parent_run_id: parent,
+                parent_seq: 3,
+            },
+        );
+        assert_eq!(record.event.type_name(), "run_forked");
+        let back: EventRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         assert_eq!(back, record);
     }
 
