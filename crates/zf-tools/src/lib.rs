@@ -1,8 +1,11 @@
+pub mod paths;
 pub mod read_file;
 pub mod registry;
+pub mod write_file;
 
 pub use read_file::ReadFileTool;
 pub use registry::ToolRegistry;
+pub use write_file::WriteFileTool;
 
 use async_trait::async_trait;
 use serde_json::Value;
