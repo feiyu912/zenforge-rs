@@ -2293,6 +2293,7 @@ name = "zf-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "serde_json",
