@@ -2321,6 +2321,7 @@ dependencies = [
 name = "zf-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "futures-util",
  "http-body-util",
@@ -2330,9 +2331,12 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
+ "zf-approval",
  "zf-core",
  "zf-model",
+ "zf-policy",
  "zf-runtime",
+ "zf-sandbox",
  "zf-store",
  "zf-tools",
 ]

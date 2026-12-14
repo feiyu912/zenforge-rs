@@ -7,8 +7,9 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
-use zf_core::{Config, EventRecord, RunId, ToolCall};
-use zf_model::CompletionResponse;
+use zf_approval::{ApprovalBroker, ApprovalKind, ApprovalRequest};
+use zf_core::{Config, Event, EventRecord, RunId, ToolCall};
+use zf_model::{CompletionRequest, CompletionResponse, ModelClient};
 use zf_runtime::Runner;
 use zf_store::{EventLog, JsonlEventLog, MemoryCheckpointStore};
 use zf_tools::ToolRegistry;
@@ -240,4 +241,221 @@ async fn unknown_run_status_returns_404() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// A model that only answers after a delay, so a test can cancel in flight.
+struct SlowModel;
+
+#[async_trait::async_trait]
+impl ModelClient for SlowModel {
+    async fn complete(&self, _request: CompletionRequest) -> zf_core::Result<CompletionResponse> {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok(CompletionResponse::text("slow"))
+    }
+}
+
+#[tokio::test]
+async fn cancel_endpoint_stops_an_in_flight_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let runner = Runner::new(
+        Arc::new(SlowModel),
+        ToolRegistry::with_builtins(dir.path()).unwrap(),
+        event_log.clone(),
+        Arc::new(MemoryCheckpointStore::default()),
+        Config {
+            max_steps: 4,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let app = build_router(AppState::new(Arc::new(runner), event_log));
+
+    // Unknown runs cannot be cancelled.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/runs/does-not-exist/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs", "slow"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/runs/{run_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let status = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(get_request(&format!("/runs/{run_id}")))
+                .await
+                .unwrap();
+            let value = response_json(response).await;
+            if value["status"] == "failed" {
+                return value;
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("cancelled run should reach a failed status");
+
+    assert!(
+        status["error"].as_str().unwrap().contains("cancelled"),
+        "status: {status}"
+    );
+}
+
+#[tokio::test]
+async fn approval_endpoints_list_and_resolve_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Arc::new(ApprovalBroker::new());
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(vec![CompletionResponse::text("x")])),
+        ToolRegistry::with_builtins(dir.path()).unwrap(),
+        event_log.clone(),
+        Arc::new(MemoryCheckpointStore::default()),
+        Config {
+            max_steps: 2,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let app = build_router(AppState::with_approvals(
+        Arc::new(runner),
+        event_log,
+        Some(broker.clone()),
+    ));
+
+    let request = ApprovalRequest::new(
+        RunId::new(),
+        ApprovalKind::ToolCall {
+            name: "read_file".into(),
+            args: serde_json::json!({ "path": "a.txt" }),
+        },
+        "needs a human",
+    );
+    let _pending = broker.submit(request.clone());
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/approvals"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    let approvals = value["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["id"], request.id.as_str());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/approvals/{}", request.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"decision":"approved"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(broker.pending().is_empty());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/approvals/unknown-id")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"decision":"approved"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn shell_tool_runs_through_the_sandbox_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = vec![
+        CompletionResponse::with_tool_calls(
+            "",
+            vec![ToolCall {
+                call_id: "call-1".into(),
+                name: "shell".into(),
+                args: serde_json::json!({ "command": "rm -rf /" }),
+            }],
+        ),
+        CompletionResponse::text("done"),
+    ];
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(script)),
+        ToolRegistry::with_builtins_sandboxed(dir.path(), Arc::new(zf_sandbox::NoopSandbox::new()))
+            .unwrap(),
+        event_log.clone(),
+        Arc::new(MemoryCheckpointStore::default()),
+        Config {
+            max_steps: 4,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let app = build_router(AppState::new(Arc::new(runner), event_log.clone()));
+
+    let response = app
+        .oneshot(run_request("/runs?wait=true", "try to escape"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = RunId(
+        response_json(response).await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+
+    let events = event_log.read_all(&run_id).await.unwrap();
+    let result = events
+        .iter()
+        .find_map(|record| match &record.event {
+            Event::ToolResult {
+                output, is_error, ..
+            } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("the shell call must produce a tool result");
+    assert!(result.1, "destructive command must fail: {result:?}");
+    assert!(
+        result.0.contains("sandbox rejected"),
+        "the sandbox backend must have rejected it: {result:?}"
+    );
 }
