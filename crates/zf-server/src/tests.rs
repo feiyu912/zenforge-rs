@@ -9,6 +9,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 use zf_approval::{ApprovalBroker, ApprovalKind, ApprovalRequest};
 use zf_core::{Config, Event, EventRecord, RunId, ToolCall};
+use zf_goals::MemoryGoalStore;
 use zf_jobs::JobManager;
 use zf_model::{CompletionRequest, CompletionResponse, ModelClient};
 use zf_runtime::Runner;
@@ -474,6 +475,89 @@ async fn job_endpoints_report_404_without_a_manager() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = app.oneshot(get_request("/jobs/whatever")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+fn goal_request(uri: &str, objective: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(format!(r#"{{"objective": "{objective}"}}"#)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn goal_endpoints_create_list_and_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = demo_state(dir.path());
+    let app = build_router(AppState::with_services(
+        base.runner.clone(),
+        base.event_log.clone(),
+        None,
+        None,
+        Some(Arc::new(MemoryGoalStore::new())),
+    ));
+
+    let response = app
+        .clone()
+        .oneshot(goal_request("/goals", "ship the server integration"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let goal_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["status"], "active");
+
+    let response = app.clone().oneshot(get_request("/goals")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = response_json(response).await;
+    let listed = listed["goals"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], goal_id.as_str());
+    assert_eq!(listed[0]["objective"], "ship the server integration");
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/goals/{goal_id}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["id"], goal_id.as_str());
+    assert_eq!(value["status"], "active");
+
+    // A blank objective is rejected rather than silently stored.
+    let response = app
+        .clone()
+        .oneshot(goal_request("/goals", "   "))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = app
+        .oneshot(get_request("/goals/does-not-exist"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn goal_endpoints_report_404_without_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(goal_request("/goals", "no store"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app.clone().oneshot(get_request("/goals")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app.oneshot(get_request("/goals/anything")).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
