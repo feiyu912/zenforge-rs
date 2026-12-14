@@ -1,10 +1,22 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
-use zf_core::{Config, Event, EventRecord, Message, Result, Role, RunId, ZfError};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
+use zf_core::{
+    Config, Event, EventRecord, Message, Result, Role, RunId, ToolCall, ToolSpec, ZfError,
+};
 use zf_model::{CompletionRequest, ModelClient};
+use zf_policy::Decision as PolicyDecision;
 use zf_store::{Checkpoint, CheckpointState, CheckpointStore, EventLog};
 use zf_tools::ToolRegistry;
+
+use crate::gates::Gates;
+
+/// How many emitted records an event subscriber may fall behind before the
+/// oldest ones are dropped for it.
+const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 pub struct RunOutcome {
     pub run_id: RunId,
@@ -17,6 +29,11 @@ pub struct Runner {
     event_log: Arc<dyn EventLog>,
     checkpoints: Arc<dyn CheckpointStore>,
     config: Config,
+    gates: Option<Gates>,
+    events: broadcast::Sender<EventRecord>,
+    /// The token the next `drive` observes. `resume` and `fork` replace it so a
+    /// cancelled run does not poison the continuation.
+    cancel: Mutex<CancellationToken>,
 }
 
 impl Runner {
@@ -27,13 +44,58 @@ impl Runner {
         checkpoints: Arc<dyn CheckpointStore>,
         config: Config,
     ) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             model,
             tools,
             event_log,
             checkpoints,
             config,
+            gates: None,
+            events,
+            cancel: Mutex::new(CancellationToken::new()),
         }
+    }
+
+    /// Installs the policy/approval gates a tool call must pass.
+    ///
+    /// Without this (or with `None`) tools run ungated, apart from the
+    /// sandbox prechecks the pipeline always applies to shell commands.
+    pub fn with_gates(mut self, gates: Gates) -> Self {
+        self.gates = Some(gates);
+        self
+    }
+
+    /// Subscribes to the live event stream.
+    ///
+    /// Every record the runner emits is fanned out to current subscribers and
+    /// appended to the event log; the log, not the channel, is the durable
+    /// source of truth. A subscriber that falls more than 256 records behind
+    /// starts missing the oldest of them.
+    pub fn subscribe(&self) -> broadcast::Receiver<EventRecord> {
+        self.events.subscribe()
+    }
+
+    /// Returns a handle that cancels the run this runner drives next (or the
+    /// one in flight). A cancelled run stops at the next step boundary: the
+    /// driver emits [`Event::RunCancelled`], checkpoints the run as failed and
+    /// returns `ZfError::Run("cancelled")`.
+    ///
+    /// With the handle taken from a shared runner, call [`CancellationToken::cancel`]
+    /// on it to deliver the cancellation.
+    pub fn cancel_handle(&self) -> CancellationToken {
+        self.lock_cancel().clone()
+    }
+
+    fn lock_cancel(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
+        self.cancel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the cancellation token, returning the fresh one.
+    fn fresh_cancel_token(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.lock_cancel() = token.clone();
+        token
     }
 
     pub async fn run(&self, prompt: &str) -> Result<RunOutcome> {
@@ -57,7 +119,10 @@ impl Runner {
         self.checkpoint(&run_id, started_seq, CheckpointState::Created, &messages)
             .await?;
 
-        let content = self.drive(&run_id, &mut seq, &mut messages).await?;
+        let cancel = self.cancel_handle();
+        let content = self
+            .drive(&run_id, &mut seq, &mut messages, &cancel)
+            .await?;
         Ok(RunOutcome { run_id, content })
     }
 
@@ -66,7 +131,9 @@ impl Runner {
     /// A completed run returns its last assistant message without emitting any
     /// new events. Any other state resumes the main loop from the checkpointed
     /// messages: a `RunResumed { from_seq }` event is emitted first and event
-    /// sequence numbers continue from `checkpoint.seq + 1`.
+    /// sequence numbers continue from `checkpoint.seq + 1`. The continuation
+    /// gets a fresh cancellation token, so cancelling the earlier drive does
+    /// not cancel the resumed one.
     pub async fn resume(&self, run_id: &RunId) -> Result<RunOutcome> {
         let checkpoint = self
             .checkpoints
@@ -104,7 +171,8 @@ impl Runner {
         .await?;
 
         let mut messages = checkpoint.messages;
-        let content = self.drive(run_id, &mut seq, &mut messages).await?;
+        let cancel = self.fresh_cancel_token();
+        let content = self.drive(run_id, &mut seq, &mut messages, &cancel).await?;
         Ok(RunOutcome {
             run_id: run_id.clone(),
             content,
@@ -153,20 +221,49 @@ impl Runner {
         .await?;
 
         let mut messages = parent_checkpoint.messages;
-        let content = self.drive(&run_id, &mut seq, &mut messages).await?;
+        let cancel = self.fresh_cancel_token();
+        let content = self
+            .drive(&run_id, &mut seq, &mut messages, &cancel)
+            .await?;
         Ok(RunOutcome { run_id, content })
     }
 
-    /// Runs the model/tool loop until it completes or the step budget is spent.
+    /// Runs the model/tool loop until it completes, is cancelled at a step
+    /// boundary, or the step budget is spent.
     ///
-    /// Emits `RunCompleted`/`RunFailed` and writes the matching checkpoint.
+    /// Each step sends the whole conversation plus the registry's tool
+    /// definitions, then executes the requested calls through the gated
+    /// pipeline ([`Runner::authorize`]). The conversation keeps the wire
+    /// protocol intact: an assistant turn that requested calls carries them,
+    /// and each tool turn answers one call by id, so a real provider can
+    /// continue the thread.
+    ///
+    /// Emits `RunCompleted`/`RunFailed`/`RunCancelled` and writes the matching
+    /// checkpoint.
     async fn drive(
         &self,
         run_id: &RunId,
         seq: &mut u64,
         messages: &mut Vec<Message>,
+        cancel: &CancellationToken,
     ) -> Result<String> {
+        let tool_specs = self.tool_specs();
         for _step in 0..self.config.max_steps {
+            if cancel.is_cancelled() {
+                let cancelled_seq = self
+                    .emit(
+                        seq,
+                        run_id,
+                        Event::RunCancelled {
+                            run_id: run_id.clone(),
+                        },
+                    )
+                    .await?;
+                self.checkpoint(run_id, cancelled_seq, CheckpointState::Failed, messages)
+                    .await?;
+                return Err(ZfError::Run("cancelled".to_string()));
+            }
+
             self.emit(
                 seq,
                 run_id,
@@ -176,11 +273,8 @@ impl Runner {
             )
             .await?;
 
-            let response = match self
-                .model
-                .complete(CompletionRequest::new(messages.clone()))
-                .await
-            {
+            let request = CompletionRequest::new(messages.clone()).with_tools(tool_specs.clone());
+            let response = match self.model.complete(request).await {
                 Ok(response) => response,
                 Err(error) => {
                     let failed_seq = self
@@ -224,7 +318,10 @@ impl Runner {
                 return Ok(response.content);
             }
 
-            messages.push(Message::assistant(response.content.clone()));
+            messages.push(Message::assistant_with_tool_calls(
+                response.content.clone(),
+                response.tool_calls.clone(),
+            ));
             for call in response.tool_calls {
                 self.emit(
                     seq,
@@ -237,13 +334,7 @@ impl Runner {
                 )
                 .await?;
 
-                let (output, is_error) = match self.tools.get(&call.name) {
-                    Some(tool) => match tool.call(call.args.clone()).await {
-                        Ok(output) => (output, false),
-                        Err(error) => (error.to_string(), true),
-                    },
-                    None => (format!("unknown tool: {}", call.name), true),
-                };
+                let (output, is_error) = self.execute_call(run_id, &call).await;
 
                 self.emit(
                     seq,
@@ -255,7 +346,7 @@ impl Runner {
                     },
                 )
                 .await?;
-                messages.push(Message::tool(output));
+                messages.push(Message::tool_result(call.call_id, output, is_error));
             }
 
             self.checkpoint(run_id, *seq - 1, CheckpointState::ToolTurn, messages)
@@ -280,6 +371,140 @@ impl Runner {
         Err(error)
     }
 
+    /// The registry's tools as protocol definitions for the model.
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.tools
+            .names()
+            .into_iter()
+            .filter_map(|name| self.tools.get(name))
+            .map(|tool| ToolSpec {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters_schema(),
+            })
+            .collect()
+    }
+
+    /// Executes one requested call: an unknown tool fails, otherwise the call
+    /// must pass [`Runner::authorize`] before the tool itself runs.
+    async fn execute_call(&self, run_id: &RunId, call: &ToolCall) -> (String, bool) {
+        let Some(tool) = self.tools.get(&call.name) else {
+            return (format!("unknown tool: {}", call.name), true);
+        };
+        if let Err(reason) = self.authorize(run_id, &call.name, &call.args).await {
+            return (reason, true);
+        }
+        match tool.call(call.args.clone()).await {
+            Ok(output) => (output, false),
+            Err(error) => (error.to_string(), true),
+        }
+    }
+
+    /// Applies the gates to one call, in order: standing grants, tool policy,
+    /// shell prechecks and command policy, then approval.
+    ///
+    /// Each layer can only tighten the outcome: a `deny` anywhere refuses the
+    /// call, a `prompt` anywhere requires approval even when another layer
+    /// allows it. With no gates installed, the call is allowed. With gates
+    /// but no broker, an approval requirement fails closed.
+    async fn authorize(
+        &self,
+        run_id: &RunId,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> std::result::Result<(), String> {
+        let Some(gates) = &self.gates else {
+            return Ok(());
+        };
+
+        // Only the shell tool carries a command line; it is judged both as a
+        // tool and as a command. Rewriting the argv for execution is the
+        // shell tool's job (M6b); this pipeline judges and never spawns.
+        let command = if name == "shell" {
+            args.get("command").and_then(serde_json::Value::as_str)
+        } else {
+            None
+        };
+        let kind = match command {
+            Some(command) => ApprovalKind::ShellCommand {
+                command: command.to_string(),
+            },
+            None => ApprovalKind::ToolCall {
+                name: name.to_string(),
+                args: args.clone(),
+            },
+        };
+
+        // A standing grant from an approved request short-circuits the rest.
+        if let Some(grants) = &gates.grants {
+            let probe = ApprovalRequest::new(run_id.clone(), kind.clone(), "");
+            if grants.is_granted(&run_id.0, &probe) {
+                return Ok(());
+            }
+        }
+
+        let mut needs_approval: Option<String> = None;
+
+        if let Some(policy) = &gates.policy {
+            match policy.evaluate_tool(name).decision {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Prompt => {
+                    needs_approval = Some(format!("tool `{name}` requires approval"));
+                }
+                PolicyDecision::Deny => return Err("denied by policy".to_string()),
+            }
+        }
+
+        if let Some(command) = command {
+            let findings = zf_sandbox::precheck(command);
+            if zf_sandbox::blocks(&findings) {
+                let reasons: Vec<&str> = findings
+                    .iter()
+                    .filter(|finding| finding.level == zf_sandbox::Level::Block)
+                    .map(|finding| finding.reason.as_str())
+                    .collect();
+                return Err(format!(
+                    "denied by sandbox precheck: {}",
+                    reasons.join("; ")
+                ));
+            }
+
+            if let Some(policy) = &gates.policy {
+                match policy.evaluate_command_str(command).decision {
+                    PolicyDecision::Allow => {}
+                    PolicyDecision::Prompt => {
+                        needs_approval.get_or_insert_with(|| {
+                            format!("shell command `{command}` requires approval")
+                        });
+                    }
+                    PolicyDecision::Deny => return Err("denied by policy".to_string()),
+                }
+            }
+        }
+
+        let Some(reason) = needs_approval else {
+            return Ok(());
+        };
+
+        let Some(broker) = &gates.approval else {
+            return Err("approval required but no broker".to_string());
+        };
+        let request = ApprovalRequest::new(run_id.clone(), kind, reason);
+        match broker
+            .submit_with_timeout(request.clone(), gates.approval_timeout)
+            .await
+        {
+            ApprovalDecision::Approved => Ok(()),
+            ApprovalDecision::ApprovedForSession => {
+                if let Some(grants) = &gates.grants {
+                    grants.grant(&run_id.0, grant_pattern(&request));
+                }
+                Ok(())
+            }
+            ApprovalDecision::Denied { reason } => Err(reason),
+        }
+    }
+
     async fn emit(&self, seq: &mut u64, run_id: &RunId, event: Event) -> Result<u64> {
         let record_seq = *seq;
         let record = EventRecord {
@@ -289,6 +514,9 @@ impl Runner {
         };
         *seq += 1;
         self.event_log.append(run_id, &record).await?;
+        // A subscriber that fell behind is not a run failure: the durable log
+        // already holds the record.
+        let _ = self.events.send(record.clone());
         Ok(record_seq)
     }
 
@@ -307,6 +535,20 @@ impl Runner {
                 messages: messages.to_vec(),
             })
             .await
+    }
+}
+
+/// The standing grant an `ApprovedForSession` decision records.
+///
+/// A shell approval covers the command's whole whitespace-split argv, so the
+/// same command is not asked twice while a different one still is; a tool
+/// approval covers every call of that tool.
+fn grant_pattern(request: &ApprovalRequest) -> GrantPattern {
+    match &request.kind {
+        ApprovalKind::ShellCommand { command } => {
+            GrantPattern::CommandPrefix(command.split_whitespace().map(str::to_string).collect())
+        }
+        ApprovalKind::ToolCall { name, .. } => GrantPattern::ToolName(name.clone()),
     }
 }
 
