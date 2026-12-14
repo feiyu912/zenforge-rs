@@ -703,3 +703,115 @@ mod tests {
         assert_eq!(streamed["messages"], plain["messages"]);
     }
 }
+
+/// Drives one `complete_streamed` call against a local SSE server.
+#[cfg(test)]
+async fn stream_once(
+    body: &str,
+) -> (
+    Result<CompletionResponse>,
+    Vec<String>,
+    crate::provider::test_server::SseServer,
+) {
+    let server = crate::provider::test_server::SseServer::start(body).await;
+    let client = local_client(server.base_url());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let response = client
+        .complete_streamed(CompletionRequest::new(vec![Message::user("hi")]), Some(tx))
+        .await;
+
+    let mut deltas = Vec::new();
+    while let Ok(delta) = rx.try_recv() {
+        deltas.push(delta);
+    }
+    (response, deltas, server)
+}
+
+/// A client aimed at the loopback server that ignores environment proxies.
+#[cfg(test)]
+fn local_client(base_url: &str) -> OpenAiClient {
+    OpenAiClient {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build a proxy-free client"),
+        api_key: "sk-test".into(),
+        base_url: base_url.into(),
+        model: "gpt-test".into(),
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    const SSE: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\
+         \"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\
+         \"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\
+         \"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn deltas_arrive_in_order_and_assemble_into_the_response() {
+        let (response, deltas, server) = stream_once(SSE).await;
+        let response = response.expect("the stream must succeed");
+
+        assert_eq!(deltas, ["Hel", "lo"]);
+        assert_eq!(response.content, "Hello");
+        assert_eq!(response.tool_calls.len(), 2);
+        assert_eq!(response.tool_calls[0].call_id, "call_1");
+        assert_eq!(response.tool_calls[0].name, "read_file");
+        assert_eq!(
+            response.tool_calls[0].args,
+            serde_json::json!({"path": "a.txt"})
+        );
+        assert_eq!(response.tool_calls[1].call_id, "call_2");
+        assert_eq!(response.tool_calls[1].name, "echo");
+        assert_eq!(response.tool_calls[1].args, serde_json::json!({}));
+
+        let request = server.request().await;
+        assert!(request.starts_with("POST /chat/completions "));
+        assert!(request.contains("\"stream\":true"));
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_done_still_returns_what_arrived() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n\n";
+        let (response, deltas, _) = stream_once(body).await;
+        let response = response.expect("end of stream ends the call");
+
+        assert_eq!(deltas, ["tail"]);
+        assert_eq!(response.content, "tail");
+        assert!(response.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_frame_is_reported_as_a_model_error() {
+        let body = "data: {not json}\n\n";
+        let (response, deltas, _) = stream_once(body).await;
+
+        assert!(response.is_err());
+        assert!(deltas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_accumulated_arguments_are_reported_with_the_call_id() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\
+             \"function\":{\"name\":\"read_file\",\"arguments\":\"{oops\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (response, _, _) = stream_once(body).await;
+
+        let error = response.expect_err("broken arguments must fail");
+        assert!(error.to_string().contains("call_9"));
+    }
+}
