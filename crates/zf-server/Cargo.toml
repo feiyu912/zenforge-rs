@@ -17,6 +17,8 @@ zf-runtime = { path = "../zf-runtime" }
 zf-approval = { path = "../zf-approval" }
 zf-policy = { path = "../zf-policy" }
 zf-sandbox = { path = "../zf-sandbox" }
+zf-jobs = { path = "../zf-jobs" }
+zf-goals = { path = "../zf-goals" }
 axum = { version = "0.8.9", features = ["tokio"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
 tokio-stream = "0.1"
