@@ -143,7 +143,11 @@ fn fork_starts_new_run_in_its_own_session_directory() {
     let fork_lines: Vec<&str> = fork_events.lines().collect();
     assert_eq!(fork_lines.len(), 5);
     assert!(fork_lines[0].contains("\"type\":\"run_started\""));
-    assert!(fork_lines[1].contains("\"type\":\"run_resumed\""));
+    assert!(fork_lines[1].contains("\"type\":\"run_forked\""));
+    assert!(
+        fork_lines[1].contains(&parent_id),
+        "lineage must name the parent"
+    );
     assert!(fork_lines[4].contains("\"type\":\"run_completed\""));
 
     let parent_events =

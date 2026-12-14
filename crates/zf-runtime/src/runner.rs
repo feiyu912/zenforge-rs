@@ -159,13 +159,21 @@ impl Runner {
             });
         }
 
-        let mut seq = checkpoint.seq + 1;
+        // A crash between `event_log.append` and `checkpoints.save` can leave
+        // the log ahead of the checkpoint. Resume from the highest seq found in
+        // either source so replayed writes never collide or go backwards.
+        let log_max_seq = match self.event_log.read_all(run_id).await {
+            Ok(records) => records.iter().map(|record| record.seq).max(),
+            Err(_) => None,
+        };
+        let base_seq = log_max_seq.map_or(checkpoint.seq, |seq| seq.max(checkpoint.seq));
+        let mut seq = base_seq + 1;
         self.emit(
             &mut seq,
             run_id,
             Event::RunResumed {
                 run_id: run_id.clone(),
-                from_seq: checkpoint.seq,
+                from_seq: base_seq,
             },
         )
         .await?;
@@ -182,9 +190,9 @@ impl Runner {
     /// Starts a new run seeded with the parent's checkpointed messages.
     ///
     /// The new run gets a fresh [`RunId`], emits its own `RunStarted` (carrying
-    /// the parent's first user prompt, when there is one) followed by
-    /// `RunResumed { from_seq }`, and then drives the loop from the copied
-    /// conversation.
+    /// the parent's first user prompt, when there is one) followed by a
+    /// `RunForked` carrying the lineage (`parent_run_id`, `parent_seq`), and
+    /// then drives the loop from the copied conversation.
     pub async fn fork(&self, parent: &RunId) -> Result<RunOutcome> {
         let parent_checkpoint = self
             .checkpoints
@@ -213,9 +221,10 @@ impl Runner {
         self.emit(
             &mut seq,
             &run_id,
-            Event::RunResumed {
+            Event::RunForked {
                 run_id: run_id.clone(),
-                from_seq: parent_checkpoint.seq,
+                parent_run_id: parent.clone(),
+                parent_seq: parent_checkpoint.seq,
             },
         )
         .await?;
@@ -827,7 +836,7 @@ mod tests {
             types,
             vec![
                 "run_started",
-                "run_resumed",
+                "run_forked",
                 "model_request",
                 "model_response",
                 "run_completed"
@@ -848,12 +857,14 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         match &events[1].event {
-            Event::RunResumed {
-                run_id: resumed_id,
-                from_seq,
+            Event::RunForked {
+                run_id: forked_id,
+                parent_run_id,
+                parent_seq,
             } => {
-                assert_eq!(resumed_id, &outcome.run_id);
-                assert_eq!(*from_seq, 3);
+                assert_eq!(forked_id, &outcome.run_id);
+                assert_eq!(parent_run_id, &parent);
+                assert_eq!(*parent_seq, 3);
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -880,5 +891,67 @@ mod tests {
             checkpoints.load(&parent).await.unwrap().unwrap().state,
             CheckpointState::Completed
         );
+    }
+
+    #[tokio::test]
+    async fn resume_skips_past_a_log_that_is_ahead_of_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let run_id = RunId::new();
+
+        // Simulate a crash between event_log.append and checkpoints.save:
+        // the log is at seq 4 while the checkpoint only remembers seq 1.
+        for seq in 0..5u64 {
+            event_log
+                .append(
+                    &run_id,
+                    &EventRecord::new(
+                        seq,
+                        Event::ToolResult {
+                            call_id: "call-x".into(),
+                            output: "partial".into(),
+                            is_error: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        checkpoints
+            .save(&Checkpoint {
+                run_id: run_id.clone(),
+                seq: 1,
+                state: CheckpointState::ToolTurn,
+                messages: vec![Message::user("go")],
+            })
+            .await
+            .unwrap();
+
+        let model = Arc::new(FakeModel::new(vec![CompletionResponse::text("recovered")]));
+        let runner = Runner::new(
+            model,
+            ToolRegistry::new(),
+            event_log.clone(),
+            checkpoints,
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        );
+
+        let outcome = runner.resume(&run_id).await.unwrap();
+        assert_eq!(outcome.content, "recovered");
+
+        let events = event_log.read_all(&run_id).await.unwrap();
+        let resumed = events
+            .iter()
+            .find(|record| matches!(record.event, Event::RunResumed { .. }))
+            .expect("resume must emit RunResumed");
+        assert_eq!(resumed.seq, 5);
+        match &resumed.event {
+            Event::RunResumed { from_seq, .. } => assert_eq!(*from_seq, 4),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }
