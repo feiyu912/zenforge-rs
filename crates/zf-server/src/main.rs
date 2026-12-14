@@ -97,7 +97,7 @@ impl Args {
         let mut approve_auto = false;
         let mut no_sandbox = false;
         let mut skills = None;
-        let mut streaming = false;
+        let mut streaming = true;
         let mut mcp: Vec<Vec<String>> = Vec::new();
         let mut subagents = false;
         while let Some(arg) = args.next() {
@@ -142,6 +142,7 @@ impl Args {
                     ));
                 }
                 "--streaming" => streaming = true,
+                "--no-streaming" => streaming = false,
                 "--subagents" => subagents = true,
                 "--mcp" => {
                     // The command runs to the next `--` separator (swallowed)
@@ -510,9 +511,10 @@ mod tests {
         assert!(!args.no_sandbox);
         assert!(!args.approve_auto);
         assert!(args.skills.is_none());
-        assert!(!args.streaming);
+        assert!(args.streaming);
         assert!(args.mcp.is_empty());
         assert!(!args.subagents);
+        assert!(!parse(&["--no-streaming"]).unwrap().streaming);
     }
 
     #[test]

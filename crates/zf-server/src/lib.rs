@@ -54,7 +54,7 @@ pub use model_config::{
 };
 
 /// How often the SSE endpoint checks `events.jsonl` for newly appended bytes.
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const POLL_INTERVAL: Duration = Duration::from_millis(30);
 /// How long the SSE endpoint stays quiet before sending a comment keep-alive.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Buffer between the tailing task and the response body.
