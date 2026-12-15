@@ -85,6 +85,9 @@ struct Args {
     /// Whether every non-exempt request needs a paired device token, even
     /// from loopback.
     require_auth: bool,
+    /// Whether the desktop computer-use tools (`desktop_screenshot` /
+    /// `desktop_action`) are registered and the kill switch is armed.
+    computer_use: bool,
 }
 
 impl Args {
@@ -110,6 +113,7 @@ impl Args {
         let mut browser = false;
         let mut subagents = false;
         let mut require_auth = false;
+        let mut computer_use = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--addr" => {
@@ -156,6 +160,7 @@ impl Args {
                 "--subagents" => subagents = true,
                 "--browser" => browser = true,
                 "--require-auth" => require_auth = true,
+                "--computer-use" => computer_use = true,
                 "--mcp" => {
                     // The command runs to the next `--` separator (swallowed)
                     // or the end of the arguments; a leading `--` after
@@ -183,7 +188,7 @@ impl Args {
                     return Err(format!(
                         "unknown argument `{other}`\nusage: zf-server [--addr <host:port>] [--data-dir <path>] \
 [--provider fake|openai|anthropic|opencode] [--policy <file>] [--approve-auto] [--no-sandbox] \
-[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--browser] [--mcp [--] <cmd> [args...] [-- ...]]"
+[--skills <dir>] [--streaming] [--subagents] [--require-auth] [--browser] [--computer-use] [--mcp [--] <cmd> [args...] [-- ...]]"
                     ));
                 }
             }
@@ -205,6 +210,7 @@ impl Args {
             browser,
             subagents,
             require_auth,
+            computer_use,
         })
     }
 }
@@ -532,6 +538,24 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     );
     register_mcp_servers(&mut tools, &args.mcp, Some(Arc::clone(&artifacts))).await?;
 
+    // Desktop computer-use tools are strictly opt-in: only `--computer-use`
+    // registers them, and the shared controller backs the `/computer/*` kill
+    // switch so the operator can stop them mid-run.
+    let computer_use = Arc::new(zf_server::computer_use::ComputerUseController::new(
+        args.computer_use,
+    ));
+    if args.computer_use {
+        tools.register(Arc::new(
+            zf_server::computer_use::DesktopScreenshotTool::new(
+                Arc::clone(&computer_use),
+                Arc::clone(&artifacts),
+            ),
+        ));
+        tools.register(Arc::new(zf_server::computer_use::DesktopActionTool::new(
+            Arc::clone(&computer_use),
+        )));
+    }
+
     // Every tool call re-reads the live runtime config: deny_all/read_only
     // modes refuse restricted tools and shell runs under the current sandbox.
     tools = zf_server::runtime_config::wrap_registry(tools, runtime_config_manager.clone());
@@ -631,6 +655,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_web_config(web_config)
     .with_artifacts(artifacts)
     .with_bots(bots)
+    .with_computer_use(computer_use)
     .with_session_meta(session_meta)
     .with_devices(devices)
     .with_auth(args.require_auth)
@@ -656,7 +681,18 @@ mod tests {
         assert!(args.mcp.is_empty());
         assert!(!args.browser);
         assert!(!args.subagents);
+        assert!(!args.computer_use);
         assert!(!parse(&["--no-streaming"]).unwrap().streaming);
+    }
+
+    #[test]
+    fn computer_use_flag_parses() {
+        assert!(!parse(&[]).unwrap().computer_use);
+        assert!(parse(&["--computer-use"]).unwrap().computer_use);
+        // Stays alongside the other opt-in flags.
+        let args = parse(&["--computer-use", "--subagents"]).unwrap();
+        assert!(args.computer_use);
+        assert!(args.subagents);
     }
 
     #[test]
