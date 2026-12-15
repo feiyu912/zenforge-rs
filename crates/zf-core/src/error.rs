@@ -12,6 +12,8 @@ pub enum ZfError {
     Serde(#[from] serde_json::Error),
     #[error("run error: {0}")]
     Run(String),
+    #[error("runtime error: {0}")]
+    Runtime(String),
 }
 
 pub type Result<T> = std::result::Result<T, ZfError>;
