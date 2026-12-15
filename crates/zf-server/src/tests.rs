@@ -1493,6 +1493,13 @@ async fn get_runs_lists_persisted_session_after_run_completes() {
     assert_eq!(entry["status"], "completed");
     assert_eq!(entry["turn_count"], 1);
     assert!(entry["seq"].as_u64().unwrap() > 0);
+    let updated_at = entry["updated_at"]
+        .as_str()
+        .expect("updated_at must be an RFC3339 string");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(updated_at).is_ok(),
+        "updated_at must parse as RFC3339: {updated_at}"
+    );
 }
 
 #[tokio::test]

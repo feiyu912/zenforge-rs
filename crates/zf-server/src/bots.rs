@@ -651,29 +651,40 @@ pub fn trigger(
     let drive_bot_id = bot.id.clone();
     let drive_run = run_id.clone();
     let drive_activity = activity_id.clone();
-    let max_wall_time = bot.max_wall_time_secs.map(std::time::Duration::from_secs);
+    let budget = zf_core::RunBudget {
+        max_tokens: bot.max_tokens,
+        max_tool_calls: bot.max_tool_calls,
+        max_wall_time: bot.max_wall_time_secs.map(std::time::Duration::from_secs),
+    };
+    let namespace = bot.memory_namespace.clone();
+    let max_wall_time = budget.max_wall_time;
     tokio::spawn(async move {
         let _registration = registration;
-        let run = drive_state.runner.run_with_id(drive_run.clone(), &prompt);
-        let outcome = match max_wall_time {
-            Some(limit) => {
+        let outcome = crate::memory_tools::SCOPED_MEMORY_NAMESPACE
+            .scope(namespace, async {
+                let run = drive_state
+                    .runner
+                    .run_with_budget(drive_run.clone(), &prompt, budget);
                 tokio::pin!(run);
-                tokio::select! {
-                    outcome = &mut run => outcome,
-                    _ = tokio::time::sleep(limit) => {
-                        drive_state.runner.cancel_run(&drive_run);
-                        // Let the driver observe the cancel and release its
-                        // registration before another trigger may start.
-                        let _ = (&mut run).await;
-                        Err(zf_core::ZfError::Runtime(format!(
-                            "budget exceeded: wall time > limit {}s",
-                            limit.as_secs()
-                        )))
-                    }
+                // The runner's own wall-time enforcement aborts the drive and
+                // records a failed checkpoint; this select is a hard outer
+                // guard so an unchecked await can never outlive the limit.
+                match max_wall_time {
+                    Some(limit) => tokio::select! {
+                        outcome = &mut run => outcome,
+                        _ = tokio::time::sleep(limit + std::time::Duration::from_secs(1)) => {
+                            drive_state.runner.cancel_run(&drive_run);
+                            let _ = (&mut run).await;
+                            Err(zf_core::ZfError::Runtime(format!(
+                                "budget exceeded: wall time > limit {}s",
+                                limit.as_secs()
+                            )))
+                        }
+                    },
+                    None => (&mut run).await,
                 }
-            }
-            None => run.await,
-        };
+            })
+            .await;
 
         let mut in_flight = drive_supervisor
             .inner
@@ -1454,6 +1465,77 @@ mod tests {
         })
         .await
         .expect("activity should settle after the wall-time budget");
+        assert_eq!(activity.status, "failed", "{activity:?}");
+        assert!(
+            activity
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("budget exceeded")),
+            "{activity:?}"
+        );
+    }
+
+    struct UsageModel;
+
+    #[async_trait::async_trait]
+    impl ModelClient for UsageModel {
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> zf_core::Result<CompletionResponse> {
+            Ok(CompletionResponse::text("costly").with_usage(zf_core::TokenUsage::new(40, 10, 0)))
+        }
+    }
+
+    #[tokio::test]
+    async fn token_budget_marks_the_activity_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Runner::new(
+            Arc::new(UsageModel),
+            ToolRegistry::with_builtins(dir.path()).unwrap(),
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        );
+        let supervisor = BotSupervisor::open(dir.path()).unwrap();
+        let app = build_router(
+            AppState::new(Arc::new(runner), event_log).with_bots(Arc::new(supervisor.clone())),
+        );
+
+        let created = response_json(
+            app.clone()
+                .oneshot(post_json(
+                    "/bots",
+                    json!({ "name": "Penny", "max_tokens": 1 }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let response = app
+            .oneshot(post_json(&format!("/bots/{id}/trigger"), json!({})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let activity = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if let Some(entry) = supervisor.activity(Some(&id)).first()
+                    && entry.status != "running"
+                {
+                    return entry.clone();
+                }
+                tokio::time::sleep(POLL_STEP).await;
+            }
+        })
+        .await
+        .expect("activity should settle after the token budget");
         assert_eq!(activity.status, "failed", "{activity:?}");
         assert!(
             activity
