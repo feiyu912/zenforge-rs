@@ -128,6 +128,36 @@ interface ProfileDraft {
   model: string;
   api_key: string;
   api_key_set: boolean;
+  context_window: string;
+}
+
+const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+
+const CONTEXT_WINDOW_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '128K', value: 128_000 },
+  { label: '200K', value: 200_000 },
+  { label: '512K', value: 512_000 },
+  { label: '1M', value: 1_000_000 },
+  { label: '2M', value: 2_000_000 },
+];
+
+function contextWindowValue(draft: ProfileDraft): number {
+  const parsed = Number.parseInt(draft.context_window, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_CONTEXT_WINDOW;
+  return parsed;
+}
+
+/** Short badge label for a context window, e.g. `1M ctx`, `200K ctx`, `128K ctx`. */
+function contextWindowBadge(tokens?: number): string {
+  const value = tokens && tokens > 0 ? tokens : DEFAULT_CONTEXT_WINDOW;
+  if (value >= 1_000_000 && value % 1_000_000 === 0) {
+    return `${value / 1_000_000}M ctx`;
+  }
+  if (value >= 1_000) {
+    const k = value / 1_000;
+    return `${Number.isInteger(k) ? k : k.toFixed(1)}K ctx`;
+  }
+  return `${value} ctx`;
 }
 
 function fromProfile(profile: ModelProfile): ProfileDraft {
@@ -139,11 +169,13 @@ function fromProfile(profile: ModelProfile): ProfileDraft {
     model: profile.model ?? '',
     api_key: '',
     api_key_set: Boolean(profile.api_key_set),
+    context_window: String(profile.context_window ?? DEFAULT_CONTEXT_WINDOW),
   };
 }
 
 function fromConfigDocument(cfg: ModelConfig): ProfileDraft[] {
   if (!Array.isArray(cfg.profiles) || cfg.profiles.length === 0) return [];
+  const fallbackWindow = cfg.context_window ?? DEFAULT_CONTEXT_WINDOW;
   return cfg.profiles.map((raw, i) => {
     if (typeof raw === 'string') {
       return {
@@ -154,6 +186,7 @@ function fromConfigDocument(cfg: ModelConfig): ProfileDraft[] {
         model: raw,
         api_key: '',
         api_key_set: false,
+        context_window: String(fallbackWindow),
       };
     }
     const obj = raw as Partial<ModelProfile>;
@@ -166,6 +199,7 @@ function fromConfigDocument(cfg: ModelConfig): ProfileDraft[] {
       model: obj.model ?? '',
       api_key: '',
       api_key_set: Boolean(obj.api_key_set),
+      context_window: String(obj.context_window ?? fallbackWindow),
     };
   });
 }
@@ -180,6 +214,7 @@ function toProfileInput(draft: ProfileDraft): ModelProfileInput {
     provider: draft.provider,
     base_url: draft.base_url,
     model: draft.model,
+    context_window: contextWindowValue(draft),
   };
   if (draft.name.trim()) input.name = draft.name.trim();
   if (draft.api_key.trim()) input.api_key = draft.api_key.trim();
@@ -195,6 +230,7 @@ function seedDraftFromPreset(preset: ProviderPreset, nextId: string): ProfileDra
     model: preset.model,
     api_key: '',
     api_key_set: false,
+    context_window: String(DEFAULT_CONTEXT_WINDOW),
   };
 }
 
@@ -484,6 +520,7 @@ export function SettingsModal({
           model: '',
           api_key: '',
           api_key_set: false,
+          context_window: String(DEFAULT_CONTEXT_WINDOW),
         };
     setEditingId(null);
     setEditorDraft(draft);
@@ -495,7 +532,12 @@ export function SettingsModal({
 
   const openEditEditor = (profile: ProfileDraft) => {
     setEditingId(profile.id);
-    setEditorDraft(fromProfile(profile as ModelProfile));
+    setEditorDraft(
+      fromProfile({
+        ...profile,
+        context_window: contextWindowValue(profile),
+      }),
+    );
     setEditorTestResult(null);
     setEditorOpen(true);
     setError(null);
@@ -940,6 +982,20 @@ export function SettingsModal({
                                 {profile.provider}
                               </span>
                               <span
+                                title="Context window"
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  background: 'var(--surface-active)',
+                                  color: 'var(--text-secondary)',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {contextWindowBadge(contextWindowValue(profile))}
+                              </span>
+                              <span
                                 style={{
                                   fontSize: 10.5,
                                   padding: '1px 7px',
@@ -1255,6 +1311,73 @@ export function SettingsModal({
                                 : 'sk-…'
                             }
                           />
+                        </div>
+                        <div className="zf-field" style={{ gridColumn: '1 / -1' }}>
+                          <label>Context Window (tokens)</label>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <input
+                              type="number"
+                              min={4096}
+                              max={10000000}
+                              step={1000}
+                              value={editorDraft.context_window}
+                              onChange={(e) =>
+                                updateEditorDraft({ context_window: e.target.value })
+                              }
+                              placeholder={String(DEFAULT_CONTEXT_WINDOW)}
+                              style={{ flex: '1 1 140px', minWidth: 120 }}
+                            />
+                            {CONTEXT_WINDOW_PRESETS.map((preset) => {
+                              const active =
+                                contextWindowValue(editorDraft) === preset.value;
+                              return (
+                                <button
+                                  key={preset.value}
+                                  type="button"
+                                  onClick={() =>
+                                    updateEditorDraft({
+                                      context_window: String(preset.value),
+                                    })
+                                  }
+                                  style={{
+                                    padding: '4px 9px',
+                                    borderRadius: 999,
+                                    fontSize: 11.5,
+                                    fontWeight: active ? 650 : 500,
+                                    border: `1px solid ${
+                                      active ? 'var(--accent)' : 'var(--border-color)'
+                                    }`,
+                                    background: active
+                                      ? 'var(--accent-soft)'
+                                      : 'var(--canvas-bg)',
+                                    color: active
+                                      ? 'var(--accent)'
+                                      : 'var(--text-secondary)',
+                                    cursor: 'pointer',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {preset.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: 'var(--text-muted)',
+                              marginTop: 4,
+                            }}
+                          >
+                            Max context tokens sent to the model. Defaults to 1M (1,000,000).
+                          </div>
                         </div>
                       </div>
 

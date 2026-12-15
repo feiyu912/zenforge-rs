@@ -441,10 +441,6 @@ pub struct ContextBreakdown {
     pub percent: f64,
 }
 
-/// Default context window for OpenAI-compatible providers.
-const DEFAULT_CONTEXT_LIMIT: u64 = 128_000;
-/// Anthropic models ship a 200k token window.
-const ANTHROPIC_CONTEXT_LIMIT: u64 = 200_000;
 /// Fallback system-prompt estimate when a checkpoint carries no system message.
 const DEFAULT_SYSTEM_PROMPT_TOKENS: u64 = 350;
 /// Fallback tool-definition estimate when no registry specs are available.
@@ -455,15 +451,18 @@ const COMPACT_MODEL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest summary preview echoed back for the inline status line.
 const SUMMARY_PREVIEW_CHARS: usize = 240;
 
-/// The context window of the active model profile.
+/// The context window of the active model profile. Profiles default to 1M.
 fn context_limit(state: &AppState) -> u64 {
-    match state
-        .model_config
-        .as_ref()
-        .map(|manager| manager.snapshot().provider)
-    {
-        Some(ProviderKind::Anthropic) => ANTHROPIC_CONTEXT_LIMIT,
-        _ => DEFAULT_CONTEXT_LIMIT,
+    match state.model_config.as_ref() {
+        Some(manager) => {
+            let window = manager.snapshot().context_window;
+            if window == 0 {
+                crate::model_config::DEFAULT_CONTEXT_WINDOW
+            } else {
+                window
+            }
+        }
+        None => crate::model_config::DEFAULT_CONTEXT_WINDOW,
     }
 }
 

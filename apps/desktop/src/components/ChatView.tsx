@@ -1324,14 +1324,17 @@ function PillComposer({
               <ContextWindowPill
                 context={
                   context ?? {
-                    limit_tokens: 128000,
+                    limit_tokens: modelConfig?.context_window ?? 1_000_000,
                     system_prompt_tokens: 0,
                     system_tools_tokens: 0,
                     skills_tokens: 0,
                     skills_count: 0,
                     messages_tokens: liveState.totalTokens,
                     used_tokens: liveState.totalTokens,
-                    percent: Math.min(100, (liveState.totalTokens / 128000) * 100),
+                    percent: Math.min(
+                      100,
+                      (liveState.totalTokens / (modelConfig?.context_window ?? 1_000_000)) * 100,
+                    ),
                   }
                 }
                 activeRunId={activeRunId}

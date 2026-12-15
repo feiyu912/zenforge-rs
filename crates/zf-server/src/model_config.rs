@@ -52,6 +52,34 @@ pub const DEFAULT_PROFILE_ID: &str = "default";
 /// How long the connectivity probe waits for the provider to answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default model context window (1M tokens) when a profile does not set one.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
+/// Smallest context window accepted for a profile.
+const MIN_CONTEXT_WINDOW: u64 = 4_096;
+/// Largest context window accepted for a profile.
+const MAX_CONTEXT_WINDOW: u64 = 10_000_000;
+
+fn default_context_window() -> u64 {
+    DEFAULT_CONTEXT_WINDOW
+}
+
+/// Normalizes a requested context window: `None`/`0` keeps the current value
+/// (`fallback`), and non-zero values are clamped to the accepted range.
+fn resolve_context_window(requested: Option<u64>, fallback: u64) -> u64 {
+    match requested {
+        Some(0) | None => fallback_clamped(fallback),
+        Some(value) => value.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW),
+    }
+}
+
+fn fallback_clamped(value: u64) -> u64 {
+    if value == 0 {
+        DEFAULT_CONTEXT_WINDOW
+    } else {
+        value.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW)
+    }
+}
+
 /// Which wire protocol (and which provider) the active model speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -182,6 +210,8 @@ pub struct ModelConfig {
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
 }
 
 impl ModelConfig {
@@ -192,6 +222,7 @@ impl ModelConfig {
             base_url: String::new(),
             model: ProviderKind::Fake.default_model().to_string(),
             api_key: String::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
         }
     }
 
@@ -212,11 +243,13 @@ impl ModelConfig {
             Some(value) if !value.is_empty() => value.to_string(),
             _ => self.api_key.clone(),
         };
+        let context_window = resolve_context_window(request.context_window, self.context_window);
         Ok(ModelConfig {
             provider,
             base_url,
             model,
             api_key,
+            context_window,
         })
     }
 
@@ -288,6 +321,7 @@ struct ModelConfigMerge {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    context_window: Option<u64>,
 }
 
 /// One named, selectable provider configuration.
@@ -320,6 +354,7 @@ pub struct ModelConfigView {
     pub base_url: String,
     pub model: String,
     pub api_key_set: bool,
+    pub context_window: u64,
 }
 
 /// Key-free view of one stored profile.
@@ -332,6 +367,7 @@ pub struct ModelProfileView {
     pub model: String,
     pub api_key_set: bool,
     pub active: bool,
+    pub context_window: u64,
 }
 
 impl ModelProfile {
@@ -344,6 +380,7 @@ impl ModelProfile {
             model: self.config.model.clone(),
             api_key_set: !self.config.api_key.is_empty(),
             active,
+            context_window: self.config.context_window,
         }
     }
 }
@@ -358,6 +395,7 @@ pub struct ModelConfigDocument {
     /// Effort levels the active provider/model honours.
     pub supported_efforts: Vec<&'static str>,
     pub profiles: Vec<ModelProfileView>,
+    pub context_window: u64,
 }
 
 /// The persisted document shape: profiles, the active pointer, and the
@@ -438,6 +476,7 @@ impl StoredConfig {
                 base_url: config.base_url.clone(),
                 model: config.model.clone(),
                 api_key_set: !config.api_key.is_empty(),
+                context_window: config.context_window,
             },
             active_profile: id,
             reasoning_effort: self.reasoning_effort.as_str(),
@@ -447,6 +486,7 @@ impl StoredConfig {
                 .iter()
                 .map(|profile| profile.public(profile.id == self.active_profile))
                 .collect(),
+            context_window: config.context_window,
         }
     }
 }
@@ -555,7 +595,13 @@ impl ModelConfigManager {
             .clone();
 
         if let Some(profiles) = request.profiles {
-            next.profiles = profiles;
+            next.profiles = profiles
+                .into_iter()
+                .map(|mut profile| {
+                    profile.config.context_window = fallback_clamped(profile.config.context_window);
+                    profile
+                })
+                .collect();
             if let Some(id) = request
                 .active_profile
                 .as_deref()
@@ -614,6 +660,7 @@ impl ModelConfigManager {
                         base_url: request.base_url.clone(),
                         model: request.model.clone(),
                         api_key: request.api_key.clone(),
+                        context_window: request.context_window,
                     })?
                     .with_provider_fallback();
 
@@ -755,11 +802,13 @@ impl ModelConfigManager {
             })
             .or_else(|| stored.active().map(|profile| profile.config.clone()))
             .unwrap_or_else(ModelConfig::fake);
+        let base_context_window = base.context_window;
 
         let has_override = request.provider.is_some()
             || request.base_url.is_some()
             || request.model.is_some()
-            || request.api_key.is_some();
+            || request.api_key.is_some()
+            || request.context_window.is_some();
         if !has_override {
             return Ok(base.with_provider_fallback());
         }
@@ -771,6 +820,7 @@ impl ModelConfigManager {
             base_url: request.base_url.clone(),
             model: request.model.clone(),
             api_key: request.api_key.clone(),
+            context_window: request.context_window.or(Some(base_context_window)),
         };
         Ok(base.merged(&update)?.with_provider_fallback())
     }
@@ -820,6 +870,8 @@ pub struct ModelConfigUpdate {
     #[serde(default)]
     pub api_key: Option<String>,
     #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
     pub profiles: Option<Vec<ModelProfile>>,
     #[serde(default)]
     pub active_profile: Option<String>,
@@ -859,6 +911,8 @@ pub struct ModelProbeRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 /// `GET /config/model`: the active configuration, profiles, and reasoning
@@ -978,6 +1032,7 @@ mod tests {
                     base_url: "https://api.anthropic.com".into(),
                     model: "claude".into(),
                     api_key: "sk-secret".into(),
+                    context_window: DEFAULT_CONTEXT_WINDOW,
                 },
             }],
             active_profile: "p1".into(),
@@ -987,5 +1042,83 @@ mod tests {
         assert!(!json.contains("sk-secret"));
         assert!(json.contains("\"api_key_set\":true"));
         assert!(json.contains("\"reasoning_effort\":\"medium\""));
+        assert!(json.contains("\"context_window\":1000000"));
+    }
+
+    #[test]
+    fn legacy_documents_default_the_context_window_to_one_million() {
+        // A legacy stored profile without `context_window` parses with the 1M default.
+        let legacy = serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://example.invalid/v1",
+            "model": "gpt-x",
+            "api_key": "sk-legacy",
+        });
+        let stored = StoredConfig::parse(legacy.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            stored.profiles[0].config.context_window,
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(stored.document().context_window, DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn context_window_merges_and_clamps() {
+        let base = ModelConfig::fake();
+        assert_eq!(base.context_window, 1_000_000);
+
+        // `0` and `None` keep the existing value.
+        let kept = base
+            .merged(&ModelConfigMerge {
+                provider: "fake".into(),
+                base_url: None,
+                model: None,
+                api_key: None,
+                context_window: Some(0),
+            })
+            .unwrap();
+        assert_eq!(kept.context_window, 1_000_000);
+        let kept = base
+            .merged(&ModelConfigMerge {
+                provider: "fake".into(),
+                base_url: None,
+                model: None,
+                api_key: None,
+                context_window: None,
+            })
+            .unwrap();
+        assert_eq!(kept.context_window, 1_000_000);
+
+        // Explicit values persist, and out-of-range values are clamped.
+        let custom = base
+            .merged(&ModelConfigMerge {
+                provider: "fake".into(),
+                base_url: None,
+                model: None,
+                api_key: None,
+                context_window: Some(200_000),
+            })
+            .unwrap();
+        assert_eq!(custom.context_window, 200_000);
+        let too_small = base
+            .merged(&ModelConfigMerge {
+                provider: "fake".into(),
+                base_url: None,
+                model: None,
+                api_key: None,
+                context_window: Some(1),
+            })
+            .unwrap();
+        assert_eq!(too_small.context_window, MIN_CONTEXT_WINDOW);
+        let too_large = base
+            .merged(&ModelConfigMerge {
+                provider: "fake".into(),
+                base_url: None,
+                model: None,
+                api_key: None,
+                context_window: Some(99_000_000),
+            })
+            .unwrap();
+        assert_eq!(too_large.context_window, MAX_CONTEXT_WINDOW);
     }
 }
