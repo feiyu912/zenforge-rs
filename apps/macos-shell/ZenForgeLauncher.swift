@@ -1,5 +1,262 @@
 import Cocoa
 import WebKit
+import AVFoundation
+import Speech
+
+// MARK: - Native on-device voice input
+
+final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScriptMessageHandler {
+    private weak var webView: WKWebView?
+
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var recognizer: SFSpeechRecognizer?
+
+    private var taskGeneration = 0
+    private var isListening = false
+    private var lastLevelEmit = Date.distantPast
+    private var lastPartial: String = ""
+
+    private let localeLock = NSLock()
+    private var pendingLocale = "zh-CN"
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init()
+    }
+
+    // MARK: Messaging to WebView
+
+    private func emit(_ payload: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let escaped = json
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        let js = "window.__zfVoiceEvent && window.__zfVoiceEvent(\(escaped))"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func emitStatus(_ state: String) {
+        emit(["type": "status", "state": state])
+    }
+
+    private func emitError(_ message: String) {
+        emit(["type": "error", "message": message])
+    }
+
+    // MARK: WKScriptMessageHandler ({ action: "start" | "stop", locale?: string })
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+        switch action {
+        case "start":
+            let locale = (body["locale"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "zh-CN"
+            start(locale: locale)
+        case "stop":
+            stop()
+        default:
+            break
+        }
+    }
+
+    // MARK: Start / stop
+
+    func start(locale: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.beginStart(locale: locale)
+        }
+    }
+
+    private func beginStart(locale: String) {
+        if isListening { return }
+        localeLock.lock()
+        pendingLocale = locale
+        localeLock.unlock()
+
+        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch auth {
+                case .authorized:
+                    self.requestMicrophoneThenStart()
+                case .denied, .restricted:
+                    self.emitError("Speech recognition permission was denied. Enable it in System Settings > Privacy & Security > Speech Recognition.")
+                    self.emitStatus("idle")
+                case .notDetermined:
+                    self.emitError("Speech recognition permission is not determined yet.")
+                    self.emitStatus("idle")
+                @unknown default:
+                    self.emitError("Speech recognition is unavailable.")
+                    self.emitStatus("idle")
+                }
+            }
+        }
+    }
+
+    private func requestMicrophoneThenStart() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startRecognition()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if granted {
+                        self.startRecognition()
+                    } else {
+                        self.emitError("Microphone access was denied. Enable it in System Settings > Privacy & Security > Microphone.")
+                        self.emitStatus("idle")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            emitError("Microphone access was denied. Enable it in System Settings > Privacy & Security > Microphone.")
+            emitStatus("idle")
+        @unknown default:
+            emitError("Microphone is unavailable.")
+            emitStatus("idle")
+        }
+    }
+
+    private func startRecognition() {
+        guard !isListening else { return }
+
+        localeLock.lock()
+        let locale = pendingLocale
+        localeLock.unlock()
+
+        // Tear down any previous session first.
+        cleanupAudio()
+
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
+        guard let recognizer, recognizer.isAvailable else {
+            emitError("Speech recognizer is not available for locale \(locale).")
+            emitStatus("idle")
+            return
+        }
+        self.recognizer = recognizer
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        self.recognitionRequest = request
+
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.inputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            emitError("No microphone input device is available.")
+            emitStatus("idle")
+            return
+        }
+
+        let levelThrottle: TimeInterval = 1.0 / 15.0
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            request.append(buffer)
+
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+
+            var sum: Float = 0
+            for i in 0..<count {
+                let sample = channelData[i]
+                sum += sample * sample
+            }
+            let rms = sqrt(sum / Float(count))
+            // Speech RMS sits around 0.01..0.35; scale up and apply a mild curve for 0..1.
+            let scaled = min(1.0, rms * 6.0)
+            let curved = pow(Float(scaled), 0.6)
+
+            let now = Date()
+            guard now.timeIntervalSince(self.lastLevelEmit) >= levelThrottle else { return }
+            self.lastLevelEmit = now
+            self.emit(["type": "level", "level": Double(curved)])
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            cleanupAudio()
+            emitError("Failed to start audio engine: \(error.localizedDescription)")
+            emitStatus("idle")
+            return
+        }
+
+        taskGeneration += 1
+        let generation = taskGeneration
+        isListening = true
+        lastPartial = ""
+        emitStatus("listening")
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                // Ignore callbacks from superseded sessions.
+                guard generation == self.taskGeneration, self.isListening else { return }
+
+                if let result {
+                    let text = result.bestTranscription.formattedString
+                    if result.isFinal {
+                        self.emit(["type": "final", "text": text])
+                        self.stop()
+                    } else if text != self.lastPartial {
+                        self.lastPartial = text
+                        self.emit(["type": "partial", "text": text])
+                    }
+                }
+
+                if let error {
+                    let ns = error as NSError
+                    // Cancellation is an expected outcome of stop(); ignore it.
+                    let cancelled = ns.domain == "kAFAssistantErrorDomain" && ns.code == 216
+                    if !cancelled {
+                        self.emitError("Speech recognition failed: \(error.localizedDescription)")
+                    }
+                    self.stop()
+                }
+            }
+        }
+    }
+
+    func stop() {
+        DispatchQueue.main.async { [weak self] in
+            self?.stopInternal()
+        }
+    }
+
+    private func stopInternal() {
+        guard isListening || recognitionTask != nil || recognitionRequest != nil else {
+            return
+        }
+        isListening = false
+        taskGeneration += 1
+        cleanupAudio()
+        emitStatus("idle")
+    }
+
+    private func cleanupAudio() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
+}
 
 // MARK: - Server lifecycle
 
@@ -212,6 +469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var webView: WKWebView!
     private var server = ZfServerProcess()
     private var booted = false
+    private var voice: NativeVoiceController?
 
     // MARK: Lifecycle
 
@@ -257,6 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        voice?.stop()
         server.stop()
     }
 
@@ -299,6 +558,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.uiDelegate = self
         webView.allowsMagnification = false
         webView.autoresizingMask = [.width, .height]
+
+        let controller = NativeVoiceController(webView: webView)
+        voice = controller
+        config.userContentController.add(controller, name: "zfVoice")
 
         window.contentView?.addSubview(webView)
     }
