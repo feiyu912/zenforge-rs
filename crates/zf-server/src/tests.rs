@@ -2259,3 +2259,20 @@ fn webui_includes_the_websocket_mux_reconnect_and_fallback() {
         assert!(html.contains(needle), "webui missing `{needle}`");
     }
 }
+
+#[test]
+fn webui_includes_the_bots_drawer_tab() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "data-drawer=\"bots\"",
+        "data-tab=\"bots\"",
+        "/bots",
+        "Create Bot",
+        "Run Now",
+        "renderBots",
+        "/toggle",
+        "/activity",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+}
