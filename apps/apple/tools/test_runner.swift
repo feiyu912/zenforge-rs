@@ -99,6 +99,39 @@ struct ZenForgeKitRunner {
             try checkTrue("[artifact:file id=art_9] and [artifact:image id=art_7]".parseArtifactImages() == [ArtifactImageRef(id: "art_7", url: "/artifacts/art_7", mime: "image/*", bytes: 0)])
         }
 
+        register("decodesTeamRunRecord") {
+            let json = #"""
+            {"team_id":"team","created_at":"2026-12-15T10:00:00Z","status":"completed","total_tokens":1234,
+             "results":[{"task_id":"research","role":"researcher","status":"succeeded","summary":"found sources","error":null,"tokens_used":500,"duration_ms":1200}],
+             "board_messages":[{"id":1,"team_id":"team","from":"researcher","to":null,"kind":"result","body":"done","created_at":"2026-12-15T10:00:05Z"}]}
+            """#
+            let record = try JSONDecoder().decode(TeamRunRecord.self, from: Data(json.utf8))
+            try checkTrue(record.teamId == "team")
+            try checkTrue(record.status == "completed")
+            try checkTrue(record.totalTokens == 1234)
+            try checkTrue(record.results.count == 1)
+            try checkTrue(record.results[0].taskId == "research")
+            try checkTrue(record.results[0].status == "succeeded")
+            try checkTrue(record.results[0].tokensUsed == 500)
+            try checkTrue(record.results[0].durationMs == 1200)
+            try checkTrue(record.results[0].error == nil)
+            try checkTrue(record.boardMessages.count == 1)
+            try checkTrue(record.boardMessages[0].id == "1")
+            try checkTrue(record.boardMessages[0].from == "researcher")
+            try checkTrue(record.boardMessages[0].to == nil)
+            try checkTrue(record.boardMessages[0].kind == "result")
+            try checkTrue(record.error == nil)
+        }
+
+        register("decodesComputerStatus") {
+            let json = #"{"enabled":true,"killed":false,"browser_enabled":true,"platform":"macos"}"#
+            let status = try JSONDecoder().decode(ComputerStatus.self, from: Data(json.utf8))
+            try checkTrue(status.enabled)
+            try checkTrue(!status.killed)
+            try checkTrue(status.browserEnabled)
+            try checkTrue(status.platform == "macos")
+        }
+
         register("inMemoryTokenStoreRoundtrip") {
             let store = InMemoryTokenStore()
             try checkTrue(store.loadToken() == nil)

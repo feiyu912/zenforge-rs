@@ -30,5 +30,8 @@ struct ZenForgeMacApp: App {
         _ = try? await client.listRuns()
         _ = try? await client.listBots()
         _ = try? await client.listDevices()
+        _ = try? await client.listTeams()
+        _ = try? await client.listArtifacts()
+        _ = try? await client.fetchComputerStatus()
     }
 }

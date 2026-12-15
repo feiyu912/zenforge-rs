@@ -663,6 +663,261 @@ public struct JobRecord: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+// MARK: - Multi-agent Teams
+
+/// One unit of work in a team DAG (`POST /teams/run` task input).
+public struct TeamTaskSpecInput: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var role: String
+    public var prompt: String
+    public var dependsOn: [String]
+    public var writeIsolated: Bool
+
+    public init(
+        id: String,
+        role: String,
+        prompt: String,
+        dependsOn: [String] = [],
+        writeIsolated: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.prompt = prompt
+        self.dependsOn = dependsOn
+        self.writeIsolated = writeIsolated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, prompt
+        case dependsOn = "depends_on"
+        case writeIsolated = "write_isolated"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        role = try c.decode(String.self, forKey: .role)
+        prompt = try c.decode(String.self, forKey: .prompt)
+        dependsOn = try c.decodeIfPresent([String].self, forKey: .dependsOn) ?? []
+        writeIsolated = try c.decodeIfPresent(Bool.self, forKey: .writeIsolated) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(role, forKey: .role)
+        try c.encode(prompt, forKey: .prompt)
+        try c.encode(dependsOn, forKey: .dependsOn)
+        try c.encode(writeIsolated, forKey: .writeIsolated)
+    }
+}
+
+/// Outcome of one task in a team run.
+public struct TeamTaskResult: Codable, Hashable, Sendable, Identifiable {
+    public let taskId: String
+    public let role: String
+    public let status: String
+    public let summary: String
+    public let error: String?
+    public let tokensUsed: UInt64
+    public let durationMs: UInt64
+
+    public var id: String { taskId }
+
+    public init(
+        taskId: String,
+        role: String,
+        status: String,
+        summary: String = "",
+        error: String? = nil,
+        tokensUsed: UInt64 = 0,
+        durationMs: UInt64 = 0
+    ) {
+        self.taskId = taskId
+        self.role = role
+        self.status = status
+        self.summary = summary
+        self.error = error
+        self.tokensUsed = tokensUsed
+        self.durationMs = durationMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case role, status, summary, error
+        case tokensUsed = "tokens_used"
+        case durationMs = "duration_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decode(String.self, forKey: .taskId)
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        tokensUsed = try c.decodeIfPresent(UInt64.self, forKey: .tokensUsed) ?? 0
+        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs) ?? 0
+    }
+}
+
+/// One entry on a team's shared message board.
+public struct BoardMessage: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let teamId: String
+    public let from: String
+    public let to: String?
+    public let kind: String
+    public let body: String
+    public let createdAt: String
+
+    public init(
+        id: String,
+        teamId: String,
+        from: String,
+        to: String? = nil,
+        kind: String,
+        body: String,
+        createdAt: String
+    ) {
+        self.id = id
+        self.teamId = teamId
+        self.from = from
+        self.to = to
+        self.kind = kind
+        self.body = body
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case teamId = "team_id"
+        case from, to, kind, body
+        case createdAt = "created_at"
+    }
+
+    /// The board id is a monotonic integer on the server; accept either a
+    /// string or a number so the DTO survives both encodings.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let stringId = try? c.decode(String.self, forKey: .id) {
+            id = stringId
+        } else {
+            let numberId = try c.decode(UInt64.self, forKey: .id)
+            id = String(numberId)
+        }
+        teamId = try c.decodeIfPresent(String.self, forKey: .teamId) ?? ""
+        from = try c.decodeIfPresent(String.self, forKey: .from) ?? ""
+        if let recipient = try? c.decodeIfPresent(String.self, forKey: .to) {
+            to = recipient
+        } else {
+            to = nil
+        }
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(teamId, forKey: .teamId)
+        try c.encode(from, forKey: .from)
+        try c.encodeIfPresent(to, forKey: .to)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(body, forKey: .body)
+        try c.encode(createdAt, forKey: .createdAt)
+    }
+}
+
+/// Outcome of a whole team run (`POST /teams/run`, `GET /teams`).
+public struct TeamRunRecord: Codable, Hashable, Sendable, Identifiable {
+    public let teamId: String
+    public let createdAt: String
+    public let status: String
+    public let totalTokens: UInt64
+    public let results: [TeamTaskResult]
+    public let boardMessages: [BoardMessage]
+    public let error: String?
+
+    public var id: String { teamId }
+
+    public init(
+        teamId: String,
+        createdAt: String = "",
+        status: String = "",
+        totalTokens: UInt64 = 0,
+        results: [TeamTaskResult] = [],
+        boardMessages: [BoardMessage] = [],
+        error: String? = nil
+    ) {
+        self.teamId = teamId
+        self.createdAt = createdAt
+        self.status = status
+        self.totalTokens = totalTokens
+        self.results = results
+        self.boardMessages = boardMessages
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case teamId = "team_id"
+        case createdAt = "created_at"
+        case status
+        case totalTokens = "total_tokens"
+        case results
+        case boardMessages = "board_messages"
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        teamId = try c.decodeIfPresent(String.self, forKey: .teamId) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        totalTokens = try c.decodeIfPresent(UInt64.self, forKey: .totalTokens) ?? 0
+        results = try c.decodeIfPresent([TeamTaskResult].self, forKey: .results) ?? []
+        boardMessages = try c.decodeIfPresent([BoardMessage].self, forKey: .boardMessages) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - Computer use / desktop & browser control
+
+/// State reported by `GET /computer/status`.
+public struct ComputerStatus: Codable, Hashable, Sendable {
+    public let enabled: Bool
+    public let killed: Bool
+    public let browserEnabled: Bool
+    public let platform: String
+
+    public init(
+        enabled: Bool,
+        killed: Bool,
+        browserEnabled: Bool = false,
+        platform: String = ""
+    ) {
+        self.enabled = enabled
+        self.killed = killed
+        self.browserEnabled = browserEnabled
+        self.platform = platform
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, killed
+        case browserEnabled = "browser_enabled"
+        case platform
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        killed = try c.decodeIfPresent(Bool.self, forKey: .killed) ?? false
+        browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? false
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+    }
+}
+
 // MARK: - WebSocket frames
 
 /// Server-to-client frames on `/ws` (`zenforge-ws-mux/1`).

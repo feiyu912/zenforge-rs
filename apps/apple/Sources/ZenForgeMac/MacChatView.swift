@@ -24,6 +24,7 @@ struct MacChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             statusBar
+            ComputerControlBar()
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
