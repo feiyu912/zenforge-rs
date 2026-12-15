@@ -618,6 +618,11 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
     public let activeProfile: String
     public let reasoningEffort: String
     public let profiles: [ModelProfileView]
+    /// Reasoning efforts the server accepts for the active profile; servers
+    /// that predate the field get the full ladder.
+    public let supportedEfforts: [String]
+
+    public static let defaultSupportedEfforts = ["off", "auto", "low", "medium", "high", "xhigh", "max"]
 
     public init(
         provider: String,
@@ -626,7 +631,8 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         apiKeySet: Bool,
         activeProfile: String = "",
         reasoningEffort: String = "",
-        profiles: [ModelProfileView] = []
+        profiles: [ModelProfileView] = [],
+        supportedEfforts: [String] = ModelConfigView.defaultSupportedEfforts
     ) {
         self.provider = provider
         self.baseUrl = baseUrl
@@ -635,6 +641,7 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         self.activeProfile = activeProfile
         self.reasoningEffort = reasoningEffort
         self.profiles = profiles
+        self.supportedEfforts = supportedEfforts
     }
 
     enum CodingKeys: String, CodingKey {
@@ -645,6 +652,7 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         case activeProfile = "active_profile"
         case reasoningEffort = "reasoning_effort"
         case profiles
+        case supportedEfforts = "supported_efforts"
     }
 
     public init(from decoder: Decoder) throws {
@@ -656,6 +664,8 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         activeProfile = try c.decodeIfPresent(String.self, forKey: .activeProfile) ?? ""
         reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? "auto"
         profiles = try c.decodeIfPresent([ModelProfileView].self, forKey: .profiles) ?? []
+        let efforts = try c.decodeIfPresent([String].self, forKey: .supportedEfforts) ?? []
+        supportedEfforts = efforts.isEmpty ? Self.defaultSupportedEfforts : efforts
     }
 }
 
@@ -845,22 +855,130 @@ public struct WebProbeResult: Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Extensions (Skills & MCP)
+
+/// One installed agent skill (`SKILL.md` in the server's skills dir).
+public struct SkillItem: Codable, Hashable, Sendable, Identifiable {
+    public let name: String
+    public let description: String
+    public let path: String
+    public let source: String
+
+    public var id: String { name }
+
+    public init(name: String, description: String = "", path: String = "", source: String = "local") {
+        self.name = name
+        self.description = description
+        self.path = path
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, path, source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "local"
+    }
+}
+
+/// One registered stdio MCP server.
+public struct McpServerItem: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let command: String
+    public let args: [String]
+    public let enabled: Bool
+
+    public init(id: String, name: String, command: String, args: [String] = [], enabled: Bool = true) {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.args = args
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, command, args, enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        command = try c.decodeIfPresent(String.self, forKey: .command) ?? ""
+        args = try c.decodeIfPresent([String].self, forKey: .args) ?? []
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+}
+
+/// One-click stdio MCP server preset surfaced in the Extensions hub.
+public struct McpPreset: Hashable, Sendable, Identifiable {
+    public let name: String
+    public let command: String
+    public let args: [String]
+    public let summary: String
+
+    public var id: String { name }
+
+    public init(name: String, command: String, args: [String], summary: String) {
+        self.name = name
+        self.command = command
+        self.args = args
+        self.summary = summary
+    }
+
+    public static let builtIns: [McpPreset] = [
+        McpPreset(
+            name: "Playwright",
+            command: "npx",
+            args: ["-y", "@playwright/mcp", "--headless"],
+            summary: "Drive a headless browser: navigate, click, fill, screenshot."
+        ),
+        McpPreset(
+            name: "Context7",
+            command: "npx",
+            args: ["-y", "@upstash/context7-mcp"],
+            summary: "Pull up-to-date library documentation into the model's context."
+        ),
+        McpPreset(
+            name: "Filesystem",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+            summary: "Read and write files through the reference MCP filesystem server."
+        ),
+    ]
+}
+
 /// `GET/POST /config/runtime`: active workspace and safety modes.
 public struct RuntimeConfigView: Codable, Hashable, Sendable {
     public let workspaceRoot: String
     public let sandboxMode: String
     public let approvalMode: String
+    /// Current git branch of the active workspace, when it is a checkout.
+    public let gitBranch: String?
 
-    public init(workspaceRoot: String, sandboxMode: String, approvalMode: String) {
+    public init(
+        workspaceRoot: String,
+        sandboxMode: String,
+        approvalMode: String,
+        gitBranch: String? = nil
+    ) {
         self.workspaceRoot = workspaceRoot
         self.sandboxMode = sandboxMode
         self.approvalMode = approvalMode
+        self.gitBranch = gitBranch
     }
 
     enum CodingKeys: String, CodingKey {
         case workspaceRoot = "workspace_root"
         case sandboxMode = "sandbox_mode"
         case approvalMode = "approval_mode"
+        case gitBranch = "git_branch"
     }
 
     public init(from decoder: Decoder) throws {
@@ -868,6 +986,7 @@ public struct RuntimeConfigView: Codable, Hashable, Sendable {
         workspaceRoot = try c.decodeIfPresent(String.self, forKey: .workspaceRoot) ?? ""
         sandboxMode = try c.decodeIfPresent(String.self, forKey: .sandboxMode) ?? ""
         approvalMode = try c.decodeIfPresent(String.self, forKey: .approvalMode) ?? ""
+        gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
     }
 
     /// Short directory name shown in the sidebar (`/a/zenforge-rs` -> `zenforge-rs`).
