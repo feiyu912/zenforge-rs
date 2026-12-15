@@ -25,8 +25,11 @@ pub use bm25::{
 };
 pub use cache::{CACHE_FILE, FETCH_TTL, SEARCH_TTL, WebCache};
 pub use fetch::{
-    FetchOptions, JINA_READER_PREFIX, L2_MIN_CHARS, RawFetch, build_client, fetch_page, fetch_raw,
-    html_to_markdown, validate_redirect_target, validate_url, wrap_untrusted,
+    FetchOptions, JINA_READER_PREFIX, L2_MIN_CHARS, RawFetch, ValidatedTarget, build_client,
+    build_pinned_client, content_hash, fetch_page, fetch_raw, html_to_markdown,
+    resolve_validated_target, sha256_hex, utc_rfc3339_now, validate_and_resolve_url,
+    validate_pinned_addrs, validate_redirect_target, validate_redirect_target_resolved,
+    validate_url, wrap_untrusted,
 };
 pub use provider::{
     BingRssProvider, BraveProvider, DuckDuckGoProvider, ExaProvider, FetchProvider, FetchedPage,
@@ -37,5 +40,5 @@ pub use router::{DEFAULT_COOLDOWN, FallbackSearchRouter, RoutedSearch, normalize
 pub use tools::{
     BATCH_CONCURRENCY, BuildError, PER_DOMAIN_CONCURRENCY, WebBatchFetchTool, WebConfig,
     WebConfigUpdate, WebConfigView, WebFetchTool, WebFindTool, WebSearchTool, WebSettings,
-    WebToolContext, build_tools,
+    WebToolContext, build_tools, render_with_provenance,
 };
