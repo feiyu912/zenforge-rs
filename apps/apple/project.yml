@@ -1,0 +1,83 @@
+# XcodeGen spec for the native Apple apps.
+#
+#   brew install xcodegen          # or: mint run yonaskolb/XcodeGen
+#   cd apps/apple && xcodegen generate
+#   open ZenForge.xcodeproj
+#
+# The macOS app is also runnable without Xcode via `swift run ZenForgeMac`
+# (needs a full Xcode toolchain so the SwiftUI macro plugin is available).
+# Both apps link the local Swift package in this directory as `ZenForgeKit`,
+# so 100% of the networking, models, pairing and Keychain code is shared.
+
+name: ZenForge
+options:
+  bundleIdPrefix: com.zenforge.apple
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+packages:
+  ZenForgeKit:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  ZenForgeMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources/ZenForgeMac
+    dependencies:
+      - package: ZenForgeKit
+        product: ZenForgeKit
+      - package: ZenForgeKit
+        product: ZenForgeKitUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zenforge.apple.mac
+        PRODUCT_NAME: ZenForgeMac
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: ZenForge
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        INFOPLIST_KEY_NSHumanReadableCopyright: ""
+        # Talk to a local http://127.0.0.1 zf-server during development.
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        # Sandbox is off so the local socket + Keychain work out of the box.
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_STYLE: Automatic
+        # Set to your team for device builds: DEVELOPMENT_TEAM: ABCD123456
+
+  ZenForgeiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: iOS
+    dependencies:
+      - package: ZenForgeKit
+        product: ZenForgeKit
+      - package: ZenForgeKit
+        product: ZenForgeKitUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zenforge.apple.iphone
+        PRODUCT_NAME: ZenForge
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: ZenForge
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        TARGETED_DEVICE_FAMILY: "1"
+        # Reach the Mac's zf-server over LAN http:// while testing.
+        # Set DEVELOPMENT_TEAM for physical-device builds.
+        CODE_SIGN_STYLE: Automatic
