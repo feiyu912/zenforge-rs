@@ -67,7 +67,7 @@ log "Compiling ZenForge launcher (swiftc -O)"
 swiftc -O \
   apps/macos-shell/ZenForgeLauncher.swift \
   -o "$BUILD_TMP/ZenForge" \
-  -framework Cocoa -framework WebKit || die "Swift launcher compile failed"
+  -framework Cocoa -framework WebKit -framework AVFoundation -framework Speech || die "Swift launcher compile failed"
 
 # 4. Generate AppIcon.icns
 log "Generating AppIcon.icns"
@@ -133,6 +133,10 @@ cat > "$APP_CONTENTS/Info.plist" <<'PLIST'
   <string>ZenForge captures the screen so its desktop computer-use tools can see what you are working on.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>ZenForge sends Apple Events to automate applications when its desktop computer-use tools are enabled.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>ZenForge uses the microphone for on-device voice input.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>ZenForge transcribes your speech on-device so you can dictate prompts.</string>
 </dict>
 </plist>
 PLIST
