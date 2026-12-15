@@ -69,41 +69,47 @@ struct MarkdownTextView: View {
 }
 
 private struct ProseBlock: View {
+    @Environment(ThemeManager.self) private var themeManager
     let markdown: String
 
     var body: some View {
-        if let attributed = try? AttributedString(
-            markdown: markdown,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            Text(attributed)
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textPrimary)
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            Text(markdown)
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textPrimary)
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let p = themeManager.palette
+        return Group {
+            if let attributed = try? AttributedString(
+                markdown: markdown,
+                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            ) {
+                Text(attributed)
+                    .font(.system(size: 14))
+                    .foregroundStyle(p.textPrimary)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(markdown)
+                    .font(.system(size: 14))
+                    .foregroundStyle(p.textPrimary)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 }
 
 private struct CodeBlockCard: View {
+    @Environment(ThemeManager.self) private var themeManager
     let language: String
     let code: String
     @State private var copied = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(language.isEmpty ? "code" : language)
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(p.textSecondary)
                 Spacer()
                 Button {
                     copy()
@@ -114,26 +120,27 @@ private struct CodeBlockCard: View {
                         Text(copied ? "Copied" : "Copy")
                             .font(.system(size: 11.5))
                     }
-                    .foregroundStyle(copied ? Theme.accentBlue : Theme.textSecondary)
+                    .foregroundStyle(copied ? p.accentBlue : p.textSecondary)
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
             }
             .padding(.horizontal, 12)
             .frame(height: 32)
-            .background(Theme.surface)
+            .background(p.surface)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(p.textPrimary)
                     .textSelection(.enabled)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(Theme.codeBg)
+            .background(p.codeBg)
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .hairline(Theme.border, radius: 8)
+        .hairline(p.border, radius: 8)
     }
 
     private func copy() {

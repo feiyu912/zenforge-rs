@@ -5,17 +5,21 @@ import ZenForgeKitUI
 
 struct MacSettingsView: View {
     let client: ZenForgeClient
+
+    @Environment(ThemeManager.self) private var themeManager
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: String, CaseIterable, Identifiable {
-        case models, web, devices, server
+        case appearance, models, web, extensions, devices, server
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
+            case .appearance: return "Appearance"
             case .models: return "Models"
             case .web: return "Web Search"
+            case .extensions: return "Extensions"
             case .devices: return "Devices"
             case .server: return "Server"
             }
@@ -23,15 +27,17 @@ struct MacSettingsView: View {
 
         var systemImage: String {
             switch self {
+            case .appearance: return "paintpalette"
             case .models: return "sparkles"
             case .web: return "magnifyingglass"
+            case .extensions: return "puzzlepiece.extension"
             case .devices: return "iphone"
             case .server: return "server.rack"
             }
         }
     }
 
-    @State private var tab: Tab = .models
+    @State private var tab: Tab = .appearance
     @State private var serverURL = ServerSettings.resolvedURLString()
     @State private var pairing: PairingStartResponse?
     @State private var devices: [DeviceRecord] = []
@@ -62,7 +68,6 @@ struct MacSettingsView: View {
     @State private var webProbe: WebProbeResult?
     @State private var testingWeb = false
 
-    private let reasoningOptions = ["auto", "low", "medium", "high"]
     private let providerPresets: [(id: String, label: String, baseUrl: String, model: String)] = [
         ("opencode", "OpenCode Zen", "https://opencode.ai/zen/v1", "big-pickle"),
         ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
@@ -70,45 +75,54 @@ struct MacSettingsView: View {
         ("fake", "Fake (offline)", "", "fake"),
     ]
 
+    private var palette: Theme.Palette { themeManager.palette }
+
+    /// Efforts the active model accepts; falls back to the server default ladder.
+    private var supportedEfforts: [String] {
+        let list = client.modelConfigView?.supportedEfforts ?? modelConfig?.supportedEfforts ?? []
+        return list.isEmpty ? ModelConfigView.defaultSupportedEfforts : list
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Rectangle().fill(Theme.border).frame(height: 1)
-            tabBar
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-            Rectangle().fill(Theme.borderSubtle).frame(height: 1).padding(.top, 12)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    switch tab {
-                    case .models: modelsTab
-                    case .web: webTab
-                    case .devices: devicesTab
-                    case .server: serverTab
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle().fill(palette.border).frame(width: 1)
+            VStack(spacing: 0) {
+                header
+                Rectangle().fill(palette.borderSubtle).frame(height: 1)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        switch tab {
+                        case .appearance: appearanceTab
+                        case .models: modelsTab
+                        case .web: webTab
+                        case .extensions: extensionsTab
+                        case .devices: devicesTab
+                        case .server: serverTab
+                        }
                     }
+                    .padding(22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(20)
-            }
-
-            if let errorMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 11.5))
-                    Text(errorMessage)
-                        .font(.system(size: 11.5))
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
+                if let errorMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 11.5))
+                        Text(errorMessage)
+                            .font(.system(size: 11.5))
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Color(hex: 0xFF453A))
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .background(palette.surface)
                 }
-                .foregroundStyle(Color(hex: 0xFF453A))
-                .padding(.horizontal, 20)
-                .padding(.vertical, 8)
-                .background(Theme.surface)
             }
         }
-        .frame(width: 600, height: 660)
-        .background(Theme.sidebar)
-        .preferredColorScheme(.dark)
+        .frame(minWidth: 860, minHeight: 620)
+        .background(palette.canvas)
+        .preferredColorScheme(themeManager.theme.colorScheme)
         .task {
             await refreshDevices()
             await refreshModelConfig()
@@ -116,58 +130,161 @@ struct MacSettingsView: View {
         }
     }
 
-    // MARK: - Chrome
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Settings")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+
+            ForEach(Tab.allCases) { item in
+                let active = tab == item
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) { tab = item }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: item.systemImage)
+                            .font(.system(size: 12))
+                            .frame(width: 16)
+                        Text(item.title)
+                            .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(active ? palette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointingHandCursor()
+            }
+
+            Spacer(minLength: 0)
+            Text(client.baseURL.absoluteString)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(palette.textMuted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 10)
+        }
+        .padding(.top, 20)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 14)
+        .frame(width: 196, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(palette.sidebar)
+    }
+
+    // MARK: - Header
 
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Settings")
+                Text(tab.title)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(palette.textPrimary)
                 Text(client.baseURL.absoluteString)
                     .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(palette.textMuted)
                     .lineLimit(1)
             }
             Spacer()
             if let status {
                 Text(status)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(status.contains("Error") ? Color(hex: 0xFF453A) : Theme.textMuted)
+                    .foregroundStyle(status.contains("Error") ? Color(hex: 0xFF453A) : palette.textMuted)
                     .lineLimit(1)
             }
             Button("Done") { dismiss() }
                 .buttonStyle(ThemeSecondaryButton())
+                .pointingHandCursor()
                 .keyboardShortcut(.defaultAction)
         }
-        .padding(20)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .background(palette.sidebar.opacity(0.6))
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 2) {
-            ForEach(Tab.allCases) { item in
-                let active = tab == item
-                Button {
-                    withAnimation(.easeOut(duration: 0.15)) { tab = item }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.systemImage)
-                            .font(.system(size: 11.5))
-                        Text(item.title)
-                            .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                    }
-                    .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 30)
-                    .background(active ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(Rectangle())
+    // MARK: - Appearance tab
+
+    private var appearanceTab: some View {
+        section("Theme") {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                ForEach(AppTheme.allCases) { candidate in
+                    themeSwatchCard(candidate)
                 }
-                .buttonStyle(.plain)
+            }
+            Text("Switching a theme updates every window instantly and is remembered across launches.")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.textMuted)
+        }
+    }
+
+    private func themeSwatchCard(_ candidate: AppTheme) -> some View {
+        let active = themeManager.theme == candidate
+        let p = candidate.palette
+        return VStack(alignment: .leading, spacing: 10) {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(p.canvas)
+                .frame(height: 64)
+                .overlay(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(p.sidebar)
+                        .frame(width: 42)
+                }
+                .overlay(alignment: .bottomLeading) {
+                    HStack(spacing: 5) {
+                        Circle().fill(p.accentBlue).frame(width: 9, height: 9)
+                        Capsule().fill(p.accentFill).frame(width: 38, height: 9)
+                    }
+                    .padding(.leading, 10)
+                    .padding(.bottom, 10)
+                }
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(p.border, lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(candidate.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    if candidate == .warmSage {
+                        Text("Qoder")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(palette.accentBlue)
+                            .padding(.horizontal, 5)
+                            .frame(height: 16)
+                            .background(palette.accentBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                Text(candidate.subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(3)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
-        .hairline(Theme.border, radius: 10)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hairline(active ? palette.accentBlue : palette.border, radius: 12)
+        .overlay(alignment: .topTrailing) {
+            if active {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(palette.accentBlue)
+                    .padding(8)
+            }
+        }
+        .contentShape(Rectangle())
+        .pointingHandCursor()
+        .onTapGesture {
+            withAnimation(.easeOut(duration: 0.18)) { themeManager.select(candidate) }
+            status = "Theme: \(candidate.title)"
+        }
     }
 
     // MARK: - Models tab
@@ -184,7 +301,7 @@ struct MacSettingsView: View {
                 } else {
                     Text("No profiles configured yet. Add one below.")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(palette.textSecondary)
                 }
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -194,6 +311,7 @@ struct MacSettingsView: View {
                     Label(showAddProfile ? "Close" : "Add Profile", systemImage: showAddProfile ? "xmark" : "plus")
                 }
                 .buttonStyle(ThemeSecondaryButton())
+                .pointingHandCursor()
             }
 
             if showAddProfile {
@@ -201,28 +319,14 @@ struct MacSettingsView: View {
             }
 
             section("Reasoning Effort") {
-                HStack(spacing: 6) {
-                    ForEach(reasoningOptions, id: \.self) { option in
-                        let active = reasoningEffort == option
-                        Button {
-                            Task { await setReasoning(option) }
-                        } label: {
-                            Text(option.capitalized)
-                                .font(.system(size: 12, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
-                                .padding(.horizontal, 12)
-                                .frame(height: 28)
-                                .background(active ? Theme.surfaceHover : Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-                                .hairline(active ? Theme.accentBlue : Theme.border, radius: 8)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(supportedEfforts, id: \.self) { option in
+                        reasoningChip(option)
                     }
-                    Spacer(minLength: 0)
                 }
-                Text("First token budget hint forwarded to the provider. Sent with every request.")
+                Text("First token budget hint forwarded to the provider. Options follow the active profile.")
                     .font(.system(size: 11))
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(palette.textMuted)
             }
 
             section("Connectivity") {
@@ -233,6 +337,7 @@ struct MacSettingsView: View {
                         Label(testingModel ? "Testing…" : "Test Model", systemImage: "bolt")
                     }
                     .buttonStyle(ThemePrimaryButton())
+                    .pointingHandCursor()
                     .disabled(testingModel)
 
                     if let modelProbe {
@@ -253,6 +358,37 @@ struct MacSettingsView: View {
         }
     }
 
+    private func reasoningChip(_ option: String) -> some View {
+        let active = reasoningEffort == option
+        return Button {
+            Task { await setReasoning(option) }
+        } label: {
+            Text(effortLabel(option))
+                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background(active ? palette.surfaceHover : palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .hairline(active ? palette.accentBlue : palette.border, radius: 8)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+    }
+
+    private func effortLabel(_ option: String) -> String {
+        switch option.lowercased() {
+        case "off": return "Off"
+        case "auto": return "Auto"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "Extra High"
+        case "max": return "Max"
+        default: return option.capitalized
+        }
+    }
+
     private func profileRow(_ profile: ModelProfileView) -> some View {
         let active = profile.active || (modelConfig?.activeProfile == profile.id)
         let busy = busyProfileID == profile.id
@@ -262,40 +398,41 @@ struct MacSettingsView: View {
             HStack(spacing: 10) {
                 Image(systemName: active ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 13))
-                    .foregroundStyle(active ? Theme.accentBlue : Theme.textMuted)
+                    .foregroundStyle(active ? palette.accentBlue : palette.textMuted)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(profile.name)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(palette.textPrimary)
                         .lineLimit(1)
                     Text("\(profile.provider) · \(profile.model.isEmpty ? "default" : profile.model)")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if active {
                     Text("ACTIVE")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Theme.accentBlue)
+                        .foregroundStyle(palette.accentBlue)
                         .padding(.horizontal, 6)
                         .frame(height: 18)
-                        .background(Theme.accentBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                        .background(palette.accentBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
                 } else if busy {
                     ProgressView().controlSize(.small)
                 } else {
                     Text("Click to activate")
                         .font(.system(size: 11))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(palette.textMuted)
                 }
             }
             .padding(.horizontal, 10)
             .frame(height: 44)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 9))
-            .hairline(active ? Theme.accentBlue.opacity(0.6) : Theme.border, radius: 9)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 9))
+            .hairline(active ? palette.accentBlue.opacity(0.6) : palette.border, radius: 9)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
         .disabled(active || busy)
     }
 
@@ -312,14 +449,15 @@ struct MacSettingsView: View {
                         } label: {
                             Text(preset.label)
                                 .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
+                                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
                                 .padding(.horizontal, 10)
                                 .frame(height: 26)
-                                .background(active ? Theme.surfaceHover : Theme.surface, in: RoundedRectangle(cornerRadius: 7))
-                                .hairline(active ? Theme.accentBlue : Theme.border, radius: 7)
+                                .background(active ? palette.surfaceHover : palette.surface, in: RoundedRectangle(cornerRadius: 7))
+                                .hairline(active ? palette.accentBlue : palette.border, radius: 7)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                     }
                     Spacer(minLength: 0)
                 }
@@ -334,6 +472,7 @@ struct MacSettingsView: View {
                     Task { await saveProfile() }
                 }
                 .buttonStyle(ThemePrimaryButton())
+                .pointingHandCursor()
                 .disabled(newProvider != "fake" && (newModel.trimmingCharacters(in: .whitespaces).isEmpty))
             }
         }
@@ -374,12 +513,14 @@ struct MacSettingsView: View {
                     Task { await saveWeb() }
                 }
                 .buttonStyle(ThemePrimaryButton())
+                .pointingHandCursor()
                 Button {
                     Task { await testWeb() }
                 } label: {
                     Label(testingWeb ? "Testing…" : "Test Search", systemImage: "magnifyingglass")
                 }
                 .buttonStyle(ThemeSecondaryButton())
+                .pointingHandCursor()
                 .disabled(testingWeb)
                 if let webProbe {
                     if webProbe.ok {
@@ -400,6 +541,12 @@ struct MacSettingsView: View {
         }
     }
 
+    // MARK: - Extensions tab
+
+    private var extensionsTab: some View {
+        MacExtensionsView(client: client)
+    }
+
     // MARK: - Devices tab
 
     private var devicesTab: some View {
@@ -413,20 +560,20 @@ struct MacSettingsView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("6-digit code")
                                     .font(.system(size: 11.5))
-                                    .foregroundStyle(Theme.textMuted)
+                                    .foregroundStyle(palette.textMuted)
                                 Text(pairing.code)
                                     .font(.system(size: 34, weight: .bold, design: .monospaced))
                                     .tracking(5)
-                                    .foregroundStyle(Theme.textPrimary)
+                                    .foregroundStyle(palette.textPrimary)
                                     .textSelection(.enabled)
                             }
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("Pair URL")
                                     .font(.system(size: 11.5))
-                                    .foregroundStyle(Theme.textMuted)
+                                    .foregroundStyle(palette.textMuted)
                                 Text(url)
                                     .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(Theme.textSecondary)
+                                    .foregroundStyle(palette.textSecondary)
                                     .textSelection(.enabled)
                                     .lineLimit(3)
                                 Button {
@@ -436,12 +583,13 @@ struct MacSettingsView: View {
                                     Label("Copy Pair URL", systemImage: "doc.on.doc")
                                 }
                                 .buttonStyle(ThemeSecondaryButton())
+                                .pointingHandCursor()
                             }
                         }
                     }
                     Text("Scan this QR code with the ZenForge iPhone app, or enter the code and server URL manually. Expires \(pairing.expiresAt).")
                         .font(.system(size: 11))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(palette.textMuted)
                 }
 
                 Button {
@@ -450,36 +598,38 @@ struct MacSettingsView: View {
                     Label("Start Pairing", systemImage: "qrcode")
                 }
                 .buttonStyle(ThemePrimaryButton())
+                .pointingHandCursor()
             }
 
             section("Paired Devices") {
                 if devices.isEmpty {
                     Text("No devices paired yet.")
                         .font(.system(size: 13))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(palette.textSecondary)
                 } else {
                     VStack(spacing: 6) {
                         ForEach(devices) { device in
                             HStack {
                                 Image(systemName: "iphone")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(Theme.textSecondary)
+                                    .foregroundStyle(palette.textSecondary)
                                 Text(device.name.isEmpty ? "Unnamed device" : device.name)
                                     .font(.system(size: 13))
-                                    .foregroundStyle(Theme.textPrimary)
+                                    .foregroundStyle(palette.textPrimary)
                                 Spacer()
                                 Text(device.createdAt)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(Theme.textMuted)
+                                    .foregroundStyle(palette.textMuted)
                                 Button("Revoke") {
                                     Task { await revoke(device) }
                                 }
                                 .buttonStyle(ThemeSecondaryButton())
+                                .pointingHandCursor()
                             }
                             .padding(.horizontal, 10)
                             .frame(height: 38)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-                            .hairline(Theme.border, radius: 8)
+                            .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                            .hairline(palette.border, radius: 8)
                         }
                     }
                 }
@@ -499,10 +649,11 @@ struct MacSettingsView: View {
                     status = "Saved. Restart the app to reconnect."
                 }
                 .buttonStyle(ThemePrimaryButton())
+                .pointingHandCursor()
             }
             Text("The Mac app connects to your local `zf-server`. Changes apply on next launch.")
                 .font(.system(size: 11.5))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(palette.textMuted)
         }
     }
 
@@ -513,7 +664,7 @@ struct MacSettingsView: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .textCase(.uppercase)
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(palette.textMuted)
                 .tracking(0.4)
             content()
         }
@@ -523,32 +674,32 @@ struct MacSettingsView: View {
         TextField(placeholder, text: text)
             .textFieldStyle(.plain)
             .font(.system(size: 13))
-            .foregroundStyle(Theme.textPrimary)
+            .foregroundStyle(palette.textPrimary)
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-            .hairline(Theme.border, radius: 8)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
+            .hairline(palette.border, radius: 8)
     }
 
     private func settingsSecureField(_ placeholder: String, text: Binding<String>) -> some View {
         SecureField(placeholder, text: text)
             .textFieldStyle(.plain)
             .font(.system(size: 13))
-            .foregroundStyle(Theme.textPrimary)
+            .foregroundStyle(palette.textPrimary)
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-            .hairline(Theme.border, radius: 8)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
+            .hairline(palette.border, radius: 8)
     }
 
     private func settingsToggle(_ title: String, isOn: Binding<Bool>) -> some View {
         Toggle(isOn: isOn) {
             Text(title)
                 .font(.system(size: 12.5))
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundStyle(palette.textPrimary)
         }
         .toggleStyle(.switch)
-        .tint(Theme.accentBlue)
+        .tint(palette.accentBlue)
     }
 
     // MARK: - Helpers
