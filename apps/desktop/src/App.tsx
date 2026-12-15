@@ -75,6 +75,7 @@ export function App() {
   const [history, setHistory] = useState<HistoryEvent | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [liveState, setLiveState] = useState<LiveRunState>(() => emptyLiveState());
+  const [lastTokensPerSec, setLastTokensPerSec] = useState<number | null>(null);
   const [streamingRunId, setStreamingRunId] = useState<string | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
@@ -106,8 +107,19 @@ export function App() {
   const activeRunIdRef = useRef<string | null>(null);
   const lastSeqRef = useRef<number | null>(null);
   const finishingRef = useRef<boolean>(false);
+  const lastTokensPerSecRef = useRef<number | null>(null);
 
   activeRunIdRef.current = activeRunId;
+
+  // Remember the latest valid output speed so it stays visible in the composer
+  // toolbar after the turn finishes (until the conversation changes).
+  useEffect(() => {
+    const speed = liveState.tokensPerSec;
+    if (speed != null && Number.isFinite(speed) && speed > 0) {
+      lastTokensPerSecRef.current = speed;
+      setLastTokensPerSec(speed);
+    }
+  }, [liveState.tokensPerSec]);
 
   const setTheme = useCallback((next: ThemeId) => {
     setThemeState(next);
@@ -209,7 +221,10 @@ export function App() {
               lastSeqRef.current = nextHistory.last_seq;
             }
           }
-          setLiveState(emptyLiveState(runId));
+          setLiveState((prev) => ({
+            ...emptyLiveState(runId),
+            tokensPerSec: prev.tokensPerSec ?? lastTokensPerSecRef.current,
+          }));
           setStreamingRunId(null);
           wsRef.current?.unsubscribeRun();
         }
@@ -298,6 +313,10 @@ export function App() {
       setMobileDrawerOpen(false);
       if (id === activeRunIdRef.current && history) return;
       wsRef.current?.unsubscribeRun();
+      if (id !== activeRunIdRef.current) {
+        lastTokensPerSecRef.current = null;
+        setLastTokensPerSec(null);
+      }
       setActiveRunId(id);
       setStreamingRunId(null);
       setLiveState(emptyLiveState(id));
@@ -327,6 +346,8 @@ export function App() {
     setSection('chat');
     setActiveRunId(null);
     setHistory(null);
+    lastTokensPerSecRef.current = null;
+    setLastTokensPerSec(null);
     setLiveState(emptyLiveState());
     setStreamingRunId(null);
     lastSeqRef.current = null;
@@ -353,6 +374,7 @@ export function App() {
         inputTokens: prev.inputTokens,
         outputTokens: prev.outputTokens,
         totalTokens: prev.totalTokens,
+        tokensPerSec: currentId ? lastTokensPerSecRef.current : null,
       }));
 
       try {
@@ -393,7 +415,7 @@ export function App() {
             messages: [{ role: 'user', content: trimmed }],
             turns: [{ user: trimmed, steps: [], answer: '' }],
           });
-          setLiveState({ ...emptyLiveState(newId), runId: newId, isStreaming: true, isThinking: true });
+          setLiveState({ ...emptyLiveState(newId), runId: newId, isStreaming: true, isThinking: true, tokensPerSec: null });
           setStreamingRunId(newId);
           wsRef.current?.subscribeRun(newId);
           void refreshRuns();
@@ -672,6 +694,7 @@ export function App() {
           history={history}
           historyLoading={historyLoading}
           liveState={liveState}
+          lastTokensPerSec={lastTokensPerSec}
           isStreaming={isStreaming}
           onSubmit={(prompt) => void handleSubmit(prompt)}
           onStop={handleStop}
