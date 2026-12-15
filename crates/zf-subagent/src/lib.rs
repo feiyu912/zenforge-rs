@@ -36,4 +36,4 @@ pub use team::{
 };
 pub use team_tool::{TEAM_RUN_TOOL_NAME, TeamRunTool};
 pub use types::{SubagentResult, SubagentSpec, SubagentTask};
-pub use worktree::{WorktreeLease, WorktreeManager};
+pub use worktree::{WorktreeLease, WorktreeManager, detect_repo_root, short_id};
