@@ -1072,6 +1072,23 @@ async fn root_serves_the_embedded_console() {
     }
 }
 
+#[tokio::test]
+async fn console_wires_pwa_manifest_device_token_and_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app.oneshot(get_request("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_text(response).await;
+    for needle in [
+        "/manifest.webmanifest",
+        "zf_device_token",
+        "Pair Mobile Device",
+    ] {
+        assert!(body.contains(needle), "console missing `{needle}`");
+    }
+}
+
 // ---- runtime model provider configuration --------------------------------
 
 use crate::{ModelConfig, ModelConfigManager, ProviderKind};
