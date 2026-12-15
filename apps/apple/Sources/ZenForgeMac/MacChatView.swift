@@ -52,7 +52,7 @@ struct MacChatView: View {
                     }
                 }
                 .onChange(of: threadKey) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
@@ -93,19 +93,11 @@ struct MacChatView: View {
     private func turnRail(proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 9) {
             ForEach(Array(userTurnIndices.enumerated()), id: \.element) { _, index in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                TurnRailDot {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                         proxy.scrollTo("turn-\(index)", anchor: .top)
                     }
-                } label: {
-                    Circle()
-                        .fill(Theme.textMuted)
-                        .frame(width: 5, height: 5)
-                        .frame(width: 14, height: 14)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help("Jump to turn")
             }
         }
         .padding(.leading, 10)
@@ -155,15 +147,18 @@ struct MacChatView: View {
                             artifactURL: { client.artifactURL(id: $0) }
                         )
                     }
+                    .turnEntrance()
                 } else if message.role == "user" {
                     UserMessageRow(content: message.content)
                         .id("turn-\(index)")
+                        .turnEntrance()
                 } else {
                     AssistantBlock(
                         content: message.content,
                         artifacts: parseArtifactImages(from: message.content),
                         artifactURL: { client.artifactURL(id: $0) }
                     )
+                    .turnEntrance()
                 }
             }
 
@@ -194,6 +189,12 @@ struct MacChatView: View {
 
     private var composer: some View {
         VStack(spacing: 0) {
+            ComposerAmbientBackdrop(isStreaming: isStreaming)
+                .frame(height: 220)
+                .padding(.bottom, -220)
+                .mask(ambientMask)
+                .animation(.easeInOut(duration: 0.35), value: isStreaming)
+
             VStack(spacing: 0) {
                 TextEditor(text: $chatModel.draft)
                     .font(.system(size: 14))
@@ -237,6 +238,21 @@ struct MacChatView: View {
             .padding(.top, 8)
             .padding(.bottom, 18)
         }
+    }
+
+    private var ambientMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .white, location: 0.16),
+                .init(color: .white, location: 0.58),
+                .init(color: .clear, location: 1.0),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .modifier(SideEdgeFade())
+        .allowsHitTesting(false)
     }
 
     private var composerActions: some View {
@@ -368,6 +384,71 @@ struct MacChatView: View {
         } catch {
             errorMessage = "Cancel failed: \(error.localizedDescription)"
         }
+    }
+}
+
+// MARK: - Ambient mask helper
+
+/// Fades left/right edges of the composer ambiance into the canvas.
+private struct SideEdgeFade: ViewModifier {
+    func body(content: Content) -> some View {
+        content.mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .white, location: 0.05),
+                    .init(color: .white, location: 0.95),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
+    }
+}
+
+// MARK: - Turn entrance
+
+private struct TurnEntrance: ViewModifier {
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(appeared ? 1 : 0)
+            .offset(y: appeared ? 0 : 6)
+            .onAppear {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    appeared = true
+                }
+            }
+    }
+}
+
+private extension View {
+    func turnEntrance() -> some View {
+        modifier(TurnEntrance())
+    }
+}
+
+// MARK: - Turn jump rail dot
+
+private struct TurnRailDot: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Circle()
+                .fill(hovering ? Theme.textSecondary : Theme.textMuted)
+                .frame(width: 5, height: 5)
+                .scaleEffect(hovering ? 1.35 : 1)
+                .frame(width: 14, height: 14)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: hovering)
+        .help("Jump to turn")
     }
 }
 
