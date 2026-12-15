@@ -464,6 +464,18 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     background: var(--surface-2); border: 1px solid var(--border-strong);
   }
   .pair-url { font-family: var(--mono); font-size: 12px; color: var(--accent); word-break: break-all; }
+  /* QR pairing card: white-framed scannable code beside the code/link. */
+  .pair-grid { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .pair-qr {
+    background: #ffffff; border-radius: 12px; padding: 10px; line-height: 0;
+    box-shadow: 0 0 0 1px var(--border-strong), 0 6px 18px rgba(0, 0, 0, 0.35);
+    flex: 0 0 auto;
+  }
+  .pair-qr svg { display: block; width: 196px; height: 196px; }
+  .pair-side { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .pair-host-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pair-host-row input { flex: 1 1 160px; min-width: 0; }
+  .pair-host-row .suffix { font-family: var(--mono); font-size: 12px; color: var(--text-2); white-space: nowrap; }
   .device-card {
     border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px;
     background: var(--surface); display: flex; align-items: center;
@@ -889,9 +901,19 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <button class="btn primary" id="pairStart">Pair Mobile Device</button>
       </div>
       <div id="pairResult" style="display:none" class="stack">
-        <div class="pair-code" id="pairCode">------</div>
-        <div class="muted" id="pairExpiry"></div>
-        <div class="hint">Open this link on your phone (or scan it into the mobile browser) to finish pairing:</div>
+        <div class="pair-grid">
+          <div class="pair-qr" id="pairQr"></div>
+          <div class="pair-side">
+            <div class="pair-code" id="pairCode">------</div>
+            <div class="muted" id="pairExpiry"></div>
+            <label class="hint" for="pairHost">Host / IP reachable from your phone:</label>
+            <div class="pair-host-row">
+              <input class="field" id="pairHost" placeholder="192.168.x.x" autocomplete="off" spellcheck="false" />
+              <span class="suffix" id="pairSuffix">:8787</span>
+            </div>
+            <div class="hint">用 iPhone 版 ZenForge App 扫码（或直接用手机相机扫码打开 PWA），注意需用 <code>--addr 0.0.0.0:8787</code> 监听局域网/Tailscale</div>
+          </div>
+        </div>
         <div class="stack" style="flex-direction:row;align-items:center;gap:8px">
           <span class="pair-url" id="pairUrl"></span>
           <button class="btn" id="pairCopy">Copy</button>
@@ -2583,27 +2605,71 @@ async function revokeDevice(id) {
   }
 }
 
+let pairCodeValue = '';
+let pairPortValue = '8787';
+let pairDefaultHost = '';
+let pairQrTimer = 0;
+
+// Normalizes a host[:port] the operator typed into an `authority`, adding
+// the server's port when none was given.
+function pairAuthority(raw) {
+  const host = (raw || '').trim();
+  if (!host) return '';
+  if (host.startsWith('[')) {
+    return host.includes(']:') ? host : `${host}:${pairPortValue}`;
+  }
+  return host.includes(':') ? host : `${host}:${pairPortValue}`;
+}
+
+// Rebuilds the pair link from the editable host field and the active code,
+// then refreshes the QR card (debounced) when the host differs from default.
+function applyPairHost() {
+  const raw = ($('pairHost').value || '').trim();
+  const authority = pairAuthority(raw);
+  const hasPort = raw.includes(':') && !(raw.startsWith('[') && !raw.includes(']:'));
+  $('pairSuffix').textContent = hasPort ? '' : `:${pairPortValue}`;
+  const url = authority ? `http://${authority}/#pair=${pairCodeValue}` : '';
+  $('pairUrl').textContent = url;
+  if (!url) return;
+  clearTimeout(pairQrTimer);
+  pairQrTimer = setTimeout(async () => {
+    try {
+      const qr = await api('/pairing/qr', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      if (qr.qr_svg && $('pairUrl').textContent === url) $('pairQr').innerHTML = qr.qr_svg;
+    } catch {}
+  }, 180);
+}
+
 async function startPairing() {
   $('cfgStatus').textContent = 'Starting pairing...';
   try {
     const res = await api('/pairing/start', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
-    const url = location.origin + (res.pair_path || `/#pair=${res.code}`);
+    pairCodeValue = res.code || '';
+    const origin = new URL(location.origin);
+    pairPortValue = origin.port || (origin.protocol === 'https:' ? '443' : '80');
+    pairDefaultHost = res.lan_ip || origin.hostname;
+    $('pairHost').value = pairDefaultHost;
+    $('pairQr').innerHTML = res.qr_svg || '';
     $('pairResult').style.display = '';
     $('pairCode').textContent = res.code || '------';
-    $('pairUrl').textContent = url;
+    applyPairHost();
     if (res.expires_at) {
       const when = new Date(res.expires_at);
       $('pairExpiry').textContent = `Expires at ${isNaN(when.getTime()) ? res.expires_at : when.toLocaleTimeString()}`;
     } else {
       $('pairExpiry').textContent = '';
     }
-    $('cfgStatus').textContent = 'Pairing code ready — open the link on your phone';
+    $('cfgStatus').textContent = 'Pairing code ready — scan the QR or open the link on your phone';
   } catch (e) {
     $('cfgStatus').textContent = `Error: ${e.message}`;
   }
 }
+$('pairHost').addEventListener('input', applyPairHost);
 
 function showPairToast(msg, isErr) {
   const el = $('pairToast');
