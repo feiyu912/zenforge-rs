@@ -2229,6 +2229,37 @@ fn webui_includes_the_web_search_settings_tab() {
 }
 
 #[test]
+fn webui_renders_artifact_image_markers_inline() {
+    let html = webui::INDEX_HTML;
+    for needle in [
+        "function renderArtifactRef",
+        "[artifact:(image|file)",
+        "class=\"artifact-img\"",
+        "loading=\"lazy\"",
+        "?token=${encodeURIComponent(token)}",
+        "/artifacts/${id}",
+        ".artifact-img",
+    ] {
+        assert!(html.contains(needle), "webui missing `{needle}`");
+    }
+    let renderer = html
+        .split("function renderArtifactRef")
+        .nth(1)
+        .expect("renderArtifactRef is defined")
+        .split("function renderMarkdown")
+        .next()
+        .unwrap();
+    assert!(
+        renderer.contains("<img class=\"artifact-img\""),
+        "artifact markers must render an inline image preview"
+    );
+    assert!(
+        renderer.contains("deviceToken()"),
+        "image URLs must carry the device token when paired"
+    );
+}
+
+#[test]
 fn webui_includes_the_websocket_mux_wiring() {
     let html = webui::INDEX_HTML;
     for needle in [

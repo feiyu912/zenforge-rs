@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+use crate::artifacts::{ArtifactSink, ContentBlock, render_block};
 use crate::jsonrpc::{Notification, Request, RequestId, Response};
 use crate::transport::Transport;
 use crate::{McpError, Result};
@@ -70,28 +71,22 @@ struct ListToolsResult {
 #[derive(Debug, Deserialize)]
 struct CallToolResult {
     #[serde(default)]
-    content: Vec<ContentItem>,
+    content: Vec<Value>,
     #[serde(default, rename = "isError")]
     is_error: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ContentItem {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: Option<String>,
 }
 
 /// A connected MCP client over a single transport.
 ///
 /// Construct it with [`McpClient::connect`], which performs the MCP
 /// initialization handshake. Request ids are allocated monotonically starting
-/// at 1.
+/// at 1. An optional [`ArtifactSink`] persists binary content blocks returned
+/// by tools; without one they are replaced by an omission notice.
 pub struct McpClient {
     transport: Arc<dyn Transport>,
     next_id: AtomicI64,
     handshake: InitializeResult,
+    artifact_sink: Option<Arc<dyn ArtifactSink>>,
 }
 
 impl McpClient {
@@ -133,7 +128,14 @@ impl McpClient {
             transport,
             next_id,
             handshake,
+            artifact_sink: None,
         })
+    }
+
+    /// Attaches the sink that persists image/resource content blocks.
+    pub fn with_artifact_sink(mut self, sink: Arc<dyn ArtifactSink>) -> Self {
+        self.artifact_sink = Some(sink);
+        self
     }
 
     /// The server identity it reported during `initialize`.
@@ -155,21 +157,25 @@ impl McpClient {
 
     /// Calls `name` with `arguments` (`tools/call`) and returns its text.
     ///
-    /// All `content` items of type `text` are concatenated in order. A result
-    /// flagged `isError: true` becomes [`McpError::Tool`] carrying that same
-    /// text, so the model can see the failure message.
+    /// Text content items are concatenated in order. Image and resource
+    /// blocks are base64-decoded, persisted through the client's
+    /// [`ArtifactSink`] when one is attached, and represented by a compact
+    /// reference line instead of raw bytes (`[artifact:image id=... url=...]`);
+    /// without a sink they become `[image omitted: ...]` notices. A result
+    /// flagged `isError: true` becomes [`McpError::Tool`] carrying the text
+    /// content, so the model can see the failure message.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<String> {
         let params = json!({ "name": name, "arguments": arguments });
         let result =
             Self::exchange(&self.transport, &self.next_id, "tools/call", Some(params)).await?;
         let parsed: CallToolResult = serde_json::from_value(result)?;
 
-        let text = parsed
+        let text: String = parsed
             .content
             .iter()
-            .filter(|item| item.kind == "text")
-            .filter_map(|item| item.text.as_deref())
-            .collect::<String>();
+            .filter_map(ContentBlock::from_value)
+            .map(|block| render_block(&block, self.artifact_sink.as_deref()))
+            .collect();
 
         if parsed.is_error {
             return Err(McpError::Tool {
@@ -372,7 +378,7 @@ mod tests {
                 "result": {
                     "content": [
                         {"type": "text", "text": "hello "},
-                        {"type": "image", "data": "ignored"},
+                        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
                         {"type": "text", "text": "world"},
                     ],
                 },
@@ -385,13 +391,172 @@ mod tests {
             .call_tool("echo", json!({"text": "hi"}))
             .await
             .unwrap();
-        assert_eq!(text, "hello world");
+        assert_eq!(
+            text, "hello [image omitted: image/png, 5 bytes]world",
+            "text items are kept and the image is omitted without a sink"
+        );
+        assert!(!text.contains("aGVsbG8"), "raw base64 must not leak");
 
         drop(client);
         let received = server.await.unwrap();
         assert_eq!(received[2]["method"], "tools/call");
         assert_eq!(received[2]["params"]["name"], "echo");
         assert_eq!(received[2]["params"]["arguments"], json!({"text": "hi"}));
+    }
+
+    /// A test sink that records every `put` and hands out sequential ids.
+    #[derive(Default)]
+    struct RecordingSink {
+        stored: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl ArtifactSink for RecordingSink {
+        fn put(&self, mime_type: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+            let mut stored = self.stored.lock().unwrap();
+            stored.push((mime_type.to_owned(), bytes.to_vec()));
+            Ok(format!("art_{}", stored.len()))
+        }
+    }
+
+    #[tokio::test]
+    async fn call_tool_stores_image_content_through_the_artifact_sink() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+
+        let png = b"\x89PNG\r\n\x1a\nscreenshot-bytes";
+        let encoded = BASE64.encode(png);
+        let encoded_for_server = encoded.clone();
+        let (transport, server) = ChannelTransport::pair();
+        let _server =
+            spawn_scripted_server(server, move |request| match request["method"].as_str() {
+                Some("initialize") => initialize_reply(request),
+                Some("tools/call") => json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": "Took a screenshot: "},
+                            {"type": "image", "data": encoded_for_server, "mimeType": "image/png"},
+                            {
+                                "type": "resource",
+                                "resource": {
+                                    "uri": "shot://desktop/1",
+                                    "mimeType": "image/jpeg",
+                                    "blob": BASE64.encode(b"jpeg-bytes"),
+                                },
+                            },
+                        ],
+                    },
+                }),
+                _ => method_not_found(request),
+            });
+
+        let sink = Arc::new(RecordingSink::default());
+        let client = McpClient::connect(transport)
+            .await
+            .unwrap()
+            .with_artifact_sink(sink.clone());
+        let text = client
+            .call_tool("browser_take_screenshot", json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            text,
+            "Took a screenshot: \
+             [artifact:image id=art_1 url=/artifacts/art_1 mime=image/png bytes=24]\
+             [artifact:image id=art_2 url=/artifacts/art_2 mime=image/jpeg bytes=10] source=shot://desktop/1",
+            "each binary block is replaced by a compact artifact reference"
+        );
+        assert!(
+            !text.contains(&encoded),
+            "raw base64 must never appear in tool output"
+        );
+
+        let stored = sink.stored.lock().unwrap().clone();
+        assert_eq!(
+            stored,
+            vec![
+                ("image/png".to_string(), png.to_vec()),
+                ("image/jpeg".to_string(), b"jpeg-bytes".to_vec()),
+            ],
+            "decoded bytes were handed to the sink with their mime types"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_tool_omits_image_base64_without_a_sink() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+
+        // A payload large enough that dumping it would visibly bloat context.
+        let oversized = BASE64.encode(vec![7u8; 4096]);
+        let (transport, server) = ChannelTransport::pair();
+        let _server =
+            spawn_scripted_server(server, move |request| match request["method"].as_str() {
+                Some("initialize") => initialize_reply(request),
+                Some("tools/call") => json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "content": [
+                            {"type": "image", "data": oversized, "mimeType": "image/png"},
+                        ],
+                    },
+                }),
+                _ => method_not_found(request),
+            });
+
+        let client = McpClient::connect(transport).await.unwrap();
+        let text = client.call_tool("screenshot", json!({})).await.unwrap();
+        assert_eq!(text, "[image omitted: image/png, 4096 bytes]");
+        assert!(
+            text.len() < 100,
+            "output must stay compact, got {} bytes",
+            text.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn call_tool_handles_invalid_base64_and_sink_failures() {
+        struct FailingSink;
+        impl ArtifactSink for FailingSink {
+            fn put(&self, _mime_type: &str, _bytes: &[u8]) -> std::result::Result<String, String> {
+                Err("disk full".to_string())
+            }
+        }
+
+        let (transport, server) = ChannelTransport::pair();
+        let _server = spawn_scripted_server(server, |request| match request["method"].as_str() {
+            Some("initialize") => initialize_reply(request),
+            Some("tools/call") => json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "content": [
+                        {"type": "image", "data": "not base64 !!", "mimeType": "image/png"},
+                        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/webp"},
+                    ],
+                },
+            }),
+            _ => method_not_found(request),
+        });
+
+        let client = McpClient::connect(transport)
+            .await
+            .unwrap()
+            .with_artifact_sink(Arc::new(FailingSink));
+        let text = client.call_tool("shot", json!({})).await.unwrap();
+        assert!(
+            text.contains("[image omitted: invalid base64"),
+            "invalid base64 degrades to an omission notice: {text}"
+        );
+        assert!(
+            text.contains(
+                "[image omitted: could not store artifact: disk full; image/webp, 5 bytes]"
+            ),
+            "sink failures degrade to an omission notice: {text}"
+        );
     }
 
     #[tokio::test]
