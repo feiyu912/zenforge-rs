@@ -71,6 +71,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     background: var(--accent-soft); color: var(--accent); font-weight: 600;
   }
   .badge.warn { background: rgba(229, 181, 76, 0.18); color: var(--warn); }
+  .badge.ok { background: rgba(76, 201, 140, 0.18); color: #4cc98c; }
   .section-label {
     font-size: 11px; font-weight: 600; color: var(--text-3);
     padding: 14px 10px 6px; letter-spacing: .3px;
@@ -551,6 +552,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <button class="nav-item" data-drawer="goals">
         <span class="left">&#9733; Goals &amp; Memory</span>
       </button>
+      <button class="nav-item" data-drawer="bots">
+        <span class="left">&#129302; Bots</span>
+      </button>
     </div>
 
     <div class="section-label">Conversations</div>
@@ -636,6 +640,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <button class="tab-btn" data-tab="goals">Goals</button>
       <button class="tab-btn" data-tab="schedules">Schedules</button>
       <button class="tab-btn" data-tab="memories">Memories</button>
+      <button class="tab-btn" data-tab="bots">Bots</button>
     </div>
     <div class="drawer-body" id="drawerBody"></div>
   </aside>
@@ -784,6 +789,7 @@ let modalTab = 'models';
 let sse = null;
 let approvalsCache = [];
 let jobsCache = [];
+let botActivityCache = {};
 // Persistent console WebSocket to /ws (multiplexed streams: run, approvals,
 // jobs). `activeWsRunSub` tracks which run/turn the `sub-run` stream feeds so
 // a mid-run drop can hand off to SSE without losing events.
@@ -1911,6 +1917,8 @@ async function renderDrawer() {
       body.querySelectorAll('[data-run-sched]').forEach((b) => {
         b.onclick = () => { $('prompt').value = b.dataset.runSched; startRun(); };
       });
+    } else if (activeTab === 'bots') {
+      await renderBots(body);
     } else if (activeTab === 'memories') {
       const d = await api('/memories');
       const list = d.memories || [];
@@ -1932,6 +1940,110 @@ async function renderDrawer() {
 }
 
 function refreshDrawer() { if ($('drawer').classList.contains('open')) renderDrawer(); }
+
+function renderBotActivity(botId) {
+  const entries = botActivityCache[botId] || [];
+  if (!entries.length) return '<div class="muted">No activity yet</div>';
+  return `<div class="stack" style="margin-top:8px">${entries.slice(0, 8).map((a) => `
+    <div class="sub">
+      <strong>${esc(a.status)}</strong> &middot; ${esc(a.trigger || '')} &middot; ${esc((a.started_at || '').slice(0, 19))}
+      ${a.run_id ? `&middot; run <span class="mono">${esc(a.run_id)}</span>` : ''}
+      ${a.summary ? `<br>${esc(a.summary)}` : ''}
+      ${a.error ? `<br>${esc(a.error)}` : ''}
+    </div>`).join('')}</div>`;
+}
+
+async function renderBots(body) {
+  const d = await api('/bots');
+  const list = d.bots || [];
+  body.innerHTML = `
+    <div class="stack" id="botForm">
+      <input class="field" id="botName" placeholder="Bot name" />
+      <textarea class="field" id="botInstructions" rows="3" placeholder="Instructions for the bot..."></textarea>
+      <input class="field" id="botSchedule" placeholder="Schedule (optional, e.g. every 1h or @daily)" />
+      <label class="muted" style="display:flex;align-items:center;gap:6px">
+        <input type="checkbox" id="botOverlap" /> Allow overlap (start even if already running)
+      </label>
+      <button class="btn primary" id="addBot">Create Bot</button>
+    </div>
+    ${list.map((b) => `
+      <div class="card" data-bot="${esc(b.id)}">
+        <div class="title">${esc(b.name || b.id)} <span class="badge ${b.enabled ? 'ok' : ''}">${b.enabled ? 'enabled' : 'disabled'}</span></div>
+        <div class="sub">namespace: ${esc(b.memory_namespace || b.id)}${b.schedule_spec ? ` &middot; schedule: ${esc(b.schedule_spec)}` : ''}</div>
+        <div class="btn-row" style="margin-top:8px">
+          <button class="btn ok" data-bot-run="${esc(b.id)}">Run Now</button>
+          <button class="btn" data-bot-toggle="${esc(b.id)}" data-bot-enabled="${b.enabled ? '1' : '0'}">${b.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="btn" data-bot-activity="${esc(b.id)}">Activity</button>
+          <button class="btn err" data-bot-delete="${esc(b.id)}">Delete</button>
+        </div>
+        <div data-bot-activity-body="${esc(b.id)}">${botActivityCache[b.id] ? renderBotActivity(b.id) : ''}</div>
+      </div>`).join('') || '<div class="muted">No bots yet</div>'}`;
+
+  $('addBot').onclick = async () => {
+    const name = $('botName').value.trim();
+    const instructions = $('botInstructions').value.trim();
+    if (!name) return;
+    const payload = { name, instructions, allow_overlap: $('botOverlap').checked };
+    const spec = $('botSchedule').value.trim();
+    if (spec) payload.schedule_spec = spec;
+    try {
+      await api('/bots', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+      renderDrawer();
+    } catch (e) {
+      alert(e.message);
+    }
+  };
+
+  body.querySelectorAll('[data-bot-run]').forEach((b) => {
+    b.onclick = async () => {
+      try {
+        const res = await api(`/bots/${encodeURIComponent(b.dataset.botRun)}/trigger`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+        });
+        if (res && res.run_id) {
+          await loadRuns();
+          selectRun(res.run_id);
+          $('drawer').classList.remove('open');
+        }
+        renderDrawer();
+      } catch (e) {
+        alert(e.message);
+        renderDrawer();
+      }
+    };
+  });
+
+  body.querySelectorAll('[data-bot-toggle]').forEach((b) => {
+    b.onclick = async () => {
+      const enabled = b.dataset.botEnabled !== '1';
+      await api(`/bots/${encodeURIComponent(b.dataset.botToggle)}/toggle`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled }),
+      });
+      renderDrawer();
+    };
+  });
+
+  body.querySelectorAll('[data-bot-activity]').forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.botActivity;
+      try {
+        const res = await api(`/bots/${encodeURIComponent(id)}/activity`);
+        botActivityCache[id] = (res.activity || []).slice().reverse();
+      } catch (e) {
+        alert(e.message);
+      }
+      renderDrawer();
+    };
+  });
+
+  body.querySelectorAll('[data-bot-delete]').forEach((b) => {
+    b.onclick = async () => {
+      await api(`/bots/${encodeURIComponent(b.dataset.botDelete)}`, { method: 'DELETE' });
+      delete botActivityCache[b.dataset.botDelete];
+      renderDrawer();
+    };
+  });
+}
 
 function openDrawerTab(tab) {
   activeTab = tab;
@@ -1955,6 +2067,7 @@ const SLASH_COMMANDS = [
   { cmd: '/memory', desc: 'Inspect or save durable cross-conversation memories', run: () => openDrawerTab('memories') },
   { cmd: '/schedule', desc: 'Create or trigger scheduled tasks', run: () => openDrawerTab('schedules') },
   { cmd: '/goal', desc: 'Inspect or create tracked goals', run: () => openDrawerTab('goals') },
+  { cmd: '/bots', desc: 'Manage personal agent bots', run: () => openDrawerTab('bots') },
   { cmd: '/approvals', desc: 'Review pending tool approvals', run: () => openDrawerTab('approvals') },
   { cmd: '/search', desc: 'Ask agent to search the web using web_search', insert: 'Use web_search to look up ' },
   { cmd: '/review', desc: 'Ask agent to review recent workspace changes', insert: 'Inspect git status and review recent workspace changes.' },

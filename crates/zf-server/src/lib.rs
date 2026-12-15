@@ -46,6 +46,7 @@ use zf_wire::StreamCursor;
 
 pub mod artifacts;
 pub mod auth;
+pub mod bots;
 pub mod cycling_model;
 pub mod memory_tools;
 pub mod model_config;
@@ -132,6 +133,8 @@ pub struct AppState {
     pub web_config: Option<web_config::WebConfigManager>,
     /// Local artifact store backing `/artifacts`; `None` answers `404`.
     pub artifacts: Option<Arc<LocalArtifactStore>>,
+    /// Bot/personal-agent supervisor backing `/bots`; `None` answers `404`.
+    pub bots: Option<Arc<bots::BotSupervisor>>,
     /// Durable `run_id -> workspace_root` bindings grouping `GET /runs` by
     /// workspace. The default in-memory store keeps `/runs` working
     /// unconfigured.
@@ -180,6 +183,7 @@ impl AppState {
             runtime_config: None,
             web_config: None,
             artifacts: None,
+            bots: None,
             session_meta: sessions::SessionMetaStore::in_memory(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -248,6 +252,12 @@ impl AppState {
     /// Wires the local artifact store behind `/artifacts`.
     pub fn with_artifacts(mut self, artifacts: Arc<LocalArtifactStore>) -> Self {
         self.artifacts = Some(artifacts);
+        self
+    }
+
+    /// Wires the bot/personal-agent supervisor behind `/bots`.
+    pub fn with_bots(mut self, bots: Arc<bots::BotSupervisor>) -> Self {
+        self.bots = Some(bots);
         self
     }
 
@@ -337,7 +347,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/artifacts/{id}", get(artifacts::get_artifact))
         .route("/artifacts/{id}/meta", get(artifacts::get_artifact_meta))
         .route("/ws", get(ws_mux::handle))
-        .route("/api/remote.mux", get(ws_mux::handle));
+        .route("/api/remote.mux", get(ws_mux::handle))
+        .merge(bots::router());
     auth::layer(state.clone(), router).with_state(state)
 }
 
