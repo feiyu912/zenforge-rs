@@ -30,7 +30,7 @@ use zf_server::{
     RuntimeConfigManager, StoredConfig, serve,
 };
 use zf_store::{CheckpointStore, EventLog, JsonlEventLog, SqliteStore};
-use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool};
+use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool, TeamRunTool};
 use zf_tools::ToolRegistry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +251,9 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagent
             "loopback-open"
         },
     );
+    if let Some(bots) = state.bots.clone() {
+        let _scheduler = bots.spawn_scheduler(state.clone());
+    }
     serve(state, addr).await
 }
 
@@ -426,6 +429,7 @@ fn install_task_tool(
         Arc::clone(&base),
         config,
     ));
+    let team_tool = TeamRunTool::new(Arc::clone(&orchestrator));
     let task_tool = TaskTool::new(orchestrator, vec![spec]).map_err(std::io::Error::other)?;
 
     let mut outer = ToolRegistry::new();
@@ -435,6 +439,7 @@ fn install_task_tool(
         }
     }
     outer.register(task_tool);
+    outer.register(team_tool);
     Ok(outer)
 }
 
@@ -844,6 +849,7 @@ done
             assert!(names.contains(name), "missing base tool {name}");
         }
         assert!(names.contains(&"task".to_string()));
-        assert_eq!(names.len(), base_names.len() + 1);
+        assert!(names.contains(&"team_run".to_string()));
+        assert_eq!(names.len(), base_names.len() + 2);
     }
 }
