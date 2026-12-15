@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use zf_core::{Result, ZfError};
 use zf_store::LocalArtifactStore;
@@ -24,6 +26,7 @@ use crate::AppState;
 /// Shared kill-switch state for desktop computer-use tools and HTTP routes.
 pub struct ComputerUseController {
     enabled: bool,
+    browser_enabled: bool,
     killed: AtomicBool,
 }
 
@@ -33,13 +36,26 @@ impl ComputerUseController {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            browser_enabled: false,
             killed: AtomicBool::new(false),
         }
+    }
+
+    /// Marks whether the browser automation surface (`--browser`) is active,
+    /// reported by `GET /computer/status`.
+    pub fn with_browser(mut self, browser_enabled: bool) -> Self {
+        self.browser_enabled = browser_enabled;
+        self
     }
 
     /// Whether the operator opted into desktop computer-use at startup.
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether the operator opted into browser automation at startup.
+    pub fn browser_enabled(&self) -> bool {
+        self.browser_enabled
     }
 
     /// Whether the operator has engaged the kill switch.
@@ -64,8 +80,77 @@ pub(crate) async fn status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "enabled": controller.is_enabled(),
         "killed": controller.is_killed(),
+        "browser_enabled": controller.browser_enabled(),
         "platform": std::env::consts::OS,
     }))
+}
+
+/// `POST /computer/screenshot` — captures the desktop on request.
+///
+/// `400` when desktop computer-use is disabled, `409` when the kill switch is
+/// engaged, `500` when the captures or the artifact store fails, and `200`
+/// with `{ ok, output, artifact_id, url }` on success.
+pub(crate) async fn screenshot(State(state): State<AppState>) -> Response {
+    let controller = &state.computer_use;
+    if !controller.is_enabled() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "desktop computer-use is disabled" })),
+        )
+            .into_response();
+    }
+    if controller.is_killed() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "desktop computer-use is stopped by the kill switch; resume it first"
+            })),
+        )
+            .into_response();
+    }
+    let Some(artifacts) = state.artifacts.clone() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "artifact store is not configured" })),
+        )
+            .into_response();
+    };
+    let tool = DesktopScreenshotTool::new(Arc::clone(controller), artifacts);
+    match tool.call(json!({})).await {
+        Ok(output) => {
+            let artifact_id = artifact_id_from_output(&output).unwrap_or_default();
+            let url = if artifact_id.is_empty() {
+                String::new()
+            } else {
+                format!("/artifacts/{artifact_id}")
+            };
+            Json(json!({
+                "ok": true,
+                "output": output,
+                "artifact_id": artifact_id,
+                "url": url,
+            }))
+            .into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Extracts the artifact id from a tool's `[artifact:<kind> id=... url=...
+/// ...]` reference, or `None` when the output carries no such marker.
+fn artifact_id_from_output(output: &str) -> Option<String> {
+    let start = output.find("[artifact:")?;
+    let rest = &output[start..];
+    let end = rest.find(']')?;
+    let inner = &rest[..end];
+    inner
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("id="))
+        .map(str::to_string)
 }
 
 /// `POST /computer/kill` — engages the kill switch.
@@ -513,6 +598,40 @@ mod tests {
         let body = response_json(response).await;
         assert_eq!(body["enabled"], json!(false));
         assert_eq!(body["killed"], json!(false));
+        assert_eq!(body["browser_enabled"], json!(false));
+        assert_eq!(body["platform"], json!(std::env::consts::OS));
+    }
+
+    #[tokio::test]
+    async fn screenshot_rejects_disabled_and_killed_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let disabled = crate::build_router(crate::tests::demo_state(dir.path()));
+        let response = disabled
+            .clone()
+            .oneshot(request("POST", "/computer/screenshot"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response_json(response).await["error"].is_string());
+
+        let enabled_state = crate::tests::demo_state_with_computer_use(dir.path(), true)
+            .with_artifacts(Arc::new(
+                LocalArtifactStore::open(dir.path().join("artifacts")).unwrap(),
+            ));
+        let app = crate::build_router(enabled_state);
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/computer/kill"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(request("POST", "/computer/screenshot"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(response_json(response).await["error"].is_string());
     }
 
     fn request(method: &str, uri: &str) -> Request<Body> {

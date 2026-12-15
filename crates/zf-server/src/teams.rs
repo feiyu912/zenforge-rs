@@ -1,0 +1,415 @@
+//! Team DAG execution endpoints: `GET /teams` and `POST /teams/run`.
+//!
+//! Each accepted DAG is validated with [`zf_subagent::TaskGraph::validate`]
+//! before any task starts, then driven through
+//! [`zf_subagent::TeamOrchestrator::run_dag`] with every task delegated to a
+//! fresh child run on the shared [`zf_runtime::Runner`]. Finished runs are
+//! kept in a [`TeamStore`] capped at the most recent [`MAX_TEAM_RUNS`] records
+//! and persisted to `<data-dir>/teams.json` when the store is file-backed.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use zf_core::{Result, RunId, ZfError};
+use zf_subagent::{
+    BoardMessage, MessageBoard, TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec,
+    TeamOrchestrator,
+};
+
+use crate::AppState;
+
+/// How many recent team runs the store keeps; older records are dropped.
+pub const MAX_TEAM_RUNS: usize = 50;
+/// Largest `max_concurrency` a run request may ask for.
+const MAX_CONCURRENCY_LIMIT: usize = 8;
+/// Concurrency used when the caller omits `max_concurrency`.
+const DEFAULT_MAX_CONCURRENCY: usize = 4;
+/// File name of the persisted team history inside the data dir.
+pub const TEAMS_FILE: &str = "teams.json";
+
+/// One finished (or failed) team DAG execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamRunRecord {
+    pub team_id: String,
+    pub created_at: DateTime<Utc>,
+    /// One of `running`, `completed` or `failed`.
+    pub status: String,
+    pub total_tokens: u64,
+    pub results: Vec<TaskResult>,
+    pub board_messages: Vec<BoardMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// In-memory history of team runs, optionally backed by `teams.json`.
+pub struct TeamStore {
+    runs: Mutex<Vec<TeamRunRecord>>,
+    path: PathBuf,
+}
+
+impl TeamStore {
+    /// A store that keeps records in memory only.
+    pub fn in_memory() -> Self {
+        Self {
+            runs: Mutex::new(Vec::new()),
+            path: PathBuf::new(),
+        }
+    }
+
+    /// Opens (or creates) the store at `<data_dir>/teams.json`; a missing file
+    /// starts empty, an unreadable file is a corrupt-store error.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        let path = data_dir.as_ref().join(TEAMS_FILE);
+        let runs = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Vec<TeamRunRecord>>(&bytes).map_err(|error| {
+                ZfError::Store(format!("corrupt team store {}: {error}", path.display()))
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            runs: Mutex::new(runs),
+            path,
+        })
+    }
+
+    /// Records one finished run, keeping only the newest [`MAX_TEAM_RUNS`].
+    pub fn push(&self, record: TeamRunRecord) {
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+            runs.push(record);
+            let overflow = runs.len().saturating_sub(MAX_TEAM_RUNS);
+            if overflow > 0 {
+                runs.drain(..overflow);
+            }
+        }
+        // A failed write only loses history across restarts; the in-memory
+        // record above still serves this process.
+        let _ = self.persist();
+    }
+
+    /// Every stored run, newest first.
+    pub fn list(&self) -> Vec<TeamRunRecord> {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    /// Writes the whole history to `path` atomically (temp file + rename).
+    fn persist(&self) -> std::io::Result<()> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let bytes = serde_json::to_vec_pretty(&runs).map_err(std::io::Error::other)?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp = self.path.with_extension("json.tmp");
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(&temp, &self.path)
+    }
+}
+
+impl Default for TeamStore {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+/// One task in a `POST /teams/run` body.
+#[derive(Debug, Clone, Deserialize)]
+struct TaskInput {
+    id: String,
+    role: String,
+    prompt: String,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    write_isolated: bool,
+}
+
+impl TaskInput {
+    fn into_spec(self) -> TaskSpec {
+        TaskSpec {
+            id: self.id,
+            role: self.role,
+            prompt: self.prompt,
+            depends_on: self.depends_on,
+            write_isolated: self.write_isolated,
+            max_tokens: None,
+            max_tool_calls: None,
+        }
+    }
+}
+
+/// The full `POST /teams/run` request body.
+#[derive(Debug, Deserialize)]
+pub struct TeamRunRequest {
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    max_concurrency: Option<usize>,
+    #[serde(default)]
+    team_max_tokens: Option<u64>,
+    tasks: Vec<TaskInput>,
+}
+
+/// `GET /teams` — lists stored team runs, newest first.
+pub async fn list(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let teams = state.teams.list();
+    Json(serde_json::json!({ "teams": teams }))
+}
+
+/// `POST /teams/run` — validates and executes one team task DAG.
+///
+/// `200 OK` with the finished [`TeamRunRecord`]; `400` for an empty task
+/// list, an out-of-range `max_concurrency` or an invalid DAG (duplicate ids,
+/// unknown dependencies, cycles); `500` when the scheduler itself fails.
+pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>) -> Response {
+    if body.tasks.is_empty() {
+        return bad_request("tasks must not be empty");
+    }
+    let max_concurrency = body.max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY);
+    if max_concurrency == 0 || max_concurrency > MAX_CONCURRENCY_LIMIT {
+        return bad_request(format!(
+            "max_concurrency must be between 1 and {MAX_CONCURRENCY_LIMIT}, got {max_concurrency}"
+        ));
+    }
+    let team_id = body
+        .team_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "team".to_string());
+
+    let specs: Vec<TaskSpec> = body.tasks.into_iter().map(TaskInput::into_spec).collect();
+    if let Err(error) = TaskGraph::validate(&specs) {
+        return bad_request(error.to_string());
+    }
+
+    let board = Arc::new(MessageBoard::new());
+    let runner = Arc::clone(&state.runner);
+    let outcome = match TeamOrchestrator::run_dag(
+        &team_id,
+        specs,
+        max_concurrency,
+        body.team_max_tokens,
+        board,
+        move |request: TaskRequest| {
+            let runner = Arc::clone(&runner);
+            async move { run_team_task(runner, request).await }
+        },
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => return server_error(error.to_string()),
+    };
+
+    let error = outcome.results.iter().find_map(|result| {
+        result
+            .error
+            .as_ref()
+            .map(|error| format!("{}: {error}", result.task_id))
+    });
+    let status = if error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    let record = TeamRunRecord {
+        team_id,
+        created_at: Utc::now(),
+        status: status.to_string(),
+        total_tokens: outcome.total_tokens,
+        results: outcome.results,
+        board_messages: outcome.board_messages,
+        error,
+    };
+    state.teams.push(record.clone());
+    Json(record).into_response()
+}
+
+/// Delegates one task to a fresh child run on the shared runner, folding
+/// each predecessor's summary into the child prompt.
+async fn run_team_task(
+    runner: Arc<zf_runtime::Runner>,
+    request: TaskRequest,
+) -> Result<TaskExecution> {
+    let TaskRequest {
+        spec,
+        predecessor_summaries,
+    } = request;
+    let mut prompt = String::new();
+    if !predecessor_summaries.is_empty() {
+        prompt.push_str("Predecessor results:\n");
+        for (id, summary) in &predecessor_summaries {
+            prompt.push_str(&format!("- {id}: {summary}\n"));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(&spec.prompt);
+    let outcome = runner.run_with_id(RunId::new(), &prompt).await?;
+    Ok(TaskExecution::new(outcome.content, outcome.usage.total()))
+}
+
+fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message.into() })),
+    )
+        .into_response()
+}
+
+fn server_error(message: impl Into<String>) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": message.into() })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    use zf_core::Config;
+    use zf_model::{CompletionResponse, FakeModel, ModelClient};
+    use zf_runtime::Runner;
+    use zf_store::{JsonlEventLog, MemoryCheckpointStore};
+    use zf_tools::ToolRegistry;
+
+    fn request(method: &str, uri: &str, body: Option<serde_json::Value>) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        builder.body(body).unwrap()
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn state_with_model(dir: &Path, model: Arc<dyn ModelClient>) -> AppState {
+        let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+        let runner = Runner::new(
+            model,
+            ToolRegistry::new(),
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.to_path_buf(),
+            },
+        );
+        AppState::new(Arc::new(runner), event_log)
+    }
+
+    #[tokio::test]
+    async fn valid_dag_returns_completed_record_and_list_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(FakeModel::new(vec![
+            CompletionResponse::text("a done"),
+            CompletionResponse::text("b done"),
+            CompletionResponse::text("c done"),
+            CompletionResponse::text("d done"),
+        ]));
+        let app = crate::build_router(state_with_model(dir.path(), model));
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/teams/run",
+                Some(serde_json::json!({
+                    "team_id": "demo-team",
+                    "max_concurrency": 2,
+                    "tasks": [
+                        { "id": "a", "role": "researcher", "prompt": "first" },
+                        { "id": "b", "role": "coder", "prompt": "second", "depends_on": ["a"] },
+                        { "id": "c", "role": "coder", "prompt": "third", "depends_on": ["a"] },
+                        { "id": "d", "role": "reviewer", "prompt": "fourth", "depends_on": ["b", "c"] }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let record = response_json(response).await;
+        assert_eq!(record["team_id"], "demo-team");
+        assert_eq!(record["status"], "completed");
+        assert_eq!(record["results"].as_array().unwrap().len(), 4);
+        assert!(record["total_tokens"].is_u64());
+        assert!(record["board_messages"].as_array().unwrap().len() >= 8);
+        assert!(record.get("error").is_none());
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/teams", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = response_json(response).await;
+        let teams = listed["teams"].as_array().unwrap();
+        assert_eq!(teams.len(), 1);
+        assert_eq!(teams[0]["team_id"], "demo-team");
+        assert_eq!(teams[0]["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn cycle_is_rejected_with_400_and_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state(dir.path()));
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/teams/run",
+                Some(serde_json::json!({
+                    "tasks": [
+                        { "id": "a", "role": "coder", "prompt": "x", "depends_on": ["b"] },
+                        { "id": "b", "role": "coder", "prompt": "y", "depends_on": ["a"] }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response_json(response).await;
+        assert!(
+            error["error"].as_str().unwrap().contains("cycle"),
+            "{error}"
+        );
+
+        let response = app.oneshot(request("GET", "/teams", None)).await.unwrap();
+        let listed = response_json(response).await;
+        assert!(listed["teams"].as_array().unwrap().is_empty());
+    }
+}
