@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
@@ -8,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
 use zf_compaction::{CompactRequest, Compactor, Reason, is_overflow_error};
 use zf_core::{
-    Config, Event, EventRecord, Message, Result, Role, RunId, TokenUsage, ToolCall, ToolSpec,
-    ZfError,
+    Config, Event, EventRecord, Message, Result, Role, RunBudget, RunId, TokenUsage, ToolCall,
+    ToolSpec, ZfError,
 };
 use zf_hooks::{Engine, HookDecision, ToolHook, run_tool_hook};
 use zf_model::{CompletionRequest, ModelClient};
@@ -34,6 +35,7 @@ const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 8;
 /// The system message every new run starts with.
 const BASE_SYSTEM_PROMPT: &str = "You are a helpful agent. Use tools when needed.";
 
+#[derive(Debug)]
 pub struct RunOutcome {
     pub run_id: RunId,
     pub content: String,
@@ -74,6 +76,8 @@ pub struct Runner {
     redactor: Option<Arc<Redactor>>,
     /// Destination for optional trace spans around each run and tool call.
     telemetry: Option<Arc<dyn TraceSink>>,
+    /// Hard per-run limits (tokens, wall time, tool calls).
+    budget: RunBudget,
 }
 
 impl Runner {
@@ -101,7 +105,18 @@ impl Runner {
             hooks: None,
             redactor: None,
             telemetry: None,
+            budget: RunBudget::default(),
         }
+    }
+
+    /// Installs hard per-run limits.
+    ///
+    /// A run that exceeds any configured limit in `budget` is aborted with
+    /// [`ZfError::Runtime`] and records a `RunFailed` event. Without this the
+    /// budget is unlimited.
+    pub fn with_budget(mut self, budget: RunBudget) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// Installs Pre/PostToolUse lifecycle hooks.
@@ -477,6 +492,8 @@ impl Runner {
             .map(|message| message.content.clone())
             .unwrap_or_default();
         let mut total_usage = TokenUsage::default();
+        let mut progress = RunProgress::new();
+        let started_at = progress.started_at;
         let prompt = match &self.redactor {
             Some(redactor) => redactor.redact_str(&run_input),
             None => run_input.clone(),
@@ -493,6 +510,9 @@ impl Runner {
         for step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
                 return self.finish_cancelled(run_id, seq, messages).await;
+            }
+            if let Some(error) = self.wall_time_exceeded(started_at) {
+                return self.fail(run_id, seq, messages, error).await;
             }
 
             // Automatic pressure compaction runs at this step boundary.
@@ -541,6 +561,11 @@ impl Runner {
                             _ = cancel.cancelled() => {
                                 return self.finish_cancelled(run_id, seq, messages).await;
                             }
+                            _ = self.budget_sleep(started_at) => {
+                                if let Some(error) = self.wall_time_exceeded(started_at) {
+                                    return self.fail(run_id, seq, messages, error).await;
+                                }
+                            }
                             Some(delta) = rx.recv() => {
                                 self.emit(seq, run_id, Event::ModelDelta { content: delta })
                                     .await?;
@@ -561,6 +586,12 @@ impl Runner {
                         result = self.model.complete(request) => result,
                         _ = cancel.cancelled() => {
                             return self.finish_cancelled(run_id, seq, messages).await;
+                        }
+                        _ = self.budget_sleep(started_at) => {
+                            if let Some(error) = self.wall_time_exceeded(started_at) {
+                                return self.fail(run_id, seq, messages, error).await;
+                            }
+                            continue;
                         }
                     }
                 };
@@ -603,6 +634,10 @@ impl Runner {
             )
             .await?;
 
+            if let Some(error) = self.token_budget_exceeded(total_usage) {
+                return self.fail(run_id, seq, messages, error).await;
+            }
+
             if response.tool_calls.is_empty() {
                 messages.push(Message::assistant(response.content.clone()));
                 let completed_seq = self
@@ -624,7 +659,14 @@ impl Runner {
                 response.tool_calls.clone(),
             ));
             if let Some(interrupted) = self
-                .execute_turn(run_id, seq, messages, response.tool_calls, cancel)
+                .execute_turn(
+                    run_id,
+                    seq,
+                    messages,
+                    response.tool_calls,
+                    cancel,
+                    &mut progress,
+                )
                 .await?
             {
                 return Ok(interrupted);
@@ -775,7 +817,20 @@ impl Runner {
         messages: &mut Vec<Message>,
         calls: Vec<ToolCall>,
         cancel: &CancellationToken,
+        progress: &mut RunProgress,
     ) -> Result<Option<(String, TokenUsage)>> {
+        let started_at = progress.started_at;
+        if let Some(max) = self.budget.max_tool_calls {
+            let attempted = progress.tool_calls_made + calls.len();
+            if attempted > max {
+                let error = ZfError::Runtime(format!(
+                    "budget exceeded: tool calls {attempted} > limit {max}"
+                ));
+                self.fail(run_id, seq, messages, error).await?;
+                return Ok(Some((String::new(), TokenUsage::default())));
+            }
+        }
+        progress.tool_calls_made += calls.len();
         // Emit every call, then authorize them in order before anything runs.
         // Authorization is serial by design: it may prompt for approval and
         // record session grants, so a concurrently-run batch can never race
@@ -834,6 +889,12 @@ impl Runner {
                         _ = cancel.cancelled() => {
                             return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
                         }
+                        _ = self.budget_sleep(started_at) => {
+                            if let Some(error) = self.wall_time_exceeded(started_at) {
+                                return self.fail(run_id, seq, messages, error).await.map(|_| Some((String::new(), TokenUsage::default())));
+                            }
+                            self.run_authorized(run_id, call).await
+                        }
                     };
                     self.finish_call(seq, run_id, messages, call, result, hooks)
                         .await?;
@@ -848,6 +909,12 @@ impl Runner {
                         _ = cancel.cancelled() => {
                             return Ok(Some(self.finish_cancelled(run_id, seq, messages).await?));
                         }
+                        _ = self.budget_sleep(started_at) => {
+                            if let Some(error) = self.wall_time_exceeded(started_at) {
+                                return self.fail(run_id, seq, messages, error).await.map(|_| Some((String::new(), TokenUsage::default())));
+                            }
+                            self.run_authorized(run_id, call).await
+                        }
                     },
                 };
                 self.finish_call(seq, run_id, messages, call, result, hooks)
@@ -855,6 +922,43 @@ impl Runner {
             }
         }
         Ok(None)
+    }
+
+    /// The budget error once the run has been in flight longer than
+    /// [`RunBudget::max_wall_time`], else `None`.
+    fn wall_time_exceeded(&self, started_at: Instant) -> Option<ZfError> {
+        let limit = self.budget.max_wall_time?;
+        let elapsed = started_at.elapsed();
+        (elapsed > limit).then(|| {
+            ZfError::Runtime(format!(
+                "budget exceeded: wall time {:.0}ms > limit {:.0}ms",
+                elapsed.as_millis(),
+                limit.as_millis()
+            ))
+        })
+    }
+
+    /// Resolves when the wall-time deadline passes, or never when no wall
+    /// time limit is set. Lets the run loop abort a long model/tool await.
+    async fn budget_sleep(&self, started_at: Instant) {
+        match self.budget.max_wall_time {
+            Some(limit) => {
+                let remaining = limit.saturating_sub(started_at.elapsed());
+                tokio::time::sleep(remaining).await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The budget error once cumulative usage exceeds [`RunBudget::max_tokens`].
+    fn token_budget_exceeded(&self, total: TokenUsage) -> Option<ZfError> {
+        let max_tokens = self.budget.max_tokens?;
+        let used = total.total();
+        (used > max_tokens).then(|| {
+            ZfError::Runtime(format!(
+                "budget exceeded: tokens {used} > limit {max_tokens}"
+            ))
+        })
     }
 
     /// Dispatches `call`'s `PreToolUse` hooks, returning a refusal reason when
@@ -1282,6 +1386,24 @@ impl Drop for RunRegistration {
 struct ToolResult {
     output: String,
     is_error: bool,
+}
+
+/// Running counters of the budget dimensions tracked across one drive.
+#[derive(Debug)]
+struct RunProgress {
+    /// When the current drive started, for wall-time budget checks.
+    started_at: Instant,
+    /// How many tool calls have been admitted across the run so far.
+    tool_calls_made: usize,
+}
+
+impl RunProgress {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            tool_calls_made: 0,
+        }
+    }
 }
 
 impl ToolResult {
@@ -2485,5 +2607,151 @@ mod tests {
         let (output, is_error, _, _) = run_one_shell(gates, dir.path()).await;
         assert!(is_error, "an unanswered escalation must fail closed");
         assert!(output.contains("Operation not permitted"), "{output}");
+    }
+
+    // --- RunBudget enforcement -------------------------------------------
+
+    fn budgeted_runner(
+        dir: &std::path::Path,
+        model: FakeModel,
+        tools: ToolRegistry,
+        budget: RunBudget,
+    ) -> Runner {
+        Runner::new(
+            Arc::new(model),
+            tools,
+            Arc::new(JsonlEventLog::new(dir.join("sessions"))),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 8,
+                workspace_root: dir.to_path_buf(),
+            },
+        )
+        .with_budget(budget)
+    }
+
+    fn echo_tool_registry() -> ToolRegistry {
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(EchoTool));
+        tools
+    }
+
+    struct EchoTool;
+
+    #[async_trait::async_trait]
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "echo test tool"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn call(&self, args: serde_json::Value) -> Result<String> {
+            Ok(args.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_stops_a_run_that_exceeds_max_tool_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = vec![
+            ToolCall {
+                call_id: "c1".into(),
+                name: "echo".into(),
+                args: serde_json::json!({ "n": 1 }),
+            },
+            ToolCall {
+                call_id: "c2".into(),
+                name: "echo".into(),
+                args: serde_json::json!({ "n": 2 }),
+            },
+            ToolCall {
+                call_id: "c3".into(),
+                name: "echo".into(),
+                args: serde_json::json!({ "n": 3 }),
+            },
+        ];
+        let model = FakeModel::new(vec![
+            CompletionResponse::with_tool_calls("", calls),
+            CompletionResponse::text("must never be reached"),
+        ]);
+        let budget = RunBudget {
+            max_tool_calls: Some(2),
+            ..RunBudget::default()
+        };
+        let runner = budgeted_runner(dir.path(), model, echo_tool_registry(), budget);
+
+        let error = runner
+            .run("go")
+            .await
+            .expect_err("budget must abort the run");
+        assert!(matches!(error, ZfError::Runtime(_)), "{error}");
+        assert!(error.to_string().contains("budget exceeded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn budget_stops_a_run_that_exceeds_max_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::new(vec![
+            CompletionResponse::text("first step").with_usage(TokenUsage::new(60, 15, 0)),
+            CompletionResponse::text("must never be reached"),
+        ]);
+        let budget = RunBudget {
+            max_tokens: Some(50),
+            ..RunBudget::default()
+        };
+        let runner = budgeted_runner(dir.path(), model, ToolRegistry::new(), budget);
+
+        let error = runner
+            .run("go")
+            .await
+            .expect_err("budget must abort the run");
+        assert!(matches!(error, ZfError::Runtime(_)), "{error}");
+        assert!(error.to_string().contains("budget exceeded"), "{error}");
+
+        // The durable trace records the abort as a RunFailed event.
+        let runs_dir = dir.path().join("sessions");
+        let run_dir = std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .contains("\"type\":\"run_failed\""),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn within_budget_runs_complete_normally() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::new(vec![
+            CompletionResponse::with_tool_calls(
+                "",
+                vec![ToolCall {
+                    call_id: "c1".into(),
+                    name: "echo".into(),
+                    args: serde_json::json!({ "n": 1 }),
+                }],
+            )
+            .with_usage(TokenUsage::new(20, 10, 0)),
+            CompletionResponse::text("final"),
+        ]);
+        let budget = RunBudget {
+            max_tokens: Some(100),
+            max_tool_calls: Some(5),
+            ..RunBudget::default()
+        };
+        let runner = budgeted_runner(dir.path(), model, echo_tool_registry(), budget);
+        let outcome = runner.run("go").await.unwrap();
+        assert_eq!(outcome.content, "final");
     }
 }

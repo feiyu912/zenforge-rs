@@ -11,6 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
+sha2.workspace = true
+uuid.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
