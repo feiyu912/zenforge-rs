@@ -70,10 +70,18 @@ impl Tool for TaskTool {
     }
 
     fn parameters_schema(&self) -> Value {
+        let specs = self.names();
         json!({
             "type": "object",
             "properties": {
-                "spec": { "type": "string" },
+                "spec": {
+                    "type": "string",
+                    "description": format!(
+                        "Registered subagent role to dispatch. Must be one of: {}",
+                        specs.join(", ")
+                    ),
+                    "enum": specs
+                },
                 "task": { "type": "string" }
             },
             "required": ["spec", "task"]

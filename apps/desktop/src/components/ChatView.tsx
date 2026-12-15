@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Brain,
   Check,
   ChevronDown,
@@ -11,8 +12,10 @@ import {
   Minimize2,
   PanelRight,
   Send,
+  Sparkles,
   Square,
   Terminal,
+  Users,
   Wrench,
   X,
   Zap,
@@ -497,6 +500,94 @@ function ArtifactImages({ text }: { text: string }) {
   );
 }
 
+type NormalizedStatus = 'done' | 'error' | 'running';
+
+function normalizeStatus(status?: string | null): NormalizedStatus {
+  const raw = (status ?? '').toLowerCase();
+  if (raw === 'running' || raw === 'pending' || raw === 'in_progress' || raw === 'queued') {
+    return 'running';
+  }
+  if (
+    raw === 'error' ||
+    raw === 'failed' ||
+    raw === 'cancelled' ||
+    raw === 'canceled' ||
+    raw === 'skipped'
+  ) {
+    return 'error';
+  }
+  return 'done';
+}
+
+function StatusBadge({ status }: { status: NormalizedStatus }) {
+  return (
+    <span className={`zf-card-status ${status}`}>
+      {status === 'running' ? (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <Loader2 size={11} style={spinStyle} />
+          running
+        </span>
+      ) : status === 'error' ? (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <X size={11} />
+          error
+        </span>
+      ) : (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <Check size={11} />
+          done
+        </span>
+      )}
+    </span>
+  );
+}
+
+type JsonRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Parses a tool's `args` when it arrives as a JSON object or JSON string. */
+function parseArgs(args: unknown): JsonRecord | null {
+  if (isRecord(args)) return args;
+  if (typeof args === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(args);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function asText(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  return typeof value === 'string' ? value : String(value);
+}
+
+function formatArgsText(args: unknown): string {
+  if (args === undefined || args === null) return '';
+  if (typeof args === 'string') return args;
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 function ToolIcon({ name }: { name: string }) {
   const lower = name.toLowerCase();
   if (lower.includes('shell') || lower.includes('bash') || lower.includes('exec') || lower.includes('command')) {
@@ -505,10 +596,290 @@ function ToolIcon({ name }: { name: string }) {
   return <Wrench size={14} color="var(--text-muted)" />;
 }
 
+/** Chip + role label describing which subagent a `task` call dispatched. */
+function SubagentIdentity({ args }: { args: unknown }) {
+  const parsed = parseArgs(args);
+  const spec = parsed ? asText(parsed.spec).trim() : '';
+  const role = parsed ? asText(parsed.role).trim() : '';
+  const label = spec || role;
+  return (
+    <>
+      <span className="zf-kind-pill subagent">SUBAGENT</span>
+      {label && (
+        <span className="zf-role-tag" title={label}>
+          · {label}
+        </span>
+      )}
+    </>
+  );
+}
+
+function subagentSummary(args: unknown): string {
+  const parsed = parseArgs(args);
+  if (!parsed) return '';
+  return truncate(asText(parsed.task ?? parsed.prompt ?? parsed.spec ?? parsed.role).replace(/\s+/g, ' ').trim(), 120);
+}
+
+function SubagentCard({
+  name,
+  args,
+  output,
+  status,
+}: {
+  name: string;
+  args: unknown;
+  output?: string;
+  status: NormalizedStatus;
+}) {
+  const [open, setOpen] = useState(false);
+  const outputText = output ?? '';
+  const argsText = useMemo(() => formatArgsText(args), [args]);
+  const parsed = useMemo(() => parseArgs(args), [args]);
+  const taskPrompt = parsed ? asText(parsed.task ?? parsed.prompt).trim() : '';
+  const summaryText =
+    subagentSummary(args) || truncate(outputText.replace(/\s+/g, ' ').trim(), 120);
+  const showCollapsedSummary = !open && Boolean(summaryText);
+
+  return (
+    <div className="zf-card zf-subagent-card">
+      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <Sparkles size={14} color="#6366f1" />
+        <span className="zf-card-title" title={name}>
+          {name}
+        </span>
+        <SubagentIdentity args={args} />
+        <StatusBadge status={status} />
+      </button>
+      {showCollapsedSummary && <div className="zf-card-summary">{summaryText}</div>}
+      {open && (
+        <div className="zf-card-body">
+          {taskPrompt && (
+            <div style={{ marginBottom: outputText ? 10 : 0 }}>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>PROMPT</div>
+              <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                {taskPrompt}
+              </pre>
+            </div>
+          )}
+          {!taskPrompt && argsText && (
+            <div style={{ marginBottom: outputText ? 10 : 0 }}>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>ARGS</div>
+              <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                {argsText}
+              </pre>
+            </div>
+          )}
+          {outputText && (
+            <div>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>RESULT</div>
+              {isDiffText(outputText) ? (
+                <DiffLines text={outputText} />
+              ) : (
+                <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {outputText}
+                </pre>
+              )}
+              <ArtifactImages text={outputText} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NodeStatusGlyph({ status }: { status: string }) {
+  const normalized = normalizeStatus(status);
+  if (normalized === 'running') return <Loader2 size={12} style={spinStyle} />;
+  if (normalized === 'error') return <span>✕</span>;
+  return <span>✓</span>;
+}
+
+/** One node row in the Team DAG: role, status glyph, duration, summary. */
+function DagNode({ node }: { node: JsonRecord }) {
+  const role = asText(node.role ?? node.task_id ?? node.id) || 'task';
+  const status = asText(node.status) || 'done';
+  const normalized = normalizeStatus(status);
+  const duration = typeof node.duration_ms === 'number' ? formatDuration(node.duration_ms) : '';
+  const summary = truncate(
+    asText(node.summary ?? node.error ?? node.output).replace(/\s+/g, ' ').trim(),
+    120,
+  );
+  const dependsOn = Array.isArray(node.depends_on)
+    ? node.depends_on.map(asText).filter(Boolean)
+    : [];
+  const tooltip = [status, summary].filter(Boolean).join(' · ');
+  return (
+    <div className={`zf-dag-node ${normalized}`} title={tooltip || undefined}>
+      <span className={`zf-dag-status ${normalized}`}>
+        <NodeStatusGlyph status={status} />
+      </span>
+      <span className="zf-dag-role">{role}</span>
+      {dependsOn.length > 0 && (
+        <span className="zf-dag-node dep" title={`Depends on ${dependsOn.join(', ')}`}>
+          after {dependsOn.join(', ')}
+        </span>
+      )}
+      {!summary && <span className="zf-dag-summary" />}
+      <span className="zf-dag-summary">{summary}</span>
+      {duration && <span className="zf-dag-duration">{duration}</span>}
+    </div>
+  );
+}
+
+/** Collapsed summary of a Team DAG: registered tasks with their status. */
+function DagCollapsedSummary({ tasks }: { tasks: JsonRecord[] }) {
+  if (tasks.length === 0) return null;
+  return (
+    <div className="zf-dag-node rollup">
+      {tasks.map((task, i) => {
+        const role = asText(task.role) || asText(task.id) || `task ${i + 1}`;
+        const status = normalizeStatus(asText(task.status));
+        const glyph = status === 'error' ? '✕' : status === 'running' ? '…' : '✓';
+        return (
+          <span
+            key={`${asText(task.id) || role}-${i}`}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              marginRight: i < tasks.length - 1 ? 10 : 0,
+            }}
+          >
+            <span className={`zf-dag-status ${status}`} style={{ width: 10 }}>
+              {glyph}
+            </span>
+            <span>{role}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function TeamCard({
+  name,
+  args,
+  output,
+  status,
+}: {
+  name: string;
+  args: unknown;
+  output?: string;
+  status: NormalizedStatus;
+}) {
+  const [open, setOpen] = useState(false);
+  const outputText = output ?? '';
+
+  const parsedArgs = useMemo(() => parseArgs(args), [args]);
+  const parsedOutput = useMemo(() => {
+    if (!outputText.trim()) return null;
+    try {
+      const value: unknown = JSON.parse(outputText);
+      return isRecord(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }, [outputText]);
+
+  const argTasks = useMemo<JsonRecord[]>(() => {
+    if (!parsedArgs) return [];
+    const raw = parsedArgs.tasks;
+    if (Array.isArray(raw)) return raw.filter(isRecord);
+    if (isRecord(raw)) {
+      return Object.entries(raw).map<JsonRecord>(([id, value]) =>
+        isRecord(value) ? { id, ...value } : { id, role: asText(value) },
+      );
+    }
+    return [];
+  }, [parsedArgs]);
+
+  const resultNodes = useMemo<JsonRecord[]>(() => {
+    if (!parsedOutput) return [];
+    const raw = parsedOutput.results ?? parsedOutput.tasks ?? parsedOutput.nodes;
+    if (Array.isArray(raw)) return raw.filter(isRecord);
+    if (isRecord(raw)) {
+      return Object.entries(raw).map<JsonRecord>(([taskId, value]) =>
+        isRecord(value) ? { task_id: taskId, ...value } : { task_id: taskId },
+      );
+    }
+    return [];
+  }, [parsedOutput]);
+
+  const tasks = resultNodes.length > 0 ? resultNodes : argTasks;
+  const agentCount = resultNodes.length || argTasks.length;
+  const teamId = parsedArgs ? asText(parsedArgs.team_id).trim() : '';
+
+  const parsedOutputMeta = useMemo(() => {
+    if (!parsedOutput) return null;
+    const {
+      results: _results,
+      tasks: _tasks,
+      nodes: _nodes,
+      team_id: _teamId,
+      ...rest
+    } = parsedOutput;
+    return {
+      restText: Object.keys(rest).length > 0 ? JSON.stringify(rest, null, 2) : '',
+      isStructured: true,
+    };
+  }, [parsedOutput]);
+
+  let body: React.ReactNode;
+  if (tasks.length > 0) {
+    body = tasks.map((node, i) => (
+      <DagNode key={`${asText(node.task_id ?? node.id) || asText(node.role) || i}-${i}`} node={node} />
+    ));
+  } else if (!outputText.trim()) {
+    body = <div className="zf-dag-node rollup">No tasks reported yet…</div>;
+  } else if (parsedOutput) {
+    body = parsedOutputMeta?.restText ? (
+      <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 11.5 }}>
+        {parsedOutputMeta.restText}
+      </pre>
+    ) : (
+      <div className="zf-dag-node rollup">No task results in output.</div>
+    );
+  } else {
+    // Non-JSON output (e.g. a streamed fragment or tool-level error): show it verbatim.
+    body = (
+      <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 11.5 }}>
+        {outputText}
+      </pre>
+    );
+  }
+
+  const showCollapsedSummary = !open && argTasks.length > 0 && resultNodes.length === 0;
+
+  return (
+    <div className="zf-card zf-team-card">
+      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <Users size={14} color="#14b8a6" />
+        <span className="zf-card-title" title={name}>
+          {name}
+        </span>
+        <span className="zf-kind-pill team">TEAM DAG</span>
+        {teamId && <span className="zf-role-tag">· {teamId}</span>}
+        {agentCount > 0 && (
+          <span className="zf-role-tag" style={{ color: 'var(--text-muted)', fontWeight: 500 }}>
+            · {agentCount} {agentCount === 1 ? 'agent' : 'agents'}
+          </span>
+        )}
+        <StatusBadge status={status} />
+      </button>
+      {!open && showCollapsedSummary && <DagCollapsedSummary tasks={argTasks} />}
+      {open && <div className="zf-dag-body">{body}</div>}
+    </div>
+  );
+}
+
 function ToolCard({ item }: { item: WorkItem }) {
   const [open, setOpen] = useState(false);
   const output = item.output ?? '';
   const hasDiff = isDiffText(output);
+  const kind = toolCardKind(item.name);
   const argsText = useMemo(() => {
     if (item.args === undefined || item.args === null) return '';
     if (typeof item.args === 'string') return item.args;
@@ -519,30 +890,20 @@ function ToolCard({ item }: { item: WorkItem }) {
     }
   }, [item.args]);
 
+  if (kind === 'task') {
+    return <SubagentCard name={item.name} args={item.args} output={output} status={normalizeStatus(item.status)} />;
+  }
+  if (kind === 'team') {
+    return <TeamCard name={item.name} args={item.args} output={output} status={normalizeStatus(item.status)} />;
+  }
+
   return (
     <div className="zf-card">
       <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <ToolIcon name={item.name} />
         <span className="zf-card-title">{item.name}</span>
-        <span className={`zf-card-status ${item.status}`}>
-          {item.status === 'running' ? (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <Loader2 size={11} style={spinStyle} />
-              running
-            </span>
-          ) : item.status === 'error' ? (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <X size={11} />
-              error
-            </span>
-          ) : (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <Check size={11} />
-              done
-            </span>
-          )}
-        </span>
+        <StatusBadge status={normalizeStatus(item.status)} />
       </button>
       {open && (
         <div className="zf-card-body">
@@ -567,6 +928,13 @@ function ToolCard({ item }: { item: WorkItem }) {
       )}
     </div>
   );
+}
+
+function toolCardKind(name: string): 'task' | 'team' | 'plain' {
+  const normalized = name.toLowerCase().replace(/^[a-z0-9_-]+\./, '');
+  if (normalized === 'team_run') return 'team';
+  if (normalized === 'task' || normalized === 'subagent') return 'task';
+  return 'plain';
 }
 
 function ThinkingBlock({ text, active }: { text: string; active: boolean }) {
@@ -621,6 +989,8 @@ function HistoryStepCard({ step }: { step: HistoryToolStep }) {
   const [open, setOpen] = useState(false);
   const output = step.output ?? '';
   const hasDiff = isDiffText(output);
+  const kind = toolCardKind(step.name);
+  const status: NormalizedStatus = step.is_error ? 'error' : 'done';
   const argsText = useMemo(() => {
     if (step.args === undefined || step.args === null) return '';
     if (typeof step.args === 'string') return step.args;
@@ -630,7 +1000,21 @@ function HistoryStepCard({ step }: { step: HistoryToolStep }) {
       return String(step.args);
     }
   }, [step.args]);
-  const status: 'done' | 'error' = step.is_error ? 'error' : 'done';
+
+  if (kind === 'task') {
+    return (
+      <div style={{ marginBottom: 8 }}>
+        <SubagentCard name={step.name} args={step.args} output={output} status={status} />
+      </div>
+    );
+  }
+  if (kind === 'team') {
+    return (
+      <div style={{ marginBottom: 8 }}>
+        <TeamCard name={step.name} args={step.args} output={output} status={status} />
+      </div>
+    );
+  }
 
   return (
     <div className="zf-card" style={{ marginBottom: 8 }}>
@@ -638,19 +1022,7 @@ function HistoryStepCard({ step }: { step: HistoryToolStep }) {
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <ToolIcon name={step.name} />
         <span className="zf-card-title">{step.name}</span>
-        <span className={`zf-card-status ${status}`}>
-          {step.is_error ? (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <X size={11} />
-              error
-            </span>
-          ) : (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <Check size={11} />
-              done
-            </span>
-          )}
-        </span>
+        <StatusBadge status={status} />
       </button>
       {step.preamble && (
         <div
@@ -1598,16 +1970,61 @@ export function ChatView(props: Props) {
 
   const [input, setInput] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
 
   const activeRun = useMemo(
     () => runs.find((r) => r.run_id === activeRunId) ?? null,
     [runs, activeRunId],
   );
 
+  const jumpToBottom = () => {
+    const el = scrollRef.current;
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
+    if (!el) return;
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (gap > 64) {
+      stickToBottomRef.current = false;
+      setShowJumpBottom(true);
+    } else if (gap <= 40) {
+      stickToBottomRef.current = true;
+      setShowJumpBottom(false);
+    }
+  };
+
+  // A new or switched run starts pinned to the bottom.
   useEffect(() => {
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
+  }, [activeRunId]);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [history, liveState.streamingText, liveState.thinking, liveState.workItems.length, activeRunId]);
+  }, [
+    history,
+    liveState.streamingText,
+    liveState.thinking,
+    liveState.workItems.length,
+    liveState.isStreaming,
+    activeRunId,
+  ]);
 
   const handleCompacted = (nextHistory: HistoryEvent | null) => {
     if (nextHistory) onHistoryUpdated?.(nextHistory);
@@ -1655,6 +2072,8 @@ export function ChatView(props: Props) {
           break;
       }
     }
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
     onSubmit(prompt);
     setInput('');
   };
@@ -1900,7 +2319,7 @@ export function ChatView(props: Props) {
         </div>
       </div>
 
-      <div className="zf-chat-scroll" ref={scrollRef}>
+      <div className="zf-chat-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="zf-chat-column">
           {historyLoading && !history && (
             <div style={{ fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center', padding: '12px 0' }}>
@@ -1908,8 +2327,24 @@ export function ChatView(props: Props) {
             </div>
           )}
           <Transcript history={history} liveState={liveState} isStreaming={isStreaming} />
+          <div className="zf-chat-sentinel" aria-hidden />
         </div>
       </div>
+
+      {showJumpBottom && (
+        <div className="zf-jump-bottom-wrap">
+          <button
+            type="button"
+            className="zf-jump-bottom"
+            onClick={jumpToBottom}
+            title="Jump to latest"
+            aria-label="Jump to latest"
+          >
+            <ArrowDown size={13} />
+            Jump to latest
+          </button>
+        </div>
+      )}
 
       {composer}
     </div>

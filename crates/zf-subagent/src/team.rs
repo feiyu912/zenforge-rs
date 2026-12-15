@@ -30,6 +30,21 @@ pub struct TaskSpec {
     pub max_tool_calls: Option<usize>,
 }
 
+impl TaskSpec {
+    /// A task declaration with every optional field at its default.
+    pub fn new(id: impl Into<String>, role: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            role: role.into(),
+            prompt: prompt.into(),
+            depends_on: Vec::new(),
+            write_isolated: false,
+            max_tokens: None,
+            max_tool_calls: None,
+        }
+    }
+}
+
 /// Lifecycle state of a task in a team run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

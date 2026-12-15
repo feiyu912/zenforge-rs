@@ -468,6 +468,7 @@ a:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 .zf-card-status {
   margin-left: auto;
@@ -494,6 +495,177 @@ a:hover {
   overflow-x: auto;
   max-height: 320px;
   overflow-y: auto;
+}
+
+/* ---------- Subagent & Team DAG cards ---------- */
+.zf-subagent-card {
+  border-color: rgba(99, 102, 241, 0.32);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.08), rgba(99, 102, 241, 0.02));
+}
+.zf-subagent-card .zf-card-head:hover {
+  background: rgba(99, 102, 241, 0.1);
+}
+.zf-subagent-card .zf-card-body {
+  border-top-color: rgba(99, 102, 241, 0.22);
+}
+.zf-team-card {
+  border-color: rgba(20, 184, 166, 0.34);
+  background: linear-gradient(180deg, rgba(20, 184, 166, 0.09), rgba(20, 184, 166, 0.02));
+}
+.zf-team-card .zf-card-head:hover {
+  background: rgba(20, 184, 166, 0.11);
+}
+.zf-team-card .zf-card-body {
+  border-top-color: rgba(20, 184, 166, 0.22);
+}
+.zf-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.zf-kind-pill.subagent {
+  color: #6366f1;
+  background: rgba(99, 102, 241, 0.14);
+}
+.zf-kind-pill.team {
+  color: #0f766e;
+  background: rgba(20, 184, 166, 0.16);
+}
+[data-theme='dark'] .zf-kind-pill.subagent {
+  color: #a5b4fc;
+  background: rgba(129, 140, 248, 0.2);
+}
+[data-theme='dark'] .zf-kind-pill.team {
+  color: #5eead4;
+  background: rgba(45, 212, 191, 0.18);
+}
+.zf-role-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.zf-card-summary {
+  padding: 0 12px 8px 34px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zf-dag-body {
+  border-top: 1px solid rgba(20, 184, 166, 0.22);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zf-dag-node {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--surface-bg);
+  border: 1px solid var(--border-color);
+  font-size: 12px;
+}
+.zf-dag-node.rollup {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 3px 8px;
+  font-size: 11px;
+}
+.zf-dag-node.dep {
+  display: inline-flex;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  border-radius: 999px;
+  margin-right: 4px;
+}
+.zf-dag-status {
+  width: 15px;
+  display: inline-flex;
+  justify-content: center;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+.zf-dag-status.done { color: #0f766e; }
+.zf-dag-status.error { color: var(--diff-del-text); }
+.zf-dag-status.running { color: var(--accent); }
+.zf-dag-status.idle { color: var(--text-muted); }
+.zf-dag-role {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.zf-dag-summary {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zf-dag-duration {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ---------- Smart sticky-bottom scroll ---------- */
+.zf-chat-sentinel {
+  height: 1px;
+}
+.zf-jump-bottom-wrap {
+  position: relative;
+  z-index: 30;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  margin: 0 0 -16px;
+}
+.zf-jump-bottom {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow-pop);
+  cursor: pointer;
+  animation: zf-jump-in 160ms ease-out;
+  transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+.zf-jump-bottom:hover {
+  background: var(--surface-bg);
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+@keyframes zf-jump-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 /* Diff lines: green + / red - */
