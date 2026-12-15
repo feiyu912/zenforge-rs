@@ -356,10 +356,33 @@ fn spawn_auto_approver(broker: Arc<ApprovalBroker>) {
     });
 }
 
+/// Locates an already-cached `playwright-mcp` binary under `$HOME/.npm/_npx` so
+/// `--browser` starts in <1s without stalling on an npm registry round-trip.
+fn find_cached_playwright_mcp() -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    let npx_root = PathBuf::from(home).join(".npm").join("_npx");
+    let entries = std::fs::read_dir(npx_root).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry
+            .path()
+            .join("node_modules")
+            .join(".bin")
+            .join("playwright-mcp");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 /// Command for the standard headless Playwright MCP server, enabled by
-/// `--browser`.
+/// `--browser`. Prefers an already-cached `playwright-mcp` binary to avoid
+/// `npx @latest` registry stalls; falls back to `npx -y @playwright/mcp`.
 fn playwright_mcp_command() -> Vec<String> {
-    ["npx", "-y", "@playwright/mcp@latest", "--headless"]
+    if let Some(cached) = find_cached_playwright_mcp() {
+        return vec![cached, "--headless".to_string()];
+    }
+    ["npx", "-y", "@playwright/mcp", "--headless"]
         .into_iter()
         .map(str::to_string)
         .collect()
@@ -705,15 +728,8 @@ mod tests {
     fn browser_flag_appends_the_playwright_mcp_server() {
         let args = parse(&["--browser"]).unwrap();
         assert!(args.browser);
-        assert_eq!(
-            args.mcp,
-            vec![vec![
-                "npx".to_string(),
-                "-y".to_string(),
-                "@playwright/mcp@latest".to_string(),
-                "--headless".to_string(),
-            ]]
-        );
+        assert_eq!(args.mcp, vec![playwright_mcp_command()]);
+        assert_eq!(args.mcp[0].last().map(String::as_str), Some("--headless"));
 
         // An explicit --mcp server stays alongside the browser server.
         let both = parse(&["--mcp", "bun", "server-b", "--", "--browser"]).unwrap();
