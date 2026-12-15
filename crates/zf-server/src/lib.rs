@@ -358,6 +358,7 @@ pub fn build_router(state: AppState) -> Router {
             "/config/runtime",
             get(runtime_config::get_runtime_config).post(runtime_config::set_runtime_config),
         )
+        .route("/workspaces/browse", get(runtime_config::browse_workspaces))
         .route(
             "/config/web",
             get(web_config::get_web_config).post(web_config::set_web_config),
