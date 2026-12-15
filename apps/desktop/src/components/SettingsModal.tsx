@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brain } from 'lucide-react';
+import { Brain, X } from 'lucide-react';
 import {
   api,
   effortLabel,
@@ -30,6 +30,8 @@ export interface SettingsModalProps {
   onThemeChange?: (theme: ThemeId) => void;
   deviceToken?: string;
   onDeviceTokenChange?: (token: string) => void;
+  /** Exchanges a pairing code entered in the Devices tab for a device token. */
+  onPairComplete?: (code: string) => void | Promise<void>;
 }
 
 type SectionId = SettingsSectionId;
@@ -252,8 +254,10 @@ export function SettingsModal({
   onThemeChange,
   deviceToken,
   onDeviceTokenChange,
+  onPairComplete,
 }: SettingsModalProps) {
   const [section, setSection] = useState<SectionId>(initialSection ?? 'appearance');
+  const [manualPairCode, setManualPairCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -718,6 +722,7 @@ export function SettingsModal({
     : typeof pairing?.lan_url === 'string'
       ? [pairing.lan_url]
       : [];
+  const pairUrl = typeof pairing?.pair_url === 'string' ? pairing.pair_url : '';
 
   return (
     <div
@@ -729,7 +734,7 @@ export function SettingsModal({
     >
       <div className="zf-modal" onClick={(e) => e.stopPropagation()}>
         <nav className="zf-modal-nav">
-          <div
+          <div className="zf-modal-nav-head"
             style={{
               fontSize: 11,
               fontWeight: 600,
@@ -759,8 +764,17 @@ export function SettingsModal({
             );
           })}
           <div className="zf-rail-spacer" />
-          <button className="zf-modal-nav-item" onClick={onClose}>
+          <button className="zf-modal-nav-item zf-modal-close-desktop" onClick={onClose}>
             Close
+          </button>
+          <button
+            type="button"
+            className="zf-icon-btn zf-mobile-only zf-modal-close-mobile"
+            onClick={onClose}
+            aria-label="Close settings"
+            title="Close"
+          >
+            <X size={18} />
           </button>
         </nav>
 
@@ -1931,26 +1945,46 @@ export function SettingsModal({
                   }}
                 >
                   {qrSrc && (
-                    <div
-                      style={{
-                        width: 180,
-                        height: 180,
-                        background: '#FFFFFF',
-                        borderRadius: 10,
-                        padding: 8,
-                        border: '1px solid var(--border-color)',
-                      }}
-                    >
-                      <img
-                        src={qrSrc}
-                        alt="Pairing QR code"
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: 180 }}>
+                      <div
                         style={{
-                          width: '100%',
-                          height: '100%',
-                          display: 'block',
-                          objectFit: 'contain',
+                          width: 180,
+                          height: 180,
+                          background: '#FFFFFF',
+                          borderRadius: 10,
+                          padding: 8,
+                          border: '1px solid var(--border-color)',
                         }}
-                      />
+                      >
+                        <img
+                          src={qrSrc}
+                          alt="Pairing QR code"
+                          style={{
+                            width: '100%',
+                            height: '100%',
+                            display: 'block',
+                            objectFit: 'contain',
+                          }}
+                        />
+                      </div>
+                      {pairUrl && (
+                        <a
+                          href={pairUrl}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          title="Open or copy pairing link"
+                          style={{
+                            fontSize: 10.5,
+                            lineHeight: 1.35,
+                            fontFamily: '"SF Mono", ui-monospace, monospace',
+                            color: 'var(--accent)',
+                            wordBreak: 'break-all',
+                            textAlign: 'center',
+                          }}
+                        >
+                          {pairUrl}
+                        </a>
+                      )}
                     </div>
                   )}
                   <div style={{ flex: 1, minWidth: 200 }}>
@@ -2008,6 +2042,35 @@ export function SettingsModal({
                         Expires: {String(pairing.expires_at)}
                       </div>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {onPairComplete && (
+                <div className="zf-field">
+                  <label>Pair With a Code</label>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      style={{ flex: 1, minWidth: 0 }}
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={manualPairCode}
+                      onChange={(e) =>
+                        setManualPairCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                      }
+                      placeholder="6-digit code…"
+                    />
+                    <button
+                      type="button"
+                      className="zf-btn primary"
+                      disabled={manualPairCode.length !== 6}
+                      onClick={() => {
+                        void onPairComplete(manualPairCode);
+                        setManualPairCode('');
+                      }}
+                    >
+                      Pair
+                    </button>
                   </div>
                 </div>
               )}

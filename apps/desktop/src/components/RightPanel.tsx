@@ -21,6 +21,8 @@ interface Props {
   approvals: ApprovalItem[];
   onResolveApproval: (id: string, decision: 'approved' | 'denied') => void | Promise<void>;
   onUnreadArtifacts?: () => void;
+  /** Closes the panel (used by the mobile overlay close button). */
+  onClose?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -696,7 +698,7 @@ function DesktopTab() {
   );
 }
 
-export function RightPanel({ activeTab, onTabChange, approvals, onResolveApproval, onUnreadArtifacts }: Props) {
+export function RightPanel({ activeTab, onTabChange, approvals, onResolveApproval, onUnreadArtifacts, onClose }: Props) {
   const tabs: Array<{ id: RightTab; label: string; badge?: number }> = [
     { id: 'changes', label: 'Changes' },
     { id: 'approvals', label: 'Approvals', badge: approvals.length },
@@ -713,8 +715,21 @@ export function RightPanel({ activeTab, onTabChange, approvals, onResolveApprova
           gap: 4,
           padding: '10px 10px 8px',
           borderBottom: '1px solid var(--border-color)',
+          overflowX: 'auto',
         }}
       >
+        {onClose && (
+          <button
+            type="button"
+            className="zf-icon-btn zf-mobile-only"
+            onClick={onClose}
+            title="Close panel"
+            aria-label="Close panel"
+            style={{ flexShrink: 0 }}
+          >
+            <X size={16} />
+          </button>
+        )}
         {tabs.map((tab) => {
           const active = tab.id === activeTab;
           return (

@@ -1044,3 +1044,304 @@ a:hover {
   object-fit: contain;
   background: var(--surface-bg);
 }
+
+/* ============================================================
+   Visibility helpers + mobile-only typography
+   ============================================================ */
+.zf-mobile-only {
+  display: none !important;
+}
+.zf-rail-label {
+  display: none;
+}
+
+/* ============================================================
+   Pair This Device card (unpaired LAN browser / 401)
+   ============================================================ */
+.zf-pair-screen {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px calc(20px + env(safe-area-inset-left)) 24px calc(20px + env(safe-area-inset-right));
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+.zf-pair-card {
+  width: 100%;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 28px 24px;
+  border-radius: 18px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  box-shadow: var(--shadow-pop);
+}
+.zf-pair-mark {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 22px;
+}
+.zf-pair-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 650;
+}
+.zf-pair-sub {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.zf-pair-input {
+  width: 100%;
+  text-align: center;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 0.32em;
+  padding: 12px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  outline: none;
+  font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+.zf-pair-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.zf-pair-error {
+  font-size: 12px;
+  color: var(--diff-del-text);
+}
+.zf-pair-submit {
+  width: 100%;
+  justify-content: center;
+  padding: 9px 14px;
+  font-size: 13.5px;
+}
+
+/* ============================================================
+   Mobile layout (< 768px) — desktop split view stays untouched
+   ============================================================ */
+@media (max-width: 767px) {
+  html,
+  body,
+  #root {
+    overflow-x: hidden;
+  }
+  .zf-mobile-only {
+    display: grid !important;
+  }
+  .zf-desktop-only {
+    display: none !important;
+  }
+
+  /* Sidebar shell dissolves so the rail and drawer can position fixed. */
+  .zf-sidebar-shell {
+    display: contents !important;
+  }
+
+  /* The icon rail becomes a fixed Bottom Tab Bar. */
+  .zf-rail {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(54px + env(safe-area-inset-bottom));
+    width: 100%;
+    flex: none;
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: stretch;
+    gap: 0;
+    padding: 0 4px env(safe-area-inset-bottom);
+    border-top: 1px solid var(--border-color);
+    background: var(--sidebar-bg);
+    z-index: 60;
+  }
+  .zf-rail-spacer {
+    display: none;
+  }
+  .zf-rail-btn {
+    flex: 1 1 0;
+    width: auto;
+    height: auto;
+    border-radius: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    padding: 6px 2px;
+  }
+  .zf-rail-btn:hover {
+    background: transparent;
+  }
+  .zf-rail-btn.active {
+    background: transparent;
+  }
+  .zf-rail-label {
+    display: block;
+    font-size: 10px;
+    line-height: 1.1;
+    font-weight: 550;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  /* Contextual conversation list becomes a fixed left overlay drawer. */
+  .zf-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 70;
+    width: min(82vw, 310px) !important;
+    min-width: 0;
+    max-width: none;
+    background: var(--sidebar-bg) !important;
+    border-right: 1px solid var(--border-color);
+    box-shadow: var(--shadow-pop);
+    transform: translateX(-104%);
+    transition: transform 180ms ease;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .zf-sidebar-shell.mobile-open .zf-sidebar {
+    transform: translateX(0);
+  }
+  .zf-mobile-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 12, 10, 0.45);
+    backdrop-filter: blur(2px);
+    z-index: 65;
+  }
+
+  /* Hide desktop split handles on mobile. */
+  .zf-split-handle {
+    display: none !important;
+  }
+
+  /* Main column sits above the bottom tab bar. */
+  .zf-main {
+    width: 100%;
+    padding-bottom: calc(54px + env(safe-area-inset-bottom));
+  }
+
+  /* Right context panel slides in as a full-width overlay drawer. */
+  .zf-panel {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    flex: none;
+    z-index: 75;
+    border-left: none;
+    background: var(--surface-bg);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  /* Topbar stays crisp on narrow widths. */
+  .zf-topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .zf-topbar-title {
+    font-size: 13px;
+  }
+
+  /* Chat spacing tightens for a 390px viewport. */
+  .zf-chat-scroll {
+    padding: 14px 14px 0;
+  }
+  .zf-chat-column {
+    gap: 14px;
+    padding-bottom: 16px;
+  }
+  .zf-composer-wrap {
+    padding: 8px 10px 12px;
+  }
+  .zf-composer {
+    border-radius: 18px;
+  }
+
+  /* Settings modal becomes full-screen with a horizontal tab bar on top. */
+  .zf-modal-backdrop {
+    place-items: stretch;
+  }
+  .zf-modal {
+    width: 100vw;
+    height: 100dvh;
+    max-width: 100vw;
+    max-height: 100dvh;
+    border: none;
+    border-radius: 0;
+    flex-direction: column;
+    box-shadow: none;
+  }
+  .zf-modal-nav {
+    width: 100%;
+    flex: 0 0 auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: calc(10px + env(safe-area-inset-top)) 10px 10px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-color);
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+  .zf-modal-nav-head,
+  .zf-modal-close-desktop {
+    display: none;
+  }
+  .zf-modal-close-mobile {
+    margin-left: auto;
+    flex-shrink: 0;
+    border: 1px solid var(--border-color);
+    background: var(--canvas-bg);
+  }
+  .zf-modal-nav-item {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    border: 1px solid var(--border-color);
+    background: var(--canvas-bg);
+  }
+  .zf-modal-content {
+    flex: 1;
+    min-height: 0;
+    padding: 16px 14px calc(20px + env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Multi-column grids collapse to a single column. */
+  .zf-grid-2,
+  .zf-theme-row {
+    grid-template-columns: 1fr;
+  }
+  .zf-page {
+    padding: 16px 14px;
+  }
+}

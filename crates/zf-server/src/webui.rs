@@ -2968,7 +2968,7 @@ function applyPairHost() {
   const authority = pairAuthority(raw);
   const hasPort = raw.includes(':') && !(raw.startsWith('[') && !raw.includes(']:'));
   $('pairSuffix').textContent = hasPort ? '' : `:${pairPortValue}`;
-  const url = authority ? `http://${authority}/#pair=${pairCodeValue}` : '';
+  const url = authority ? `http://${authority}/?pair=${pairCodeValue}` : '';
   $('pairUrl').textContent = url;
   if (!url) return;
   clearTimeout(pairQrTimer);
@@ -3019,12 +3019,14 @@ function showPairToast(msg, isErr) {
   setTimeout(() => el.classList.remove('show'), 3200);
 }
 
-// Completes a `#pair=123456` link opened on a mobile browser: exchanges the
-// code for a device token, saves it, clears the hash, reconnects and reloads.
+// Completes a `?pair=123456` (QR link) or `#pair=123456` link opened on a
+// mobile browser: exchanges the code for a device token, saves it, strips the
+// param, reconnects and reloads.
 async function completePairFromHash() {
-  const m = location.hash.match(/^#pair=(\d{6})$/);
-  if (!m) return;
-  const code = m[1];
+  const fromQuery = new URLSearchParams(location.search).get('pair');
+  const fromHash = location.hash.match(/^#pair=(\d{6})$/)?.[1];
+  const code = /^\d{6}$/.test(fromQuery || '') ? fromQuery : fromHash;
+  if (!code) return;
   const deviceName = (navigator.userAgent || '').slice(0, 48) || 'Mobile Browser';
   try {
     const res = await api('/pairing/complete', {

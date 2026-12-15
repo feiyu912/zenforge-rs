@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ApiError,
   api,
   applyLiveEvent,
   emptyLiveState,
@@ -44,6 +45,21 @@ function isActiveStatus(status?: string | null): boolean {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
+function isUnauthorized(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+/** Best-effort device label for `POST /pairing/complete` from the UA. */
+function guessDeviceName(): string {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  if (/iPhone/i.test(ua)) return 'iPhone';
+  if (/iPad/i.test(ua)) return 'iPad';
+  if (/Android/i.test(ua)) return 'Android';
+  if (/Macintosh/i.test(ua)) return 'Mac';
+  if (/Windows/i.test(ua)) return 'Windows';
+  return 'Mobile Browser';
+}
+
 export function App() {
   const [theme, setThemeState] = useState<ThemeId>(readTheme);
   const [section, setSection] = useState<NavSection>('chat');
@@ -75,6 +91,16 @@ export function App() {
   const [rightWidth, setRightWidth] = useState(340);
   const [rightTab, setRightTab] = useState<RightTab>('changes');
   const [dragging, setDragging] = useState<'left' | 'right' | null>(null);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
+  // Pairing state: a LAN phone that has no device token yet gets HTTP 401 on
+  // `/runs` and is shown a centered "Pair This Device" card. The initial
+  // `?pair=<code>` link from the QR code is exchanged automatically.
+  const [pairingRequired, setPairingRequired] = useState(false);
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
+  const [pairCode, setPairCode] = useState('');
+  const [reconnectNonce, setReconnectNonce] = useState(0);
 
   const wsRef = useRef<WebSocketMux | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
@@ -99,6 +125,7 @@ export function App() {
   const refreshRuns = useCallback(async () => {
     try {
       const res = await api.runs();
+      setPairingRequired(false);
       setRuns(res.runs ?? []);
       const workspaces = Array.from(
         new Set(
@@ -108,7 +135,10 @@ export function App() {
         ),
       );
       setKnownWorkspaces((prev) => Array.from(new Set([...prev, ...workspaces])));
-    } catch {
+    } catch (err) {
+      // A 401 with no token stored means this LAN browser still needs a
+      // pairing; a stale 401 that raced a just-completed pairing is ignored.
+      if (isUnauthorized(err) && !getToken()) setPairingRequired(true);
       /* keep last list */
     }
   }, []);
@@ -237,6 +267,9 @@ export function App() {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
       }
+      if (e.key === 'Escape') {
+        setMobileDrawerOpen(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -257,11 +290,12 @@ export function App() {
       ws.close();
       wsRef.current = null;
     };
-  }, [loadInitial]);
+  }, [loadInitial, reconnectNonce]);
 
   const handleSelectRun = useCallback(
     async (id: string) => {
       setSection('chat');
+      setMobileDrawerOpen(false);
       if (id === activeRunIdRef.current && history) return;
       wsRef.current?.unsubscribeRun();
       setActiveRunId(id);
@@ -425,6 +459,85 @@ export function App() {
   const handleDeviceTokenChange = useCallback((token: string) => {
     setDeviceToken(token);
     setToken(token);
+    if (token) {
+      setPairingRequired(false);
+      setPairError(null);
+    }
+    setReconnectNonce((n) => n + 1);
+  }, []);
+
+  const completePairing = useCallback(
+    async (rawCode: string) => {
+      const code = rawCode.replace(/\D/g, '').slice(0, 6);
+      if (code.length !== 6) {
+        setPairError('Enter the 6-digit pairing code from the desktop app.');
+        return;
+      }
+      setPairBusy(true);
+      setPairError(null);
+      try {
+        const res = await api.pairingComplete(code, guessDeviceName());
+        if (!res?.token) throw new Error('Pairing did not return a device token.');
+        setDeviceToken(res.token);
+        setToken(res.token);
+        setPairingRequired(false);
+        setPairCode('');
+        setReconnectNonce((n) => n + 1);
+      } catch (err) {
+        setPairError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setPairBusy(false);
+      }
+    },
+    [],
+  );
+
+  // Auto-pair from a QR link: `/?pair=123456` exchanges the code for a device
+  // token, persists it, strips the param, reconnects WS and loads data.
+  const autoPairRef = useRef(false);
+  useEffect(() => {
+    if (autoPairRef.current) return;
+    let code: string | null = null;
+    try {
+      code = new URLSearchParams(window.location.search).get('pair');
+    } catch {
+      code = null;
+    }
+    if (!code) return;
+    autoPairRef.current = true;
+    const clean = code.replace(/\D/g, '').slice(0, 6);
+    if (clean.length !== 6) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    setPairBusy(true);
+    setPairError(null);
+    api
+      .pairingComplete(clean, guessDeviceName())
+      .then((res) => {
+        if (res?.token) {
+          setDeviceToken(res.token);
+          setToken(res.token);
+          setPairingRequired(false);
+          setReconnectNonce((n) => n + 1);
+        }
+      })
+      .catch((err) => {
+        setPairingRequired(true);
+        setPairError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        try {
+          window.history.replaceState(null, '', window.location.pathname);
+        } catch {
+          /* ignore */
+        }
+        setPairBusy(false);
+      });
   }, []);
 
   const startDrag = useCallback(
@@ -465,13 +578,69 @@ export function App() {
 
   const pendingApprovals = approvals.length;
 
+  // Pairing gate: an unpaired LAN browser (HTTP 401 on `/runs`) sees a
+  // centered card to enter the 6-digit code manually, mirroring the QR flow.
+  if (pairingRequired) {
+    return (
+      <div className="zf-pair-screen" data-theme={theme}>
+        <form
+          className="zf-pair-card"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void completePairing(pairCode);
+          }}
+        >
+          <div className="zf-pair-mark">Z</div>
+          <h1 className="zf-pair-title">Pair This Device</h1>
+          <p className="zf-pair-sub">
+            Enter the 6-digit code shown in ZenForge on your desktop (Settings → Devices →
+            Generate Pairing QR), or scan the QR code with your phone.
+          </p>
+          <input
+            className="zf-pair-input"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            pattern="[0-9]*"
+            maxLength={6}
+            placeholder="000000"
+            value={pairCode}
+            onChange={(e) => setPairCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            disabled={pairBusy}
+            aria-label="6-digit pairing code"
+          />
+          {pairError && <div className="zf-pair-error">{pairError}</div>}
+          <button
+            type="submit"
+            className="zf-btn primary zf-pair-submit"
+            disabled={pairBusy || pairCode.length !== 6}
+          >
+            {pairBusy ? 'Connecting…' : 'Connect'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="zf-shell" data-theme={theme}>
+      {mobileDrawerOpen && (
+        <div
+          className="zf-mobile-backdrop"
+          onClick={() => setMobileDrawerOpen(false)}
+          aria-hidden
+        />
+      )}
       <Sidebar
         section={section}
-        onSection={setSection}
+        onSection={(next) => {
+          setSection(next);
+          setMobileDrawerOpen(false);
+        }}
         onOpenSettings={() => setSettingsOpen(true)}
-        onNewConversation={handleNewConversation}
+        onNewConversation={() => {
+          handleNewConversation();
+          setMobileDrawerOpen(false);
+        }}
         runs={runs}
         activeRunId={activeRunId}
         streamingRunId={streamingRunId}
@@ -482,6 +651,8 @@ export function App() {
         knownWorkspaces={knownWorkspaces}
         onWorkspaceChange={handleWorkspaceChange}
         width={sidebarWidth}
+        mobileOpen={mobileDrawerOpen}
+        onMobileClose={() => setMobileDrawerOpen(false)}
       />
 
       {!sidebarCollapsed && (
@@ -518,6 +689,7 @@ export function App() {
           rightOpen={rightOpen}
           onToggleRight={() => setRightOpen((o) => !o)}
           pendingApprovals={pendingApprovals}
+          onOpenMobileMenu={() => setMobileDrawerOpen(true)}
         />
       )}
 
@@ -566,6 +738,7 @@ export function App() {
               onTabChange={setRightTab}
               approvals={approvals}
               onResolveApproval={handleResolveApproval}
+              onClose={() => setRightOpen(false)}
             />
           </aside>
         </>
@@ -580,6 +753,7 @@ export function App() {
         onThemeChange={setTheme}
         deviceToken={deviceToken}
         onDeviceTokenChange={handleDeviceTokenChange}
+        onPairComplete={completePairing}
       />
     </div>
   );
