@@ -77,6 +77,8 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        # Scan the pairing QR code shown in the Mac app's Settings → Pairing card.
+        INFOPLIST_KEY_NSCameraUsageDescription: "Scan ZenForge pairing QR codes on your Mac to connect securely."
         TARGETED_DEVICE_FAMILY: "1"
         # Reach the Mac's zf-server over LAN http:// while testing.
         # Set DEVELOPMENT_TEAM for physical-device builds.
