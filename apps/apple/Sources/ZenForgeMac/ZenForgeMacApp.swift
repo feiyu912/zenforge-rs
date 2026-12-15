@@ -27,6 +27,7 @@ struct ZenForgeMacApp: App {
     private func initialConnect() async {
         client.connect()
         _ = try? await client.listApprovals()
+        _ = try? await client.fetchRuntimeConfig()
         _ = try? await client.listRuns()
         _ = try? await client.listBots()
         _ = try? await client.listDevices()
