@@ -21,7 +21,8 @@ struct ZenForgeMacApp: App {
                 .frame(minWidth: 980, minHeight: 640)
                 .task { await initialConnect() }
         }
-        .windowToolbarStyle(.unifiedCompact)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1280, height: 820)
     }
 
     private func initialConnect() async {

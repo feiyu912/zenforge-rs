@@ -9,7 +9,10 @@ struct MacRootView: View {
     @State private var selection: Destination?
     @State private var showSettings = false
     @State private var showCreateBot = false
+    @State private var showSidebar = true
     @State private var showInspector = true
+    @State private var showSearch = false
+    @State private var searchText = ""
     @State private var inspectorTab: InspectorTab = .approvals
     @State private var chatModel: ChatModel
 
@@ -56,18 +59,23 @@ struct MacRootView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
-            detail
+        HStack(spacing: 0) {
+            if showSidebar {
+                sidebar
+                    .frame(width: 248)
+                    .transition(.move(edge: .leading))
+            }
+            mainStage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showInspector {
+                inspector
+                    .frame(width: 340)
+                    .transition(.move(edge: .trailing))
+            }
         }
-        .inspector(isPresented: $showInspector) {
-            inspector
-                .inspectorColumnWidth(min: 280, ideal: 340, max: 460)
-        }
+        .background(Theme.canvas)
         .environment(\.zenforge, client)
         .environment(chatModel)
-        .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $showSettings) {
             MacSettingsView(client: client)
                 .environment(\.zenforge, client)
@@ -75,11 +83,6 @@ struct MacRootView: View {
         .sheet(isPresented: $showCreateBot) {
             CreateBotSheet()
                 .environment(\.zenforge, client)
-        }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                inspectorButton
-            }
         }
         .onAppear {
             selection = selection ?? client.runs.first.map { .run($0.runId) } ?? .newChat
@@ -92,68 +95,123 @@ struct MacRootView: View {
         }
     }
 
-    // MARK: - Inspector toggle
-
-    private var inspectorButton: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                showInspector.toggle()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "sidebar.right")
-                if !client.approvals.isEmpty {
-                    Text("\(client.approvals.count)")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.secondary, in: Capsule())
-                }
-            }
-        }
-        .help(showInspector ? "Hide Inspector" : "Show Inspector")
-        .accessibilityLabel("Inspector")
-        .accessibilityValue(showInspector ? "Shown" : "Hidden")
-    }
-
     // MARK: - Sidebar
 
     private var sidebar: some View {
-        List(selection: $selection) {
-            Section {
-                Label("New Conversation", systemImage: "square.and.pencil")
-                    .tag(Destination.newChat as Destination?)
-            }
-
-            Section {
-                workspaceSwitcher
-            }
-
-            Section {
-                Label("Bots", systemImage: "cpu")
-                    .tag(Destination.bots as Destination?)
-            }
-
-            workspaceSections
-
-            Section {
-                Button {
-                    showSettings = true
-                } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .buttonStyle(.plain)
-            }
+        VStack(spacing: 0) {
+            sidebarHeader
+            sidebarBody
+            sidebarFooter
         }
-        .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            connectionFooter
+        .background(Theme.sidebar)
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Theme.border).frame(width: 1)
         }
     }
 
-    private var workspaceSwitcher: some View {
+    private var sidebarHeader: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showSidebar.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Sidebar")
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) { showSearch.toggle() }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(showSearch ? Theme.textPrimary : Theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Search Conversations")
+
+                Spacer(minLength: 0)
+            }
+
+            if showSearch {
+                TextField("Search…", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .hairline(Theme.border, radius: 8)
+            }
+
+            Button {
+                selection = .newChat
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("New Conversation")
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .frame(maxWidth: .infinity)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+                .hairline(Theme.border, radius: 8)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.top, 38)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+
+    private var sidebarBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                navRow(title: "Automations", systemImage: "clock", selected: selection == .bots) {
+                    selection = .bots
+                }
+                workspaceMenuRow
+            }
+            .padding(.horizontal, 8)
+
+            Rectangle()
+                .fill(Theme.borderSubtle)
+                .frame(height: 1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+            conversationsList
+        }
+    }
+
+    private func navRow(title: String, systemImage: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12.5))
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 13))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .frame(maxWidth: .infinity)
+            .background(selected ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var workspaceMenuRow: some View {
         Menu {
             ForEach(client.knownWorkspaces, id: \.self) { path in
                 Button {
@@ -166,29 +224,92 @@ struct MacRootView: View {
                     }
                 }
             }
-            if !client.knownWorkspaces.isEmpty {
-                Divider()
-            }
+            if !client.knownWorkspaces.isEmpty { Divider() }
             Button {
                 chooseWorkspaceFolder()
             } label: {
                 Label("Choose Folder…", systemImage: "folder")
             }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Image(systemName: "folder")
-                    .foregroundStyle(.secondary)
-                Text(currentWorkspaceLabel)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .font(.system(size: 12.5))
+                    .frame(width: 16)
+                Text("Workspaces")
+                    .font(.system(size: 13))
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 9))
+                    .foregroundStyle(Theme.textMuted)
             }
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
         .help(client.currentWorkspace.isEmpty ? "Workspace" : client.currentWorkspace)
+    }
+
+    private var conversationsList: some View {
+        let query = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        let filtered = query.isEmpty ? client.runs : client.runs.filter { $0.title.lowercased().contains(query) }
+        let groups = Dictionary(grouping: filtered) { run in
+            run.workspace.flatMap { $0.isEmpty ? nil : $0 } ?? "No Workspace"
+        }
+        return LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(groups.keys.sorted(), id: \.self) { key in
+                Text(ZenForgeClient.workspaceName(of: key))
+                    .font(.system(size: 11, weight: .semibold))
+                    .textCase(.uppercase)
+                    .foregroundStyle(Theme.textMuted)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                ForEach(groups[key] ?? []) { run in
+                    ConversationRow(
+                        run: run,
+                        selected: selection == .run(run.runId),
+                        running: isRunning(run)
+                    ) {
+                        selection = .run(run.runId)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 12)
+    }
+
+    private func isRunning(_ run: RunSummary) -> Bool {
+        run.status == "running" || client.isStreaming(run.runId)
+    }
+
+    private var sidebarFooter: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(Theme.border).frame(height: 1)
+            Button {
+                showSettings = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12.5))
+                        .frame(width: 16)
+                    Text("Settings")
+                        .font(.system(size: 13))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 16)
+                .frame(height: 42)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private var currentWorkspaceLabel: String {
@@ -214,46 +335,145 @@ struct MacRootView: View {
         _ = try? await client.listRuns()
     }
 
-    @ViewBuilder
-    private var workspaceSections: some View {
-        let groups = Dictionary(grouping: client.runs) { run in
-            run.workspace.flatMap { $0.isEmpty ? nil : $0 } ?? "No Workspace"
+    // MARK: - Main stage
+
+    private var mainStage: some View {
+        VStack(spacing: 0) {
+            topHeader
+            detail
         }
-        ForEach(groups.keys.sorted(), id: \.self) { key in
-            Section(ZenForgeClient.workspaceName(of: key)) {
-                ForEach(groups[key] ?? []) { run in
-                    RunRow(run: run)
-                        .tag(Destination.run(run.runId) as Destination?)
+        .background(Theme.canvas)
+    }
+
+    private var topHeader: some View {
+        HStack(spacing: 10) {
+            if !showSidebar {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showSidebar = true }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Show Sidebar")
+            }
+
+            breadcrumb
+            Spacer(minLength: 0)
+
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(client.wsConnected ? Color(hex: 0x34C759) : Color(hex: 0xFFB020))
+                    .frame(width: 6, height: 6)
+            }
+            .help(client.wsConnected ? "WebSocket connected" : "Offline")
+
+            Menu {
+                Button("New Conversation") { selection = .newChat }
+                Button("Automations") { selection = .bots }
+                Divider()
+                Button("Settings…") { showSettings = true }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { showInspector.toggle() }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                    if !client.approvals.isEmpty {
+                        Circle()
+                            .fill(Color(hex: 0xFF453A))
+                            .frame(width: 6, height: 6)
+                            .offset(x: -3, y: 3)
+                    }
                 }
             }
+            .buttonStyle(.plain)
+            .help(showInspector ? "Hide Inspector" : "Show Inspector")
+            .accessibilityLabel("Inspector")
+            .accessibilityValue(showInspector ? "Shown" : "Hidden")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+        .background(Theme.canvas)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
         }
     }
 
-    private var connectionFooter: some View {
-        HStack(spacing: 6) {
-            StatusDot(connected: client.wsConnected)
-            Text(client.wsConnected ? "Connected" : "Offline")
-            Spacer()
-            Text(client.baseURL.host ?? "")
+    private var breadcrumb: some View {
+        HStack(spacing: 7) {
+            Text(workspaceTitle())
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textMuted)
                 .lineLimit(1)
-                .truncationMode(.middle)
+            Text("/")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textMuted)
+            Text(conversationTitle)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
     }
 
-    // MARK: - Detail
+    private var conversationTitle: String {
+        switch selection ?? .newChat {
+        case .run(let runId):
+            return client.runs.first { $0.runId == runId }?.title ?? "Run"
+        case .newChat:
+            return "New Conversation"
+        case .bots:
+            return "Automations"
+        }
+    }
+
+    private func workspaceTitle() -> String {
+        if selection == .bots { return "Workspace" }
+        if case .run(let runId) = selection,
+           let workspace = client.runs.first(where: { $0.runId == runId })?.workspace,
+           !workspace.isEmpty {
+            return ZenForgeClient.workspaceName(of: workspace)
+        }
+        return currentWorkspaceLabel
+    }
 
     @ViewBuilder
     private var detail: some View {
         switch selection ?? .newChat {
         case .run(let runId):
-            MacChatView(client: client, runId: runId, chatModel: chatModel)
+            MacChatView(
+                client: client,
+                runId: runId,
+                chatModel: chatModel,
+                workspaceName: workspaceTitle(),
+                onOpenSettings: { showSettings = true },
+                onSelectWorkspace: { chooseWorkspaceFolder() }
+            )
         case .newChat:
-            MacChatView(client: client, runId: nil, chatModel: chatModel)
+            MacChatView(
+                client: client,
+                runId: nil,
+                chatModel: chatModel,
+                workspaceName: currentWorkspaceLabel,
+                onOpenSettings: { showSettings = true },
+                onSelectWorkspace: { chooseWorkspaceFolder() }
+            )
         case .bots:
             MacBotsView(client: client, showCreateBot: $showCreateBot)
         }
@@ -263,18 +483,12 @@ struct MacRootView: View {
 
     private var inspector: some View {
         VStack(spacing: 0) {
-            Picker("Inspector", selection: $inspectorTab) {
-                ForEach(InspectorTab.allCases) { tab in
-                    Label(tab.title, systemImage: tab.systemImage)
-                        .tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            inspectorTabs
+                .padding(.horizontal, 12)
+                .padding(.top, 38)
+                .padding(.bottom, 10)
 
-            Divider()
+            Rectangle().fill(Theme.border).frame(height: 1)
 
             Group {
                 switch inspectorTab {
@@ -290,38 +504,80 @@ struct MacRootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Theme.sidebar)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Theme.border).frame(width: 1)
+        }
+    }
+
+    private var inspectorTabs: some View {
+        HStack(spacing: 2) {
+            ForEach(InspectorTab.allCases) { tab in
+                let active = inspectorTab == tab
+                Button {
+                    inspectorTab = tab
+                } label: {
+                    Text(tab.title)
+                        .font(.system(size: 12, weight: active ? .semibold : .regular))
+                        .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
+                        .frame(maxWidth: .infinity)
+                        .background(active ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+        .hairline(Theme.border, radius: 10)
     }
 }
 
-private struct RunRow: View {
+private struct ConversationRow: View {
     let run: RunSummary
+    let selected: Bool
+    let running: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(run.title)
-                .font(.callout)
-                .lineLimit(1)
-            HStack(spacing: 6) {
-                Text(run.status)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(statusColor)
-                Text("· \(run.turnCount) turns")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(run.title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if running {
+                    Circle()
+                        .fill(Theme.accentBlue)
+                        .frame(width: 6, height: 6)
+                } else if let stamp = seqLabel(run) {
+                    Text(stamp)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textMuted)
+                }
             }
+            .padding(.horizontal, 8)
+            .frame(height: 32)
+            .frame(maxWidth: .infinity)
+            .background(
+                selected ? Theme.surfaceHover : (hovering ? Theme.surface.opacity(0.6) : .clear),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 2)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 
-    private var statusColor: Color {
-        switch run.status {
-        case "running": return .blue
-        case "completed": return .green
-        case "failed": return .red
-        case "cancelled": return .orange
-        default: return .secondary
-        }
+    private func seqLabel(_ run: RunSummary) -> String? {
+        guard run.seq > 0 else { return nil }
+        if run.seq >= 1000 { return "\(run.seq / 1000)k" }
+        return "\(run.seq)"
     }
 }
 
@@ -329,33 +585,49 @@ private struct MacApprovalsView: View {
     let client: ZenForgeClient
 
     var body: some View {
-        Group {
+        ScrollView {
             if client.approvals.isEmpty {
-                ContentUnavailableView(
-                    "No Pending Approvals",
-                    systemImage: "checkmark.shield",
-                    description: Text("Runs that need your permission will show up here.")
-                )
+                emptyState
             } else {
-                List(client.approvals) { approval in
-                    VStack(alignment: .leading, spacing: 10) {
-                        ApprovalBanner(approval: approval)
-                        HStack {
-                            Spacer()
-                            Button("Deny", role: .destructive) {
-                                Task { _ = try? await client.resolveApproval(id: approval.id, decision: .denied) }
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(client.approvals) { approval in
+                        VStack(alignment: .leading, spacing: 10) {
+                            ApprovalBanner(approval: approval)
+                            HStack(spacing: 8) {
+                                Spacer()
+                                Button("Deny") {
+                                    Task { _ = try? await client.resolveApproval(id: approval.id, decision: .denied) }
+                                }
+                                .buttonStyle(ThemeSecondaryButton())
+                                Button("Approve") {
+                                    Task { _ = try? await client.resolveApproval(id: approval.id, decision: .approved) }
+                                }
+                                .buttonStyle(ThemePrimaryButton())
                             }
-                            Button("Approve") {
-                                Task { _ = try? await client.resolveApproval(id: approval.id, decision: .approved) }
-                            }
-                            .keyboardShortcut(.defaultAction)
                         }
                     }
-                    .padding(.vertical, 6)
                 }
+                .padding(12)
             }
         }
-        .navigationTitle("Approvals")
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "checkmark.shield")
+                .font(.system(size: 20))
+                .foregroundStyle(Theme.textMuted)
+            Text("No Pending Approvals")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.textSecondary)
+            Text("Runs that need your permission will show up here.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.textMuted)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 42)
+        .padding(.horizontal, 20)
     }
 }
 
