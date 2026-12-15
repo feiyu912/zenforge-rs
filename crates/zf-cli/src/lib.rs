@@ -10,6 +10,7 @@
 //! actions drive is injected, so the binary can pass its provider-backed client
 //! while tests pass a scripted one.
 
+pub mod acp;
 pub mod chat;
 
 use std::ffi::OsString;
