@@ -104,36 +104,71 @@ impl ProviderKind {
 }
 
 /// How hard the active model is asked to think. `Auto` leaves the choice to
-/// the provider; the rest are advisory hints surfaced to the client and
-/// stored in the config file.
+/// the provider and `Off` disables reasoning; the rest are advisory hints
+/// surfaced to the client and stored in the config file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    Off,
     #[default]
     Auto,
     Low,
     Medium,
     High,
+    #[serde(alias = "extra_high", alias = "extrahigh")]
+    Xhigh,
+    #[serde(alias = "maximum")]
+    Max,
 }
 
 impl ReasoningEffort {
     /// Parses the storage/wire name; `None` for anything unknown.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" | "" => Some(Self::Auto),
+            "" => Some(Self::Auto),
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
             "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
+            "medium" | "med" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" | "x_high" | "extra_high" | "extrahigh" | "extra-high" => Some(Self::Xhigh),
+            "max" | "maximum" => Some(Self::Max),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Off => "off",
             Self::Auto => "auto",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    fn to_model_effort(self) -> zf_model::ReasoningEffort {
+        match self {
+            Self::Off => zf_model::ReasoningEffort::Off,
+            Self::Auto => zf_model::ReasoningEffort::Auto,
+            Self::Low => zf_model::ReasoningEffort::Low,
+            Self::Medium => zf_model::ReasoningEffort::Medium,
+            Self::High => zf_model::ReasoningEffort::High,
+            Self::Xhigh => zf_model::ReasoningEffort::XHigh,
+            Self::Max => zf_model::ReasoningEffort::Max,
+        }
+    }
+}
+
+/// Effort levels the active provider/model honours; the fake offline provider
+/// only accepts `auto`.
+pub fn supported_efforts(provider: ProviderKind) -> Vec<&'static str> {
+    match provider {
+        ProviderKind::Fake => vec!["auto"],
+        ProviderKind::Openai | ProviderKind::Anthropic | ProviderKind::Opencode => {
+            vec!["off", "auto", "low", "medium", "high", "xhigh", "max"]
         }
     }
 }
@@ -205,12 +240,7 @@ impl ModelConfig {
         &self,
         effort: ReasoningEffort,
     ) -> Result<Arc<dyn ModelClient>, String> {
-        let model_effort = match effort {
-            ReasoningEffort::Auto => Some(zf_model::ReasoningEffort::Auto),
-            ReasoningEffort::Low => Some(zf_model::ReasoningEffort::Low),
-            ReasoningEffort::Medium => Some(zf_model::ReasoningEffort::Medium),
-            ReasoningEffort::High => Some(zf_model::ReasoningEffort::High),
-        };
+        let model_effort = Some(effort.to_model_effort());
         match self.provider {
             ProviderKind::Fake => Ok(Arc::new(FakeModel::new(vec![
                 zf_model::CompletionResponse::text("(fake provider) no model configured"),
@@ -325,6 +355,8 @@ pub struct ModelConfigDocument {
     pub active: ModelConfigView,
     pub active_profile: String,
     pub reasoning_effort: &'static str,
+    /// Effort levels the active provider/model honours.
+    pub supported_efforts: Vec<&'static str>,
     pub profiles: Vec<ModelProfileView>,
 }
 
@@ -409,6 +441,7 @@ impl StoredConfig {
             },
             active_profile: id,
             reasoning_effort: self.reasoning_effort.as_str(),
+            supported_efforts: supported_efforts(config.provider),
             profiles: self
                 .profiles
                 .iter()
@@ -908,6 +941,30 @@ mod tests {
         assert_eq!(ReasoningEffort::parse(""), Some(ReasoningEffort::Auto));
         assert_eq!(ReasoningEffort::parse("extreme"), None);
         assert_eq!(ReasoningEffort::Auto.as_str(), "auto");
+        assert_eq!(ReasoningEffort::parse("off"), Some(ReasoningEffort::Off));
+        assert_eq!(
+            ReasoningEffort::parse("extra_high"),
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse("extrahigh"),
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse("xhigh"),
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse("maximum"),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(ReasoningEffort::Max.as_str(), "max");
+        assert_eq!(
+            supported_efforts(ProviderKind::Fake),
+            vec!["auto"],
+            "fake only supports auto"
+        );
+        assert_eq!(supported_efforts(ProviderKind::Anthropic).len(), 7);
     }
 
     #[test]

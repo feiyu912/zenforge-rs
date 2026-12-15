@@ -20,47 +20,83 @@ use zf_core::{Message, Result, TokenUsage, ToolCall, ToolSpec};
 
 /// How much hidden reasoning a provider should spend on a request.
 ///
-/// `Auto` leaves the choice to the provider and omits the field from the
-/// wire body, exactly like an absent value.
+/// `Off` disables reasoning entirely and omits it from the wire body, just
+/// like `Auto` leaves the provider's default in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
+    Off,
     #[default]
     Auto,
     Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
+    /// Every canonical effort level, ordered from least to most reasoning.
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Auto,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
     /// Parses a case-insensitive effort spelling; `None` for unknown values.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
             "auto" => Some(Self::Auto),
             "low" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" | "x_high" | "extra_high" | "extrahigh" | "extra-high" => Some(Self::XHigh),
+            "max" | "maximum" => Some(Self::Max),
             _ => None,
         }
     }
 
-    /// OpenAI `reasoning_effort` string, or `None` for [`Self::Auto`].
-    pub fn openai_value(self) -> Option<&'static str> {
+    /// Canonical wire/storage spelling.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => None,
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
-    /// Anthropic `thinking.budget_tokens`, or `None` for [`Self::Auto`].
+    /// OpenAI `reasoning_effort` string, or `None` when the field must be
+    /// omitted (`Off` and [`Self::Auto`]).
+    pub fn openai_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off | Self::Auto => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    /// Anthropic `thinking.budget_tokens`, or `None` when thinking is omitted
+    /// (`Off` and [`Self::Auto`]).
     pub fn anthropic_budget(self) -> Option<u32> {
         match self {
-            Self::Auto => None,
+            Self::Off | Self::Auto => None,
             Self::Low => Some(1024),
             Self::Medium => Some(4096),
             Self::High => Some(16384),
+            Self::XHigh => Some(32768),
+            Self::Max => Some(65536),
         }
     }
 }
@@ -229,6 +265,38 @@ mod tests {
         );
         assert_eq!(ReasoningEffort::parse("bogus"), None);
         assert!("bogus".parse::<ReasoningEffort>().is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_supports_off_xhigh_and_max_aliases() {
+        assert_eq!(ReasoningEffort::parse("OFF"), Some(ReasoningEffort::Off));
+        for alias in ["xhigh", "x_high", "extra_high", "extrahigh", "extra-high"] {
+            assert_eq!(
+                ReasoningEffort::parse(alias),
+                Some(ReasoningEffort::XHigh),
+                "alias {alias}"
+            );
+        }
+        assert_eq!(
+            ReasoningEffort::parse("maximum"),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(ReasoningEffort::Max.as_str(), "max");
+        assert_eq!(ReasoningEffort::XHigh.as_str(), "xhigh");
+        assert_eq!(ReasoningEffort::Off.as_str(), "off");
+        assert_eq!(ReasoningEffort::Off.openai_value(), None);
+        assert_eq!(ReasoningEffort::XHigh.openai_value(), Some("xhigh"));
+        assert_eq!(ReasoningEffort::Max.openai_value(), Some("max"));
+        assert_eq!(ReasoningEffort::Off.anthropic_budget(), None);
+        assert!(
+            ReasoningEffort::XHigh.anthropic_budget().unwrap()
+                > ReasoningEffort::High.anthropic_budget().unwrap()
+        );
+        assert!(
+            ReasoningEffort::Max.anthropic_budget().unwrap()
+                > ReasoningEffort::XHigh.anthropic_budget().unwrap()
+        );
+        assert_eq!(ReasoningEffort::ALL.len(), 7);
     }
 
     #[test]

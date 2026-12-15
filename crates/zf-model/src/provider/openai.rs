@@ -725,6 +725,12 @@ mod tests {
             serde_json::to_value(client.build_body(&auto)).unwrap()["reasoning_effort"],
             Value::Null
         );
+        let off = CompletionRequest::new(vec![Message::user("hi")])
+            .with_reasoning_effort(Some(ReasoningEffort::Off));
+        assert_eq!(
+            serde_json::to_value(client.build_body(&off)).unwrap()["reasoning_effort"],
+            Value::Null
+        );
     }
 
     #[test]
@@ -734,6 +740,8 @@ mod tests {
             (ReasoningEffort::Low, "low"),
             (ReasoningEffort::Medium, "medium"),
             (ReasoningEffort::High, "high"),
+            (ReasoningEffort::XHigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
         ] {
             let request = CompletionRequest::new(vec![Message::user("hi")])
                 .with_reasoning_effort(Some(effort));
