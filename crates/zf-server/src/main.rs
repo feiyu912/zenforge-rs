@@ -61,6 +61,15 @@ impl Provider {
     }
 }
 
+/// Default data directory: `$HOME/.zenforge-rs` when `HOME` is set, else the
+/// relative `.zenforge-rs` (the previous behaviour).
+fn default_data_dir() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home).join(".zenforge-rs"),
+        _ => PathBuf::from(".zenforge-rs"),
+    }
+}
+
 /// Command-line arguments for the server binary.
 struct Args {
     addr: String,
@@ -101,7 +110,7 @@ impl Args {
         I: Iterator<Item = String>,
     {
         let mut addr = String::from("127.0.0.1:8787");
-        let mut data_dir = PathBuf::from(".zenforge-rs");
+        let mut data_dir = default_data_dir();
         let mut provider = Provider::Fake;
         let mut provider_explicit = false;
         let mut policy = None;
@@ -711,7 +720,17 @@ mod tests {
         assert!(!args.browser);
         assert!(!args.subagents);
         assert!(!args.computer_use);
+        assert_eq!(args.data_dir, default_data_dir());
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            assert_eq!(args.data_dir, PathBuf::from(home).join(".zenforge-rs"));
+        } else {
+            assert_eq!(args.data_dir, PathBuf::from(".zenforge-rs"));
+        }
         assert!(!parse(&["--no-streaming"]).unwrap().streaming);
+        assert_eq!(
+            parse(&["--data-dir", "/tmp/zf-data"]).unwrap().data_dir,
+            PathBuf::from("/tmp/zf-data")
+        );
     }
 
     #[test]
