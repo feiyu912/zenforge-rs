@@ -120,6 +120,24 @@ pub struct CreateBotRequest {
     pub enabled: Option<bool>,
 }
 
+/// Request body of `POST /bots/{id}`; every field is optional so an operator
+/// can change one thing at a time.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UpdateBotRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub schedule_spec: Option<String>,
+    #[serde(default)]
+    pub allow_overlap: Option<bool>,
+    #[serde(default)]
+    pub max_wall_time_secs: Option<u64>,
+}
+
 /// One trigger attempt recorded by the supervisor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BotActivity {
@@ -268,6 +286,63 @@ impl BotSupervisor {
         };
         let _ = self.persist_bots(&snapshot);
         Ok(bot)
+    }
+
+    /// Updates the editable fields of an existing bot, persisting to
+    /// `bots.json`. Omitted fields keep their stored values; a present but
+    /// blank `name` or an invalid `schedule_spec` is rejected.
+    pub fn update(
+        &self,
+        id: &str,
+        request: UpdateBotRequest,
+    ) -> Result<Option<BotDefinition>, String> {
+        if let Some(name) = request.name.as_deref()
+            && name.trim().is_empty()
+        {
+            return Err("bot name is required".to_string());
+        }
+        let spec = match request.schedule_spec {
+            Some(spec) => {
+                let spec = normalize_spec(Some(spec));
+                if let Some(spec) = &spec {
+                    zf_schedule::Spec::parse(spec).map_err(|error| error.to_string())?;
+                }
+                Some(spec)
+            }
+            None => None,
+        };
+        let mut bots = self
+            .inner
+            .bots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(bot) = bots.get_mut(id) else {
+            return Ok(None);
+        };
+        if let Some(name) = request.name {
+            bot.name = name.trim().to_string();
+        }
+        if let Some(description) = request.description {
+            bot.description = description.trim().to_string();
+        }
+        if let Some(instructions) = request.instructions {
+            bot.instructions = instructions;
+        }
+        if let Some(spec) = spec {
+            bot.schedule_spec = spec;
+        }
+        if let Some(allow_overlap) = request.allow_overlap {
+            bot.allow_overlap = allow_overlap;
+        }
+        if let Some(max_wall_time_secs) = request.max_wall_time_secs {
+            bot.max_wall_time_secs = Some(max_wall_time_secs);
+        }
+        bot.updated_at = Utc::now();
+        let updated = bot.clone();
+        let snapshot = bots.clone();
+        drop(bots);
+        let _ = self.persist_bots(&snapshot);
+        Ok(Some(updated))
     }
 
     /// Flips a bot's `enabled` flag (or sets it to `enabled` when given).
@@ -646,7 +721,10 @@ pub fn trigger(
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/bots", get(list_bots).post(create_bot))
-        .route("/bots/{id}", get(get_bot).delete(delete_bot))
+        .route(
+            "/bots/{id}",
+            get(get_bot).post(update_bot).delete(delete_bot),
+        )
         .route("/bots/{id}/toggle", post(toggle_bot))
         .route("/bots/{id}/trigger", post(trigger_bot))
         .route("/bots/{id}/activity", get(bot_activity))
@@ -704,6 +782,25 @@ async fn get_bot(State(state): State<AppState>, UrlPath(id): UrlPath<String>) ->
     match supervisor.get(&id) {
         Some(bot) => Json(bot).into_response(),
         None => unknown_bot(&id),
+    }
+}
+
+async fn update_bot(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(supervisor) = state.bots.as_ref() else {
+        return not_configured();
+    };
+    let request: UpdateBotRequest = match serde_json::from_value(body) {
+        Ok(request) => request,
+        Err(error) => return bad_request(error),
+    };
+    match supervisor.update(&id, request) {
+        Ok(Some(bot)) => Json(bot).into_response(),
+        Ok(None) => unknown_bot(&id),
+        Err(error) => bad_request(error),
     }
 }
 
@@ -894,6 +991,82 @@ mod tests {
         assert_eq!(bots[0].id, id);
         assert_eq!(bots[0].schedule_spec.as_deref(), Some("every 1h"));
         assert!(reopened.activity(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_bot_persists_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BotSupervisor::open(dir.path()).unwrap();
+        let app = build_router(state(dir.path(), supervisor.clone()));
+
+        let created = response_json(
+            app.clone()
+                .oneshot(post_json(
+                    "/bots",
+                    json!({ "name": "Before", "instructions": "old prompt" }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                &format!("/bots/{id}"),
+                json!({
+                    "name": "After",
+                    "description": "updated desc",
+                    "instructions": "new prompt",
+                    "schedule_spec": "every 30m",
+                    "allow_overlap": true,
+                    "max_wall_time_secs": 120,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let updated = response_json(response).await;
+        assert_eq!(updated["id"], id.as_str());
+        assert_eq!(updated["name"], "After");
+        assert_eq!(updated["description"], "updated desc");
+        assert_eq!(updated["instructions"], "new prompt");
+        assert_eq!(updated["schedule_spec"], "every 30m");
+        assert_eq!(updated["allow_overlap"], true);
+        assert_eq!(updated["max_wall_time_secs"], 120);
+
+        // The updated fields survive reopening the supervisor.
+        let reopened = BotSupervisor::open(dir.path()).unwrap();
+        let persisted = reopened.get(&id).expect("persisted bot");
+        assert_eq!(persisted.name, "After");
+        assert_eq!(persisted.description, "updated desc");
+        assert_eq!(persisted.instructions, "new prompt");
+        assert_eq!(persisted.schedule_spec.as_deref(), Some("every 30m"));
+        assert!(persisted.allow_overlap);
+        assert_eq!(persisted.max_wall_time_secs, Some(120));
+
+        // Blank names and invalid schedule specs are rejected, unknown ids 404.
+        let response = app
+            .clone()
+            .oneshot(post_json(&format!("/bots/{id}"), json!({ "name": "  " })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                &format!("/bots/{id}"),
+                json!({ "schedule_spec": "whenever" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .oneshot(post_json("/bots/missing", json!({ "name": "Nope" })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
