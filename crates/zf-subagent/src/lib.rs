@@ -1,4 +1,4 @@
-//! Subagent orchestration.
+//! Subagent and team orchestration.
 //!
 //! A [`SubagentTask`] pairs a reusable [`SubagentSpec`] (name, system prompt,
 //! allowed tools) with one task string. [`SubagentOrchestrator`] runs each
@@ -10,13 +10,28 @@
 //! `task` tool, so delegation travels the ordinary tool pipeline (policy and
 //! approval gates included) instead of a side channel.
 //!
+//! Multi-agent teams live alongside it: [`MessageBoard`] is the shared
+//! append-only log that workers communicate through, [`WorktreeManager`]
+//! leases isolated checkouts to write-capable members, and
+//! [`TeamOrchestrator`] runs a [`TaskSpec`] DAG with bounded concurrency and a
+//! shared token budget.
+//!
 //! Out of scope for M8: nested subagents, per-subagent model overrides, and
 //! result aggregation strategies.
 
+pub mod board;
 mod orchestrator;
 mod task_tool;
+pub mod team;
 mod types;
+pub mod worktree;
 
+pub use board::{BoardMessage, MessageBoard, MessageKind};
 pub use orchestrator::{SubagentOrchestrator, filter_tools};
 pub use task_tool::{TASK_TOOL_NAME, TaskTool};
+pub use team::{
+    TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec, TaskStatus, TeamOrchestrator,
+    TeamOutcome,
+};
 pub use types::{SubagentResult, SubagentSpec, SubagentTask};
+pub use worktree::{WorktreeLease, WorktreeManager};
