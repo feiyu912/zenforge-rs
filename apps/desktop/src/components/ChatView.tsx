@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Markdown } from './Markdown';
+import { VoiceButton } from './VoiceButton';
 import {
   api,
   effortLabel,
@@ -1368,6 +1369,19 @@ function PillComposer({
               </select>
 
               <div style={{ flex: 1 }} />
+
+              <VoiceButton
+                onPartial={(text) => {
+                  const clean = text.trim();
+                  if (!clean) return;
+                  onChange(clean);
+                }}
+                onFinal={(text) => {
+                  const clean = text.trim();
+                  if (!clean) return;
+                  onChange(clean);
+                }}
+              />
 
               {isStreaming ? (
                 <button type="button" className="zf-send-btn" onClick={onStop} title="Stop" aria-label="Stop">
