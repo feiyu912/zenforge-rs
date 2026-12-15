@@ -88,26 +88,73 @@ struct MacRootView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            activityRail
-                .frame(width: 46)
-            if showSidebar {
-                sidebar
-                    .frame(width: sidebarWidth)
-                    .transition(.move(edge: .leading))
-                ResizableDivider(width: $sidebarWidth, range: 200...360, leadingEdge: true)
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    activityRail
+                        .frame(width: 48)
+                    if showSidebar {
+                        sidebar
+                            .frame(width: sidebarWidth)
+                            .transition(.opacity.combined(with: .move(edge: .leading)))
+                    }
+                }
+                .background(themePalette.sidebar)
+                .clipped()
+
+                if showSidebar {
+                    ResizableDivider(width: $sidebarWidth, range: 200...360, leadingEdge: true)
+                } else {
+                    Rectangle().fill(themePalette.border).frame(width: 1)
+                }
+
+                mainStage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if showInspector {
+                    ResizableDivider(width: $inspectorWidth, range: 260...480, leadingEdge: false)
+                    inspector
+                        .frame(width: inspectorWidth)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
-            mainStage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if showInspector {
-                ResizableDivider(width: $inspectorWidth, range: 260...480, leadingEdge: false)
-                inspector
-                    .frame(width: inspectorWidth)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+
+            // macOS-native top-left sidebar toggle right next to traffic lights
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showSidebar.toggle()
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(themePalette.textSecondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(showSidebar ? "Hide Sidebar" : "Show Sidebar")
+                .pointingHandCursor()
+
+                if showSidebar {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { showSearch.toggle() }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(showSearch ? themePalette.textPrimary : themePalette.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Search Conversations")
+                    .pointingHandCursor()
+                }
             }
+            .padding(.leading, 78)
+            .padding(.top, 9)
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showSidebar)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showInspector)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showSidebar)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showInspector)
         .background(themePalette.canvas)
         .environment(\.zenforge, client)
         .environment(chatModel)
@@ -149,25 +196,36 @@ struct MacRootView: View {
     // MARK: - Activity Rail
 
     private var activityRail: some View {
-        VStack(spacing: 4) {
-            ForEach(ActivityRailItem.allCases) { item in
-                let active = isRailItemActive(item)
-                Button {
-                    selectRailItem(item)
-                } label: {
-                    Image(systemName: item.systemImage)
-                        .font(.system(size: 14, weight: active ? .semibold : .regular))
-                        .foregroundStyle(active ? themePalette.textPrimary : themePalette.textSecondary)
-                        .frame(width: 32, height: 32)
-                        .background(active ? themePalette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
+        VStack(spacing: 0) {
+            VStack(spacing: 4) {
+                ForEach(ActivityRailItem.allCases) { item in
+                    let active = isRailItemActive(item)
+                    Button {
+                        selectRailItem(item)
+                    } label: {
+                        Image(systemName: item.systemImage)
+                            .font(.system(size: 14, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? themePalette.textPrimary : themePalette.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(active ? themePalette.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.title)
+                    .accessibilityLabel(item.title)
+                    .pointingHandCursor()
                 }
-                .buttonStyle(.plain)
-                .help(item.title)
-                .accessibilityLabel(item.title)
-                .pointingHandCursor()
             }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+            .background(themePalette.surface.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(themePalette.borderSubtle, lineWidth: 1)
+            )
+
             Spacer(minLength: 0)
+
             Button {
                 showSettings = true
             } label: {
@@ -182,16 +240,10 @@ struct MacRootView: View {
             .accessibilityLabel("Settings")
             .pointingHandCursor()
         }
-        .padding(.top, 38)
+        .padding(.top, 44)
         .padding(.bottom, 12)
+        .padding(.leading, 6)
         .frame(maxHeight: .infinity)
-        .background(themePalette.sidebar)
-        .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(themePalette.borderSubtle)
-                .frame(width: 1)
-                .padding(.top, 36)
-        }
     }
 
     private func isRailItemActive(_ item: ActivityRailItem) -> Bool {
@@ -229,41 +281,15 @@ struct MacRootView: View {
 
     private var sidebarHeader: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 4) {
-                Button {
-                    showSidebar.toggle()
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Sidebar")
-
-                Button {
-                    withAnimation(.easeOut(duration: 0.15)) { showSearch.toggle() }
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(showSearch ? Theme.textPrimary : Theme.textSecondary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help("Search Conversations")
-
-                Spacer(minLength: 0)
-            }
-
             if showSearch {
                 TextField("Search…", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(themePalette.textPrimary)
                     .padding(.horizontal, 10)
                     .frame(height: 30)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-                    .hairline(Theme.border, radius: 8)
+                    .background(themePalette.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .hairline(themePalette.border, radius: 8)
             }
 
             Button {
