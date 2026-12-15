@@ -1321,29 +1321,22 @@ function PillComposer({
 
               <SpeedBadge liveState={liveState} />
 
-              {context ? (
-                <ContextWindowPill
-                  context={context}
-                  activeRunId={activeRunId}
-                  onCompacted={onCompacted}
-                />
-              ) : (
-                <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    padding: '4px 9px',
-                    borderRadius: 999,
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--surface-bg)',
-                    fontSize: 12,
-                    color: 'var(--text-muted)',
-                  }}
-                  title="Live token usage"
-                >
-                  {liveState.totalTokens.toLocaleString()} tokens
-                </span>
-              )}
+              <ContextWindowPill
+                context={
+                  context ?? {
+                    limit_tokens: 128000,
+                    system_prompt_tokens: 0,
+                    system_tools_tokens: 0,
+                    skills_tokens: 0,
+                    skills_count: 0,
+                    messages_tokens: liveState.totalTokens,
+                    used_tokens: liveState.totalTokens,
+                    percent: Math.min(100, (liveState.totalTokens / 128000) * 100),
+                  }
+                }
+                activeRunId={activeRunId}
+                onCompacted={onCompacted}
+              />
 
               <select
                 value={sandboxMode}
