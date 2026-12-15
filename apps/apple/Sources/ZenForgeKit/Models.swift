@@ -10,6 +10,7 @@ public struct RunSummary: Codable, Hashable, Sendable, Identifiable {
     public let turnCount: Int
     public let workspace: String?
     public let workspaceName: String?
+    public let updatedAt: String?
 
     public var id: String { runId }
 
@@ -20,7 +21,8 @@ public struct RunSummary: Codable, Hashable, Sendable, Identifiable {
         seq: UInt64,
         turnCount: Int,
         workspace: String? = nil,
-        workspaceName: String? = nil
+        workspaceName: String? = nil,
+        updatedAt: String? = nil
     ) {
         self.runId = runId
         self.title = title
@@ -29,6 +31,7 @@ public struct RunSummary: Codable, Hashable, Sendable, Identifiable {
         self.turnCount = turnCount
         self.workspace = workspace
         self.workspaceName = workspaceName
+        self.updatedAt = updatedAt
     }
 
     enum CodingKeys: String, CodingKey {
@@ -39,6 +42,19 @@ public struct RunSummary: Codable, Hashable, Sendable, Identifiable {
         case turnCount = "turn_count"
         case workspace
         case workspaceName = "workspace_name"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runId = try c.decode(String.self, forKey: .runId)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        seq = try c.decodeIfPresent(UInt64.self, forKey: .seq) ?? 0
+        turnCount = try c.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
+        workspace = try c.decodeIfPresent(String.self, forKey: .workspace)
+        workspaceName = try c.decodeIfPresent(String.self, forKey: .workspaceName)
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 }
 
@@ -601,6 +617,7 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
     public let apiKeySet: Bool
     public let activeProfile: String
     public let reasoningEffort: String
+    public let profiles: [ModelProfileView]
 
     public init(
         provider: String,
@@ -608,7 +625,8 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         model: String,
         apiKeySet: Bool,
         activeProfile: String = "",
-        reasoningEffort: String = ""
+        reasoningEffort: String = "",
+        profiles: [ModelProfileView] = []
     ) {
         self.provider = provider
         self.baseUrl = baseUrl
@@ -616,6 +634,7 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         self.apiKeySet = apiKeySet
         self.activeProfile = activeProfile
         self.reasoningEffort = reasoningEffort
+        self.profiles = profiles
     }
 
     enum CodingKeys: String, CodingKey {
@@ -625,6 +644,136 @@ public struct ModelConfigView: Codable, Hashable, Sendable {
         case apiKeySet = "api_key_set"
         case activeProfile = "active_profile"
         case reasoningEffort = "reasoning_effort"
+        case profiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "fake"
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        apiKeySet = try c.decodeIfPresent(Bool.self, forKey: .apiKeySet) ?? false
+        activeProfile = try c.decodeIfPresent(String.self, forKey: .activeProfile) ?? ""
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? "auto"
+        profiles = try c.decodeIfPresent([ModelProfileView].self, forKey: .profiles) ?? []
+    }
+}
+
+/// Key-free view of one selectable model profile (`GET /config/model` `profiles[]`).
+public struct ModelProfileView: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let provider: String
+    public let baseUrl: String
+    public let model: String
+    public let apiKeySet: Bool
+    public let active: Bool
+
+    public init(
+        id: String,
+        name: String = "",
+        provider: String = "fake",
+        baseUrl: String = "",
+        model: String = "",
+        apiKeySet: Bool = false,
+        active: Bool = false
+    ) {
+        self.id = id
+        self.name = name.isEmpty ? id : name
+        self.provider = provider
+        self.baseUrl = baseUrl
+        self.model = model
+        self.apiKeySet = apiKeySet
+        self.active = active
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, provider
+        case baseUrl = "base_url"
+        case model
+        case apiKeySet = "api_key_set"
+        case active
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "fake"
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        apiKeySet = try c.decodeIfPresent(Bool.self, forKey: .apiKeySet) ?? false
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+    }
+}
+
+/// Outcome of `POST /config/model/test` (`{ok, reply}` or `{ok: false, error}`).
+public struct ModelProbeResult: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let latencyMs: UInt64?
+    public let error: String?
+    public let reply: String?
+
+    public init(ok: Bool, latencyMs: UInt64? = nil, error: String? = nil, reply: String? = nil) {
+        self.ok = ok
+        self.latencyMs = latencyMs
+        self.error = error
+        self.reply = reply
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case latencyMs = "latency_ms"
+        case error, reply
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        latencyMs = try c.decodeIfPresent(UInt64.self, forKey: .latencyMs)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        reply = try c.decodeIfPresent(String.self, forKey: .reply)
+    }
+}
+
+/// One durable memory entry returned by `GET /memories`.
+public struct MemoryEntry: Codable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let scope: String
+    public let project: String?
+    public let text: String
+    public let tags: [String]
+    public let createdAt: String
+
+    public init(
+        id: String,
+        scope: String = "",
+        project: String? = nil,
+        text: String,
+        tags: [String] = [],
+        createdAt: String = ""
+    ) {
+        self.id = id
+        self.scope = scope
+        self.project = project
+        self.text = text
+        self.tags = tags
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, scope, project, text, tags
+        case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        project = try c.decodeIfPresent(String.self, forKey: .project)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
     }
 }
 

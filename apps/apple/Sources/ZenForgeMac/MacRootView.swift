@@ -95,6 +95,18 @@ struct MacRootView: View {
             }
             if self.selection == nil { self.selection = newValue.first }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .zenforgeOpenBots)) { _ in
+            selection = .bots
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .zenforgeOpenInspector)) { note in
+            showInspector = true
+            switch note.object as? String {
+            case "teams": inspectorTab = .teams
+            case "artifacts": inspectorTab = .artifacts
+            case "desktop": inspectorTab = .desktop
+            default: inspectorTab = .approvals
+            }
+        }
     }
 
     // MARK: - Sidebar
@@ -467,7 +479,8 @@ struct MacRootView: View {
                 chatModel: chatModel,
                 workspaceName: workspaceTitle(),
                 onOpenSettings: { showSettings = true },
-                onSelectWorkspace: { chooseWorkspaceFolder() }
+                onSelectWorkspace: { chooseWorkspaceFolder() },
+                onNewConversation: { selection = .newChat }
             )
         case .newChat:
             MacChatView(
@@ -476,7 +489,8 @@ struct MacRootView: View {
                 chatModel: chatModel,
                 workspaceName: currentWorkspaceLabel,
                 onOpenSettings: { showSettings = true },
-                onSelectWorkspace: { chooseWorkspaceFolder() }
+                onSelectWorkspace: { chooseWorkspaceFolder() },
+                onNewConversation: { selection = .newChat }
             )
         case .bots:
             MacBotsView(client: client, showCreateBot: $showCreateBot)
@@ -558,7 +572,7 @@ private struct ConversationRow: View {
                 if running {
                     StreamingPulseDot(color: Theme.accentBlue, isActive: true)
                         .frame(width: 16, height: 16)
-                } else if let stamp = seqLabel(run) {
+                } else if let stamp = timestampLabel(run) {
                     Text(stamp)
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.textMuted)
@@ -577,10 +591,34 @@ private struct ConversationRow: View {
         .onHover { hovering = $0 }
     }
 
+    /// Prefers a live relative timestamp (`2m`, `15m`, `2h`) from the run's
+    /// `updated_at`; falls back to the compact `seq` label when absent.
+    private func timestampLabel(_ run: RunSummary) -> String? {
+        if let updatedAt = run.updatedAt, let date = Self.parseTimestamp(updatedAt) {
+            return relativeTime(date)
+        }
+        return seqLabel(run)
+    }
+
     private func seqLabel(_ run: RunSummary) -> String? {
         guard run.seq > 0 else { return nil }
         if run.seq >= 1000 { return "\(run.seq / 1000)k" }
         return "\(run.seq)"
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: trimmed) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: trimmed) { return date }
+        // Epoch seconds/millis rendered as a bare number.
+        if let seconds = Double(trimmed), seconds > 0 {
+            return Date(timeIntervalSince1970: seconds > 1_000_000_000_000 ? seconds / 1000 : seconds)
+        }
+        return nil
     }
 }
 
