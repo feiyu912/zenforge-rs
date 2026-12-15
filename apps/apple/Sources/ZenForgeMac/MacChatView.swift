@@ -12,6 +12,8 @@ struct MacChatView: View {
     var onSelectWorkspace: () -> Void = {}
     var onNewConversation: () -> Void = {}
 
+    @Environment(ThemeManager.self) private var themeManager
+
     @State private var thread = ChatThread()
     @State private var modelLabel = "—"
     @State private var errorMessage: String?
@@ -50,6 +52,7 @@ struct MacChatView: View {
     }
 
     var body: some View {
+        let p = themeManager.palette
         VStack(spacing: 0) {
             if errorMessage != nil {
                 errorBanner
@@ -77,7 +80,7 @@ struct MacChatView: View {
             }
             composer
         }
-        .background(Theme.canvas)
+        .background(p.canvas)
         .task(id: runId) { await load() }
         .onChange(of: runId) { _, _ in errorMessage = nil }
     }
@@ -89,7 +92,8 @@ struct MacChatView: View {
     // MARK: - Error banner
 
     private var errorBanner: some View {
-        HStack(spacing: 8) {
+        let p = themeManager.palette
+        return HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 11.5))
             Text(errorMessage ?? "")
@@ -100,9 +104,9 @@ struct MacChatView: View {
         .foregroundStyle(Color(hex: 0xFFB020))
         .padding(.horizontal, 14)
         .frame(height: 30)
-        .background(Theme.surface)
+        .background(p.surface)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
+            Rectangle().fill(p.borderSubtle).frame(height: 1)
         }
     }
 
@@ -189,24 +193,36 @@ struct MacChatView: View {
     }
 
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(runId == nil ? "Start a conversation" : "Waiting for the run")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
-            Text(runId == nil
-                 ? "Ask anything below to spawn a new run."
-                 : "Events from the server will stream in here.")
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textSecondary)
+        let p = themeManager.palette
+        return Group {
+            if runId == nil {
+                Text("What can ZenForge help you build in \(ZenForgeClient.workspaceName(of: client.currentWorkspace))?")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 560)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 120)
+            } else {
+                VStack(spacing: 10) {
+                    Text("Waiting for the run")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Events from the server will stream in here.")
+                        .font(.system(size: 14))
+                        .foregroundStyle(p.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 80)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 80)
     }
 
     // MARK: - Composer
 
     private var composer: some View {
-        VStack(spacing: 0) {
+        let p = themeManager.palette
+        return VStack(spacing: 0) {
             if !slashMatches.isEmpty {
                 slashPalette
                     .frame(maxWidth: 740)
@@ -215,16 +231,18 @@ struct MacChatView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            ComposerAmbientBackdrop(isStreaming: isStreaming)
-                .frame(height: 220)
-                .padding(.bottom, -220)
-                .mask(ambientMask)
-                .animation(.easeInOut(duration: 0.35), value: isStreaming)
+            if !themeManager.theme.isLight {
+                ComposerAmbientBackdrop(isStreaming: isStreaming)
+                    .frame(height: 220)
+                    .padding(.bottom, -220)
+                    .mask(ambientMask)
+                    .animation(.easeInOut(duration: 0.35), value: isStreaming)
+            }
 
             VStack(spacing: 0) {
                 TextEditor(text: $chatModel.draft)
                     .font(.system(size: 14))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(p.textPrimary)
                     .scrollContentBackground(.hidden)
                     .frame(minHeight: 44, maxHeight: 160)
                     .fixedSize(horizontal: false, vertical: true)
@@ -232,11 +250,12 @@ struct MacChatView: View {
                     .padding(.top, 12)
                     .padding(.bottom, 4)
                     .focused($composerFocused)
+                    .iBeamCursor()
                     .overlay(alignment: .topLeading) {
                         if chatModel.draft.isEmpty {
                             Text("Ask anything, / for actions")
                                 .font(.system(size: 14))
-                                .foregroundStyle(Theme.textMuted)
+                                .foregroundStyle(p.textMuted)
                                 .padding(.horizontal, 19)
                                 .padding(.top, 12)
                                 .allowsHitTesting(false)
@@ -256,14 +275,39 @@ struct MacChatView: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
             }
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
-            .hairline(Theme.border, radius: 20)
-            .shadow(color: .black.opacity(0.5), radius: 22, x: 0, y: 10)
+            .background(p.surface, in: RoundedRectangle(cornerRadius: 20))
+            .hairline(p.border, radius: 20)
+            .shadow(color: .black.opacity(!themeManager.theme.isLight ? 0.5 : 0.12), radius: 22, x: 0, y: 10)
             .frame(maxWidth: 740)
             .padding(.horizontal, 24)
             .padding(.top, 8)
-            .padding(.bottom, 18)
+
+            composerStatusStrip
+                .frame(maxWidth: 740)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 18)
         }
+    }
+
+    private var composerStatusStrip: some View {
+        let p = themeManager.palette
+        return HStack(spacing: 6) {
+            Image(systemName: "folder")
+                .font(.system(size: 10))
+            Text(ZenForgeClient.workspaceName(of: client.currentWorkspace))
+                .font(.system(size: 11))
+                .lineLimit(1)
+            Text("  ·  ")
+                .font(.system(size: 11))
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 10))
+            Text(client.runtimeConfig?.gitBranch ?? "—")
+                .font(.system(size: 11))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(p.textMuted)
+        .padding(.top, 8)
     }
 
     private var ambientMask: some View {
@@ -282,17 +326,19 @@ struct MacChatView: View {
     }
 
     private var composerActions: some View {
-        HStack(spacing: 6) {
+        let p = themeManager.palette
+        return HStack(spacing: 6) {
             Button {
                 onSelectWorkspace()
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(p.textSecondary)
                     .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("Add workspace")
 
             Button {
@@ -311,22 +357,37 @@ struct MacChatView: View {
                         .font(.system(size: 7.5, weight: .semibold))
                         .opacity(0.7)
                 }
-                .foregroundStyle(Theme.textSecondary)
+                .foregroundStyle(p.textSecondary)
                 .padding(.horizontal, 9)
                 .frame(height: 26)
-                .background(Theme.surfaceHover, in: Capsule())
-                .hairline(Theme.border, radius: 13)
+                .background(p.surfaceHover, in: Capsule())
+                .hairline(p.border, radius: 13)
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("Model & reasoning")
             .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
                 ModelQuickPopover(client: client, modelConfig: modelConfig) {
                     await refreshModelConfig()
                 }
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(themeManager.theme.colorScheme)
             }
 
             Spacer(minLength: 0)
+
+            HStack(spacing: 4) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: 10.5))
+                Text(client.formattedSessionTokens)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(p.textSecondary)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(p.surfaceHover, in: Capsule())
+            .hairline(p.border, radius: 13)
+            .help("Session tokens")
 
             Menu {
                 ForEach(client.knownWorkspaces, id: \.self) { path in
@@ -349,14 +410,15 @@ struct MacChatView: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                 }
-                .foregroundStyle(Theme.textSecondary)
+                .foregroundStyle(p.textSecondary)
                 .padding(.horizontal, 9)
                 .frame(height: 26)
-                .background(Theme.surfaceHover, in: Capsule())
+                .background(p.surfaceHover, in: Capsule())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .pointingHandCursor()
             .help("Workspace")
 
             Button {
@@ -368,12 +430,13 @@ struct MacChatView: View {
             } label: {
                 Image(systemName: isStreaming ? "square.fill" : "arrow.up")
                     .font(.system(size: isStreaming ? 9 : 12.5, weight: .bold))
-                    .foregroundStyle(Color.black)
+                    .foregroundStyle(p.onAccent)
                     .frame(width: 30, height: 30)
-                    .background(Color.white, in: Circle())
+                    .background(p.accentFill, in: Circle())
                     .opacity(canSend || isStreaming ? 1 : 0.35)
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .disabled(!canSend && !isStreaming)
             .help(isStreaming ? "Stop" : "Send")
         }
@@ -425,7 +488,8 @@ struct MacChatView: View {
     // MARK: - Slash commands
 
     private var slashPalette: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 2) {
             ForEach(slashMatches) { command in
                 SlashCommandRow(command: command) {
                     execute(command)
@@ -433,9 +497,9 @@ struct MacChatView: View {
             }
         }
         .padding(6)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
-        .hairline(Theme.border, radius: 14)
-        .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 14))
+        .hairline(p.border, radius: 14)
+        .shadow(color: .black.opacity(!themeManager.theme.isLight ? 0.55 : 0.14), radius: 18, x: 0, y: 8)
         .animation(.easeOut(duration: 0.14), value: slashQuery)
     }
 
@@ -527,19 +591,22 @@ private extension View {
 // MARK: - Turn jump rail dot
 
 private struct TurnRailDot: View {
+    @Environment(ThemeManager.self) private var themeManager
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        Button(action: action) {
+        let p = themeManager.palette
+        return Button(action: action) {
             Circle()
-                .fill(hovering ? Theme.textSecondary : Theme.textMuted)
+                .fill(hovering ? p.textSecondary : p.textMuted)
                 .frame(width: 5, height: 5)
                 .scaleEffect(hovering ? 1.35 : 1)
                 .frame(width: 14, height: 14)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
         .onHover { hovering = $0 }
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: hovering)
         .help("Jump to turn")
@@ -549,20 +616,22 @@ private struct TurnRailDot: View {
 // MARK: - User message
 
 private struct UserMessageRow: View {
+    @Environment(ThemeManager.self) private var themeManager
     let content: String
 
     var body: some View {
-        HStack {
+        let p = themeManager.palette
+        return HStack {
             Spacer(minLength: 60)
             Text(content)
                 .font(.system(size: 14))
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundStyle(p.textPrimary)
                 .lineSpacing(3)
                 .textSelection(.enabled)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
-                .hairline(Theme.border, radius: 16)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 16))
+                .hairline(p.border, radius: 16)
         }
     }
 }
@@ -570,6 +639,7 @@ private struct UserMessageRow: View {
 // MARK: - Assistant message
 
 private struct AssistantBlock: View {
+    @Environment(ThemeManager.self) private var themeManager
     let content: String
     let artifacts: [ArtifactImageRef]
     let artifactURL: (String) -> URL?
@@ -591,18 +661,20 @@ private struct AssistantBlock: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 8) {
+        let p = themeManager.palette
+        return HStack(spacing: 8) {
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(content, forType: .string)
             } label: {
                 Image(systemName: "doc.on.doc")
                     .font(.system(size: 11))
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(p.textMuted)
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
             .help("Copy message")
             Spacer(minLength: 0)
         }
@@ -613,11 +685,13 @@ private struct AssistantBlock: View {
 
 /// Collapsible `Worked · N events` line revealing tool calls and reasoning.
 private struct WorkSummaryGroup: View {
+    @Environment(ThemeManager.self) private var themeManager
     let items: [ActivityItem]
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 6) {
             if !items.isEmpty {
                 Button {
                     withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
@@ -628,10 +702,11 @@ private struct WorkSummaryGroup: View {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                     }
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(p.textMuted)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
 
                 if expanded {
                     VStack(alignment: .leading, spacing: 8) {
@@ -647,42 +722,45 @@ private struct WorkSummaryGroup: View {
 }
 
 private struct ActivityRow: View {
+    @Environment(ThemeManager.self) private var themeManager
     let item: ActivityItem
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: icon)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(item.isError ? Color(hex: 0xFF453A) : Theme.textMuted)
+                        .foregroundStyle(item.isError ? Color(hex: 0xFF453A) : p.textMuted)
                     Text(item.title)
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(p.textSecondary)
                         .lineLimit(1)
                     if item.detail != nil {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 8.5))
-                            .foregroundStyle(Theme.textMuted)
+                            .foregroundStyle(p.textMuted)
                     }
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .pointingHandCursor()
 
             if expanded, let detail = item.detail {
                 Text(detail)
                     .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(p.textSecondary)
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 6))
-                    .hairline(Theme.borderSubtle, radius: 6)
+                    .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                    .hairline(p.borderSubtle, radius: 6)
             }
         }
     }
@@ -699,31 +777,39 @@ private struct ActivityRow: View {
 
 /// Filled primary button used in approvals and sheets.
 struct ThemePrimaryButton: ButtonStyle {
+    @Environment(ThemeManager.self) private var themeManager
+
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let p = themeManager.palette
+        return configuration.label
             .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(Color.black)
+            .foregroundStyle(p.onAccent)
             .padding(.horizontal, 12)
             .frame(height: 28)
-            .background(Color.white.opacity(configuration.isPressed ? 0.78 : 1), in: RoundedRectangle(cornerRadius: 7))
+            .background(p.accentFill.opacity(configuration.isPressed ? 0.78 : 1), in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
+            .pointingHandCursor()
     }
 }
 
 /// Outlined secondary button.
 struct ThemeSecondaryButton: ButtonStyle {
+    @Environment(ThemeManager.self) private var themeManager
+
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let p = themeManager.palette
+        return configuration.label
             .font(.system(size: 12.5))
-            .foregroundStyle(Theme.textPrimary)
+            .foregroundStyle(p.textPrimary)
             .padding(.horizontal, 12)
             .frame(height: 28)
             .background(
-                (configuration.isPressed ? Theme.surfaceHover : Theme.surface),
+                (configuration.isPressed ? p.surfaceHover : p.surface),
                 in: RoundedRectangle(cornerRadius: 7)
             )
-            .hairline(Theme.border, radius: 7)
+            .hairline(p.border, radius: 7)
             .contentShape(Rectangle())
+            .pointingHandCursor()
     }
 }
 
@@ -754,37 +840,40 @@ struct SlashCommand: Identifiable, Hashable {
 }
 
 private struct SlashCommandRow: View {
+    @Environment(ThemeManager.self) private var themeManager
     let command: SlashCommand
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        Button(action: action) {
+        let p = themeManager.palette
+        return Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: command.systemImage)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(hovering ? Theme.textPrimary : Theme.textSecondary)
+                    .foregroundStyle(hovering ? p.textPrimary : p.textSecondary)
                     .frame(width: 22, height: 22)
-                    .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 6))
+                    .background(p.surfaceHover, in: RoundedRectangle(cornerRadius: 6))
                 Text(command.name)
                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(p.textPrimary)
                 Text(command.title)
                     .font(.system(size: 12))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(p.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Text(command.detail)
                     .font(.system(size: 11))
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(p.textMuted)
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
             .frame(height: 32)
-            .background(hovering ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(hovering ? p.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -792,6 +881,7 @@ private struct SlashCommandRow: View {
 // MARK: - Quick model & reasoning popover
 
 struct ModelQuickPopover: View {
+    @Environment(ThemeManager.self) private var themeManager
     let client: ZenForgeClient
     let modelConfig: ModelConfigView?
     let onChanged: () async -> Void
@@ -800,12 +890,29 @@ struct ModelQuickPopover: View {
     @State private var errorMessage: String?
     @State private var busy = false
 
-    private let reasoningOptions = ["auto", "low", "medium", "high"]
+    private var reasoningOptions: [String] {
+        let list = current?.supportedEfforts ?? client.modelConfigView?.supportedEfforts ?? []
+        return list.isEmpty ? ["auto", "low", "medium", "high"] : list
+    }
+
+    private func effortLabel(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "off": return "Off"
+        case "auto": return "Auto"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "Extra High"
+        case "max": return "Max"
+        default: return raw.capitalized
+        }
+    }
 
     private var current: ModelConfigView? { config ?? modelConfig }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 14) {
             section("Model Profile") {
                 if let profiles = current?.profiles, !profiles.isEmpty {
                     VStack(spacing: 4) {
@@ -816,7 +923,7 @@ struct ModelQuickPopover: View {
                 } else {
                     Text("No profiles")
                         .font(.system(size: 12))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                 }
             }
 
@@ -827,16 +934,19 @@ struct ModelQuickPopover: View {
                         Button {
                             Task { await setReasoning(option) }
                         } label: {
-                            Text(option.capitalized)
+                            Text(effortLabel(option))
                                 .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? Theme.textPrimary : Theme.textSecondary)
+                                .foregroundStyle(active ? p.textPrimary : p.textSecondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 26)
-                                .background(active ? Theme.surfaceHover : Theme.surface, in: RoundedRectangle(cornerRadius: 7))
-                                .hairline(active ? Theme.accentBlue : Theme.border, radius: 7)
+                                .background(active ? p.surfaceHover : p.surface, in: RoundedRectangle(cornerRadius: 7))
+                                .hairline(active ? p.accentBlue : p.border, radius: 7)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                     }
                 }
             }
@@ -850,13 +960,14 @@ struct ModelQuickPopover: View {
         }
         .padding(14)
         .frame(width: 300)
-        .background(Theme.surface)
+        .background(p.surface)
         .task {
             if let fetched = try? await client.modelConfig() { config = fetched }
         }
     }
 
     private func profileRow(_ profile: ModelProfileView) -> some View {
+        let p = themeManager.palette
         let active = profile.active || profile.id == current?.activeProfile
         return Button {
             if !active { Task { await activate(profile) } }
@@ -864,35 +975,37 @@ struct ModelQuickPopover: View {
             HStack(spacing: 8) {
                 Image(systemName: active ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 12))
-                    .foregroundStyle(active ? Theme.accentBlue : Theme.textMuted)
+                    .foregroundStyle(active ? p.accentBlue : p.textMuted)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(profile.name)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(p.textPrimary)
                         .lineLimit(1)
                     Text("\(profile.provider) · \(profile.model.isEmpty ? "default" : profile.model)")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textMuted)
+                        .foregroundStyle(p.textMuted)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
             .frame(height: 36)
-            .background(active ? Theme.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(active ? p.surfaceHover : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
         .disabled(active || busy)
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let p = themeManager.palette
+        return VStack(alignment: .leading, spacing: 7) {
             Text(title)
                 .font(.system(size: 10.5, weight: .semibold))
                 .textCase(.uppercase)
                 .tracking(0.4)
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(p.textMuted)
             content()
         }
     }
