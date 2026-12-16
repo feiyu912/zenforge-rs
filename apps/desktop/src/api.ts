@@ -155,11 +155,24 @@ export interface WebConfig {
   brave_api_key?: string;
 }
 
+export type MemoryPolicy = 'explicit_only' | 'auto' | 'off';
+
+export interface MemoryEntry {
+  id: string;
+  text: string;
+  tags: string[];
+  project: string;
+  scope: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface RuntimeConfig {
   workspace_root?: string;
   sandbox_mode?: string;
   approval_mode?: string;
   git_branch?: string | null;
+  memory_policy?: MemoryPolicy;
 }
 
 export interface WorkspaceBrowse {
@@ -312,6 +325,14 @@ export const api = {
     get<{ activity: BotActivity[] }>(`/bots/${encodeURIComponent(id)}/activity`),
   botMemories: (id: string) =>
     get<{ memories: BotMemory[] }>(`/bots/${encodeURIComponent(id)}/memories`),
+  memories: (scope = 'all', q = '') =>
+    get<{ memories: MemoryEntry[] }>(
+      `/memories?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`,
+    ),
+  createMemory: (payload: { text: string; scope?: string; project?: string; tags?: string[] }) =>
+    post<{ memory?: MemoryEntry; id?: string }>('/memories', payload),
+  deleteMemory: (id: string) =>
+    request<{ deleted: boolean; id: string }>('DELETE', `/memories/${encodeURIComponent(id)}`),
   teams: () => get<{ teams: TeamInfo[] }>('/teams'),
   runTeam: (payload: {
     team_id?: string;
