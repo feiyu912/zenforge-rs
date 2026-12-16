@@ -1,6 +1,33 @@
-/target
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Local runtime state & user secrets
 .zenforge-rs/
+.env
+.env.*
+*.local.json
+model-config.json
+web-config.json
+computer-config.json
+
+# Packaged desktop bundles & frontend outputs
+/dist/
+apps/*/dist/
+apps/*/node_modules/
+node_modules/
+.vite/
+
+# Apple / Xcode build outputs
+apps/apple/.build/
+apps/apple/.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# OS & editor files
 .DS_Store
 .idea/
-
-/dist/
+.vscode/
+*.swp
+*.log
