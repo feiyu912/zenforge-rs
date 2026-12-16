@@ -253,11 +253,17 @@ fn turn_count_of(checkpoint: &Checkpoint) -> usize {
 }
 
 /// Maps a checkpoint state onto the wire status label.
-fn status_of(checkpoint: &Checkpoint) -> &'static str {
+///
+/// A non-terminal checkpoint (`running`) can be a zombie left behind by a
+/// previous server process that exited mid-run. Only a run this process still
+/// tracks as live keeps its in-memory label; otherwise the checkpoint is
+/// reported as `"interrupted"` so clients do not show a dead run as running.
+fn status_of(state: &AppState, checkpoint: &Checkpoint) -> &'static str {
     match checkpoint.state {
-        CheckpointState::Created | CheckpointState::ModelTurn | CheckpointState::ToolTurn => {
-            "running"
-        }
+        CheckpointState::Created | CheckpointState::ModelTurn | CheckpointState::ToolTurn => state
+            .run_status(&checkpoint.run_id.0)
+            .map(|live| live.label())
+            .unwrap_or("interrupted"),
         CheckpointState::Completed => "completed",
         CheckpointState::Failed => "failed",
     }
@@ -829,7 +835,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             workspace,
             run_id,
             title: title_of(checkpoint),
-            status: status_of(checkpoint).to_string(),
+            status: status_of(&state, checkpoint).to_string(),
             seq: checkpoint.seq,
             turn_count: turn_count_of(checkpoint),
             updated_at,
@@ -886,10 +892,7 @@ pub(crate) async fn history(
         }
     };
 
-    let status = state
-        .run_status(&run_id)
-        .map(|status| status.label())
-        .unwrap_or_else(|| status_of(&checkpoint));
+    let status = status_of(&state, &checkpoint);
 
     let workspace = workspace_of(&state, &run_id);
     let insights = event_insights(&state, &run_id).await;
