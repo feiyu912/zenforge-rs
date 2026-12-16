@@ -296,16 +296,23 @@ export function App() {
 
       try {
         if (currentId) {
-          setHistory((prev) => ({
-            seq: prev?.seq ?? afterSeq ?? 0,
-            last_seq: prev?.last_seq ?? afterSeq,
-            title: prev?.title ?? trimmed,
-            status: 'running',
-            turn_count: (prev?.turn_count ?? 0) + 1,
-            workspace: prev?.workspace ?? activeWorkspace,
-            workspace_name: prev?.workspace_name,
-            messages: [...(prev?.messages ?? []), { role: 'user', content: trimmed }],
-          }));
+          setHistory((prev) => {
+            const nextTurns = prev?.turns
+              ? [...prev.turns, { user: trimmed, steps: [], answer: '' }]
+              : undefined;
+            return {
+              seq: prev?.seq ?? afterSeq ?? 0,
+              last_seq: prev?.last_seq ?? afterSeq,
+              title: prev?.title ?? trimmed,
+              status: 'running',
+              turn_count: (prev?.turn_count ?? 0) + 1,
+              workspace: prev?.workspace ?? activeWorkspace,
+              workspace_name: prev?.workspace_name,
+              messages: [...(prev?.messages ?? []), { role: 'user', content: trimmed }],
+              turns: nextTurns,
+              usage: prev?.usage,
+            };
+          });
           await api.continueRun(currentId, trimmed);
           setStreamingRunId(currentId);
           wsRef.current?.subscribeRun(currentId, afterSeq);
@@ -322,6 +329,7 @@ export function App() {
             turn_count: 1,
             workspace: activeWorkspace || null,
             messages: [{ role: 'user', content: trimmed }],
+            turns: [{ user: trimmed, steps: [], answer: '' }],
           });
           setLiveState({ ...emptyLiveState(newId), runId: newId, isStreaming: true, isThinking: true });
           setStreamingRunId(newId);

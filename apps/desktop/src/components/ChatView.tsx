@@ -15,7 +15,15 @@ import {
   X,
 } from 'lucide-react';
 import { Markdown } from './Markdown';
-import type { HistoryEvent, LiveRunState, ModelConfig, RunSummary, WorkItem } from '../api';
+import type {
+  HistoryEvent,
+  HistoryToolStep,
+  HistoryTurn,
+  LiveRunState,
+  ModelConfig,
+  RunSummary,
+  WorkItem,
+} from '../api';
 
 export type SandboxMode = 'default' | 'read-only' | 'workspace-write' | 'full-access';
 
@@ -244,7 +252,240 @@ function ThinkingBlock({ text, active }: { text: string; active: boolean }) {
   );
 }
 
-function Transcript({ history, liveState, isStreaming }: { history: HistoryEvent | null; liveState: LiveRunState; isStreaming: boolean }) {
+function HistoryStepCard({ step }: { step: HistoryToolStep }) {
+  const [open, setOpen] = useState(false);
+  const output = step.output ?? '';
+  const hasDiff = isDiffText(output);
+  const argsText = useMemo(() => {
+    if (step.args === undefined || step.args === null) return '';
+    if (typeof step.args === 'string') return step.args;
+    try {
+      return JSON.stringify(step.args, null, 2);
+    } catch {
+      return String(step.args);
+    }
+  }, [step.args]);
+  const status: 'done' | 'error' = step.is_error ? 'error' : 'done';
+
+  return (
+    <div className="zf-card" style={{ marginBottom: 8 }}>
+      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <ToolIcon name={step.name} />
+        <span className="zf-card-title">{step.name}</span>
+        <span className={`zf-card-status ${status}`}>
+          {step.is_error ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <X size={11} />
+              error
+            </span>
+          ) : (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Check size={11} />
+              done
+            </span>
+          )}
+        </span>
+      </button>
+      {step.preamble && (
+        <div
+          style={{
+            padding: '6px 12px 8px',
+            fontSize: 12.5,
+            color: 'var(--text-secondary)',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+          }}
+        >
+          {step.preamble}
+        </div>
+      )}
+      {open && (
+        <div className="zf-card-body">
+          {argsText && (
+            <div style={{ marginBottom: output ? 10 : 0 }}>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>ARGS</div>
+              <pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{argsText}</pre>
+            </div>
+          )}
+          {output && (
+            <div>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>
+                {step.is_error ? 'ERROR' : 'OUTPUT'}
+              </div>
+              {hasDiff ? (
+                <DiffLines text={output} />
+              ) : (
+                <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {output}
+                </pre>
+              )}
+              <ArtifactImages text={output} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StreamingBody({ liveState }: { liveState: LiveRunState }) {
+  const liveText = liveState.streamingText;
+  return (
+    <>
+      {liveState.thinking && <ThinkingBlock text={liveState.thinking} active={liveState.isThinking} />}
+      {liveState.workItems.length > 0 && (
+        <div className="zf-work">
+          {liveState.workItems.map((item) => (
+            <ToolCard key={item.id} item={item} />
+          ))}
+        </div>
+      )}
+      {liveText && <Markdown content={liveText} />}
+      {liveState.isThinking && !liveText && !liveState.thinking && (
+        <div className="zf-thinking">
+          <span className="zf-thinking-dot" />
+          <span>Thinking…</span>
+        </div>
+      )}
+    </>
+  );
+}
+
+function HistoryTurnBlock({
+  turn,
+  liveState,
+  streaming,
+}: {
+  turn: HistoryTurn;
+  liveState: LiveRunState;
+  streaming: boolean;
+}) {
+  const steps = turn.steps ?? [];
+  const hasLive =
+    streaming &&
+    (liveState.isThinking ||
+      liveState.isStreaming ||
+      Boolean(liveState.thinking) ||
+      Boolean(liveState.streamingText) ||
+      liveState.workItems.length > 0);
+  const hasBody =
+    Boolean(turn.thinking) ||
+    steps.length > 0 ||
+    Boolean(turn.answer) ||
+    hasLive;
+  if (!hasBody) return null;
+
+  return (
+    <div className="zf-msg">
+      <div className="zf-msg-avatar">Z</div>
+      <div className="zf-msg-body">
+        {turn.thinking && (
+          <ThinkingBlock text={turn.thinking} active={streaming && liveState.isThinking} />
+        )}
+        {steps.length > 0 && (
+          <div className="zf-work">
+            {steps.map((step) => (
+              <HistoryStepCard key={step.id || `${step.name}-${step.output ?? ''}`} step={step} />
+            ))}
+          </div>
+        )}
+        {hasLive && <StreamingBody liveState={liveState} />}
+        {turn.answer && <Markdown content={turn.answer} />}
+      </div>
+    </div>
+  );
+}
+
+function Transcript({
+  history,
+  liveState,
+  isStreaming,
+}: {
+  history: HistoryEvent | null;
+  liveState: LiveRunState;
+  isStreaming: boolean;
+}) {
+  const streaming = isStreaming || liveState.isStreaming;
+  const errorText = liveState.error && !streaming ? liveState.error : null;
+
+  const turns = useMemo<HistoryTurn[] | null>(() => {
+    if (!history) return null;
+    if (Array.isArray(history.turns) && history.turns.length > 0) return history.turns;
+    return null;
+  }, [history]);
+
+  if (turns) {
+    // A turn that has materialized from history already owns its content; the
+    // live state only belongs to the last turn while that turn is still
+    // streaming (or when no turn exists to fold it into).
+    const liveHasContent =
+      Boolean(liveState.thinking) ||
+      Boolean(liveState.streamingText) ||
+      liveState.workItems.length > 0 ||
+      liveState.isThinking ||
+      liveState.isStreaming;
+    const liveAttachedToLastTurn = streaming && liveHasContent;
+
+    return (
+      <>
+        {turns.map((turn, i) => {
+          const isLast = i === turns.length - 1;
+          const isActiveTurn = isLast && streaming;
+          return (
+            <div key={`turn-${i}`} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <div
+                  style={{
+                    maxWidth: '82%',
+                    padding: '9px 14px',
+                    borderRadius: 16,
+                    background: 'var(--surface-bg)',
+                    border: '1px solid var(--border-color)',
+                    color: 'var(--text-primary)',
+                    whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
+                  }}
+                >
+                  {turn.user}
+                </div>
+              </div>
+              <HistoryTurnBlock
+                turn={turn}
+                liveState={liveState}
+                streaming={isActiveTurn}
+              />
+              {isActiveTurn && errorText && (
+                <div style={{ fontSize: 12.5, color: 'var(--diff-del-text)' }}>{errorText}</div>
+              )}
+            </div>
+          );
+        })}
+
+        {!streaming && liveHasContent && !liveAttachedToLastTurn && (
+          <div className="zf-msg">
+            <div className="zf-msg-avatar">Z</div>
+            <div className="zf-msg-body">
+              <StreamingBody liveState={liveState} />
+            </div>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return <LegacyTranscript history={history} liveState={liveState} isStreaming={isStreaming} />;
+}
+
+function LegacyTranscript({
+  history,
+  liveState,
+  isStreaming,
+}: {
+  history: HistoryEvent | null;
+  liveState: LiveRunState;
+  isStreaming: boolean;
+}) {
   const messages = history?.messages ?? [];
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const liveText = liveState.streamingText;
@@ -352,6 +593,7 @@ function PillComposer({
   activeWorkspace,
   gitBranch,
   liveState,
+  tokenTotal,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -365,6 +607,7 @@ function PillComposer({
   activeWorkspace: string;
   gitBranch?: string | null;
   liveState: LiveRunState;
+  tokenTotal: number;
 }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -694,7 +937,7 @@ function PillComposer({
                 }}
                 title="Live token usage"
               >
-                {liveState.totalTokens.toLocaleString()} tokens
+                {tokenTotal.toLocaleString()} tokens
               </span>
 
               <select
@@ -858,6 +1101,7 @@ export function ChatView(props: Props) {
       activeWorkspace={activeWorkspace}
       gitBranch={gitBranch}
       liveState={liveState}
+      tokenTotal={liveState.totalTokens || history?.usage?.total_tokens || 0}
     />
   );
 

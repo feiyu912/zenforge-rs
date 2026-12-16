@@ -1617,6 +1617,215 @@ async fn get_run_history_is_404_for_unknown_run() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+/// Builds state whose scripted model produces one turn with intermediate
+/// narration + tool call + final answer, each with reported token usage.
+fn structured_history_state(dir: &Path) -> AppState {
+    std::fs::write(dir.join("hello.txt"), "hello from disk\n").unwrap();
+    let script = vec![
+        CompletionResponse::with_tool_calls(
+            "Your lucky number is 42.",
+            vec![ToolCall {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                args: serde_json::json!({ "path": "hello.txt" }),
+            }],
+        )
+        .with_usage(zf_core::TokenUsage::new(100, 20, 0)),
+        CompletionResponse::text("Your lucky number is 42. I've saved that to memory.")
+            .with_usage(zf_core::TokenUsage::new(150, 30, 0)),
+    ];
+    let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+    let checkpoints = Arc::new(SqliteStore::open(dir.join("zenforge.db")).unwrap());
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(script)),
+        ToolRegistry::with_builtins(dir).unwrap(),
+        event_log.clone(),
+        Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>,
+        Config {
+            max_steps: 8,
+            workspace_root: dir.to_path_buf(),
+        },
+    );
+    AppState::new(Arc::new(runner), event_log).with_checkpoints(Arc::clone(&checkpoints) as _)
+}
+
+#[tokio::test]
+async fn get_run_history_groups_tool_steps_and_keeps_one_final_answer_per_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(structured_history_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "what is my lucky number?"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = response_json(response).await;
+
+    // One turn, consisting of one tool step with preamble + output, and ONLY
+    // the final assistant reply as the answer.
+    let turns = history["turns"].as_array().expect("turns array");
+    assert_eq!(turns.len(), 1, "expected one turn: {history}");
+    let turn = &turns[0];
+    assert_eq!(turn["user"], "what is my lucky number?");
+    assert_eq!(
+        turn["answer"],
+        "Your lucky number is 42. I've saved that to memory."
+    );
+    let steps = turn["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 1, "expected one tool step: {turn}");
+    assert_eq!(steps[0]["name"], "read_file");
+    assert_eq!(steps[0]["preamble"], "Your lucky number is 42.");
+    assert!(
+        steps[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("hello from disk"),
+        "tool output missing: {turn}"
+    );
+    assert_eq!(steps[0]["is_error"], false);
+
+    // Usage aggregates provider token usage from the event log.
+    assert_eq!(history["usage"]["input_tokens"], 250);
+    assert_eq!(history["usage"]["output_tokens"], 50);
+    assert_eq!(history["usage"]["total_tokens"], 300);
+
+    // Legacy `messages` never duplicates the assistant reply.
+    let messages = history["messages"].as_array().unwrap();
+    let assistants: Vec<&str> = messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        assistants,
+        vec!["Your lucky number is 42. I've saved that to memory."],
+        "intermediate assistant message must not appear: {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn get_run_history_attaches_persisted_thinking_per_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = structured_history_state(dir.path());
+    let event_log = state.event_log.clone();
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "what is my lucky number?"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Append a reasoning delta after the turn's events, as a streamed run
+    // would have recorded it during the turn.
+    let id = RunId(run_id.clone());
+    let events = event_log.read_all(&id).await.unwrap();
+    let next_seq = events.iter().map(|record| record.seq).max().unwrap_or(0) + 1;
+    event_log
+        .append(
+            &id,
+            &EventRecord::new(
+                next_seq,
+                Event::ReasoningDelta {
+                    content: "Think it through.".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    let history = response_json(response).await;
+    assert_eq!(
+        history["turns"][0]["thinking"], "Think it through.",
+        "thinking should come from events.jsonl: {history}"
+    );
+}
+
+#[test]
+fn insights_split_thinking_by_turn_and_sum_usage() {
+    use crate::sessions::{HistoryUsage, insights_for_tests};
+    let records = vec![
+        EventRecord::new(
+            0,
+            Event::RunStarted {
+                run_id: RunId::new(),
+                prompt: "one".into(),
+            },
+        ),
+        EventRecord::new(
+            1,
+            Event::ReasoningDelta {
+                content: "a".into(),
+            },
+        ),
+        EventRecord::new(
+            2,
+            Event::ReasoningDelta {
+                content: "b".into(),
+            },
+        ),
+        EventRecord::new(
+            3,
+            Event::ModelResponse {
+                content: "x".into(),
+                tool_calls: vec![],
+                usage: Some(zf_core::TokenUsage::new(10, 2, 0)),
+            },
+        ),
+        EventRecord::new(
+            4,
+            Event::RunResumed {
+                run_id: RunId::new(),
+                from_seq: 3,
+            },
+        ),
+        EventRecord::new(
+            5,
+            Event::ReasoningDelta {
+                content: "c".into(),
+            },
+        ),
+        EventRecord::new(
+            6,
+            Event::ModelResponse {
+                content: "y".into(),
+                tool_calls: vec![],
+                usage: Some(zf_core::TokenUsage::new(20, 3, 0)),
+            },
+        ),
+    ];
+    let (thinking, usage): (Vec<String>, HistoryUsage) = insights_for_tests(&records);
+    assert_eq!(thinking, vec!["ab".to_string(), "c".to_string()]);
+    assert_eq!(
+        usage,
+        HistoryUsage {
+            input_tokens: 30,
+            output_tokens: 5,
+            total_tokens: 35,
+        }
+    );
+}
+
 // ---- multi-profile model configuration -----------------------------------
 
 fn profile_request(body: serde_json::Value) -> Request<Body> {

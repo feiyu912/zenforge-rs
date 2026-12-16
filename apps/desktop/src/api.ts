@@ -16,6 +16,28 @@ export interface HistoryMessage {
   content: string;
 }
 
+export interface HistoryToolStep {
+  id: string;
+  name: string;
+  args: unknown;
+  output?: string | null;
+  is_error: boolean;
+  preamble?: string | null;
+}
+
+export interface HistoryTurn {
+  user: string;
+  thinking?: string | null;
+  steps: HistoryToolStep[];
+  answer: string;
+}
+
+export interface HistoryUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+}
+
 export interface HistoryEvent {
   seq: number;
   type?: string;
@@ -27,6 +49,8 @@ export interface HistoryEvent {
   workspace?: string | null;
   workspace_name?: string | null;
   messages?: HistoryMessage[];
+  turns?: HistoryTurn[];
+  usage?: HistoryUsage;
 }
 
 export interface ApprovalItem {

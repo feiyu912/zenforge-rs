@@ -467,6 +467,7 @@ export function ExtensionsView() {
                             style={{
                               color: 'var(--accent)',
                               background: 'var(--accent-soft)',
+                              whiteSpace: 'nowrap',
                             }}
                           >
                             ✓ Installed
@@ -616,6 +617,7 @@ export function ExtensionsView() {
                           style={{
                             color: 'var(--accent)',
                             background: 'var(--accent-soft)',
+                            whiteSpace: 'nowrap',
                           }}
                         >
                           ✓ Installed
@@ -658,6 +660,7 @@ export function ExtensionsView() {
                       style={{
                         color: 'var(--accent)',
                         background: 'var(--accent-soft)',
+                        whiteSpace: 'nowrap',
                       }}
                     >
                       ✓ Installed
