@@ -682,11 +682,16 @@ public final class ZenForgeClient {
         return !live.isEOF
     }
 
-    /// Subscribes to `runId` and returns the persisted history in one call.
+    /// Subscribes to `runId` (only if still running) and returns the persisted history.
     @discardableResult
     public func openRun(_ runId: String) async throws -> RunHistory {
         let history = try await runHistory(runId: runId)
-        subscribeRun(runId: runId, afterSeq: liveRun(runId)?.events.last?.seq)
+        if history.status == "running" {
+            subscribeRun(runId: runId, afterSeq: liveRun(runId)?.events.last?.seq)
+        } else if var live = liveStreams["sub-run-\(runId)"] {
+            live.isEOF = true
+            liveStreams["sub-run-\(runId)"] = live
+        }
         return history
     }
 
@@ -791,6 +796,10 @@ public final class ZenForgeClient {
                     for ref in parseArtifactImages(from: output) where !live.images.contains(ref) {
                         live.images.append(ref)
                     }
+                }
+                if record.isTerminal {
+                    live.isEOF = true
+                    Task { [weak self] in _ = try? await self?.listRuns() }
                 }
             }
             liveStreams[id] = live

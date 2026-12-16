@@ -188,6 +188,11 @@ struct MacRootView: View {
             }
             if self.selection == nil { self.selection = newValue.first }
         }
+        .onChange(of: chatModel.lastCreatedRunId) { _, newRunId in
+            if let newRunId {
+                selection = .run(newRunId)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .zenforgeOpenBots)) { _ in
             selection = .bots
         }
@@ -909,6 +914,7 @@ private struct MacApprovalsView: View {
 @Observable
 final class ChatModel {
     var draft: String = ""
+    var lastCreatedRunId: String?
     private var client: ZenForgeClient?
 
     init(client: ZenForgeClient) {
@@ -923,8 +929,11 @@ final class ChatModel {
         do {
             if let runId {
                 _ = try await client.continueRun(runId: runId, prompt: prompt)
+                client.subscribeRun(runId: runId, afterSeq: client.liveRun(runId)?.events.last?.seq)
             } else {
-                _ = try await client.createRun(prompt: prompt)
+                let created = try await client.createRun(prompt: prompt)
+                client.subscribeRun(runId: created.runId)
+                lastCreatedRunId = created.runId
                 _ = try? await client.listRuns()
             }
         } catch {
