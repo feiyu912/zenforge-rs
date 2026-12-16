@@ -69,6 +69,8 @@ async fn review_workspace_reports_no_changes_without_a_model_call() {
             .unwrap()
     };
     git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "t"]);
     git(&["commit", "--allow-empty", "-q", "-m", "init"]);
 
     // `FakeModel` with an empty script fails if called.
