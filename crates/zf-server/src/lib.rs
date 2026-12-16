@@ -146,6 +146,10 @@ pub struct AppState {
     /// Desktop computer-use kill switch backing `/computer/*` and the
     /// `desktop_screenshot` / `desktop_action` tools; defaults to disabled.
     pub computer_use: Arc<computer_use::ComputerUseController>,
+    /// Computer Use 2.0 kernel backing `/computer/capabilities`,
+    /// `/computer/config` and the `desktop_vla_task` tool; `None` answers
+    /// `404` on the capability/config routes.
+    pub computer_vla: Option<Arc<computer_use::VlaRuntime>>,
     /// Data directory skills live under (`<data_dir>/skills`) for `/skills`;
     /// defaults to the process working directory.
     pub(crate) data_dir: PathBuf,
@@ -209,6 +213,7 @@ impl AppState {
             artifacts: None,
             bots: None,
             computer_use: Arc::new(computer_use::ComputerUseController::new(false)),
+            computer_vla: None,
             data_dir: PathBuf::from("."),
             mcp_servers: mcp_api::McpServerStore::in_memory(),
             teams: Arc::new(teams::TeamStore::in_memory()),
@@ -297,6 +302,13 @@ impl AppState {
         computer_use: Arc<computer_use::ComputerUseController>,
     ) -> Self {
         self.computer_use = computer_use;
+        self
+    }
+
+    /// Wires the Computer Use 2.0 kernel behind `/computer/capabilities`,
+    /// `/computer/config` and the `desktop_vla_task` tool.
+    pub fn with_computer_vla(mut self, computer_vla: Arc<computer_use::VlaRuntime>) -> Self {
+        self.computer_vla = Some(computer_vla);
         self
     }
 
@@ -429,6 +441,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/computer/kill", post(computer_use::kill))
         .route("/computer/resume", post(computer_use::resume))
         .route("/computer/screenshot", post(computer_use::screenshot))
+        .route("/computer/capabilities", get(computer_use::capabilities))
+        .route(
+            "/computer/config",
+            get(computer_use::get_config).post(computer_use::set_config),
+        )
         .route("/teams", get(teams::list))
         .route("/teams/run", post(teams::run))
         .route(

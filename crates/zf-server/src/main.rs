@@ -617,6 +617,14 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_server::computer_use::ComputerUseController::new(args.computer_use)
             .with_browser(args.browser),
     );
+    // The Computer Use 2.0 kernel loads `<data_dir>/computer-config.json` and
+    // shares the kill switch with the legacy controller. It is always wired so
+    // `GET /computer/capabilities` and `/computer/config` answer, but the
+    // `desktop_vla_task` tool is only registered under `--computer-use`.
+    let computer_vla = Arc::new(zf_server::computer_use::VlaRuntime::load(
+        &args.data_dir,
+        Arc::clone(&computer_use),
+    ));
     if args.computer_use {
         tools.register(Arc::new(
             zf_server::computer_use::DesktopScreenshotTool::new(
@@ -626,6 +634,9 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         ));
         tools.register(Arc::new(zf_server::computer_use::DesktopActionTool::new(
             Arc::clone(&computer_use),
+        )));
+        tools.register(Arc::new(zf_server::computer_use::DesktopVlaTaskTool::new(
+            Arc::clone(&computer_vla),
         )));
     }
 
@@ -756,6 +767,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_artifacts(artifacts)
     .with_bots(bots)
     .with_computer_use(computer_use)
+    .with_computer_vla(computer_vla)
     .with_teams(teams)
     .with_mcp_servers(mcp_servers)
     .with_data_dir(&args.data_dir)
