@@ -144,6 +144,9 @@ export function App() {
     try {
       const event = await api.runHistory(id);
       setHistory(event);
+      if (typeof event.last_seq === 'number') {
+        lastSeqRef.current = event.last_seq;
+      }
       return event;
     } catch {
       setHistory(null);
@@ -275,7 +278,12 @@ export function App() {
       setSection('chat');
 
       const currentId = activeRunIdRef.current;
-      lastSeqRef.current = null;
+      const afterSeq = currentId
+        ? (history?.last_seq ?? lastSeqRef.current ?? undefined)
+        : undefined;
+      if (!currentId) {
+        lastSeqRef.current = null;
+      }
       setLiveState((prev) => ({
         ...emptyLiveState(currentId),
         runId: currentId,
@@ -288,16 +296,33 @@ export function App() {
 
       try {
         if (currentId) {
+          setHistory((prev) => ({
+            seq: prev?.seq ?? afterSeq ?? 0,
+            last_seq: prev?.last_seq ?? afterSeq,
+            title: prev?.title ?? trimmed,
+            status: 'running',
+            turn_count: (prev?.turn_count ?? 0) + 1,
+            workspace: prev?.workspace ?? activeWorkspace,
+            workspace_name: prev?.workspace_name,
+            messages: [...(prev?.messages ?? []), { role: 'user', content: trimmed }],
+          }));
           await api.continueRun(currentId, trimmed);
           setStreamingRunId(currentId);
-          wsRef.current?.subscribeRun(currentId);
+          wsRef.current?.subscribeRun(currentId, afterSeq);
           void refreshRuns();
         } else {
           const res = await api.createRun(trimmed);
           const newId = res.run_id;
           activeRunIdRef.current = newId;
           setActiveRunId(newId);
-          setHistory(null);
+          setHistory({
+            seq: 0,
+            title: trimmed,
+            status: 'running',
+            turn_count: 1,
+            workspace: activeWorkspace || null,
+            messages: [{ role: 'user', content: trimmed }],
+          });
           setLiveState({ ...emptyLiveState(newId), runId: newId, isStreaming: true, isThinking: true });
           setStreamingRunId(newId);
           wsRef.current?.subscribeRun(newId);
@@ -309,7 +334,7 @@ export function App() {
         setStreamingRunId(null);
       }
     },
-    [refreshRuns],
+    [activeWorkspace, history?.last_seq, refreshRuns],
   );
 
   const handleStop = useCallback(() => {
