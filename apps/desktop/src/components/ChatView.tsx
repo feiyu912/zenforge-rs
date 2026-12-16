@@ -862,8 +862,50 @@ export function ChatView(props: Props) {
   );
 
   if (!activeRunId) {
+    const welcomeWs = basename(activeWorkspace);
     return (
       <div className="zf-main">
+        <div className="zf-topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <span style={{ color: 'var(--text-muted)', fontSize: 12.5, whiteSpace: 'nowrap' }}>
+              {welcomeWs || 'workspace'} /
+            </span>
+            <span className="zf-topbar-title">New Conversation</span>
+          </div>
+          <div className="zf-topbar-actions">
+            <button
+              type="button"
+              className={`zf-icon-btn${rightOpen ? ' active' : ''}`}
+              onClick={onToggleRight}
+              title="Toggle right panel"
+              aria-label="Toggle right panel"
+              style={{ position: 'relative' }}
+            >
+              <PanelRight size={16} />
+              {pendingApprovals > 0 && (
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: -3,
+                    right: -3,
+                    minWidth: 15,
+                    height: 15,
+                    padding: '0 4px',
+                    borderRadius: 999,
+                    background: '#ef4444',
+                    color: '#fff',
+                    fontSize: 9.5,
+                    fontWeight: 700,
+                    display: 'grid',
+                    placeItems: 'center',
+                  }}
+                >
+                  {pendingApprovals}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
         <div className="zf-chat-scroll" style={{ display: 'flex', flexDirection: 'column' }}>
           <div
             style={{

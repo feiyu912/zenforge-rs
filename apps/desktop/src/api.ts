@@ -215,7 +215,10 @@ export interface LiveRunState {
 }
 
 const TOKEN_KEY = 'zf_device_token';
-const API_BASE = 'http://127.0.0.1:8787';
+const IS_EMBEDDED_ORIGIN =
+  typeof window !== 'undefined' &&
+  (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+const API_BASE = IS_EMBEDDED_ORIGIN ? '' : 'http://127.0.0.1:8787';
 
 export function getToken(): string {
   try {
@@ -317,7 +320,7 @@ export const api = {
   browseWorkspaces: (path?: string) =>
     get<WorkspaceBrowse>(path ? `/workspaces/browse?path=${encodeURIComponent(path)}` : '/workspaces/browse'),
   workspaceDiff: (path?: string) =>
-    get<WorkspaceDiff>(path ? `/workspace/diff?path=${encodeURIComponent(path)}` : '/workspace/diff'),
+    get<WorkspaceDiff>(path ? `/workspace/diff?file=${encodeURIComponent(path)}` : '/workspace/diff'),
   skills: () =>
     get<{ skills: SkillInfo[]; catalog: SkillCatalogItem[] }>('/skills'),
   installSkill: (payload: { name: string; content: string; description?: string; git_url?: string }) =>
@@ -329,7 +332,9 @@ export const api = {
   pairingStart: () => post<PairingInfo>('/pairing/start'),
 };
 
-const WS_BASE = 'ws://127.0.0.1:8787/ws';
+const WS_BASE = IS_EMBEDDED_ORIGIN
+  ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+  : 'ws://127.0.0.1:8787/ws';
 
 export type WsMuxFrame = {
   op: string;
