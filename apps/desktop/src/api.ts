@@ -135,6 +135,7 @@ export interface RuntimeConfig {
   workspace_root?: string;
   sandbox_mode?: string;
   approval_mode?: string;
+  git_branch?: string | null;
 }
 
 export interface WorkspaceBrowse {
