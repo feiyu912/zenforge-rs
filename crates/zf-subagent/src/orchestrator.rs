@@ -34,6 +34,11 @@ enum TaskJoinError {
 /// allocated and bound to its pre-created run id, before the child drives.
 pub type ChildSpawnedHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
+/// Callback invoked by [`SubagentOrchestrator`] once a child run returns,
+/// receiving `(child_run_id, succeeded)`; `succeeded` is `false` when the
+/// child run failed or its task could not be joined.
+pub type ChildFinishedHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
 /// Runs [`SubagentTask`]s, each in a fresh [`Runner`] with its own tool
 /// registry filtered down to the spec's `allowed_tools`.
 ///
@@ -47,6 +52,7 @@ pub struct SubagentOrchestrator {
     base_tools: Arc<ToolRegistry>,
     config: Config,
     on_child_spawned: Option<ChildSpawnedHook>,
+    on_child_finished: Option<ChildFinishedHook>,
     child_kind: Option<String>,
 }
 
@@ -65,6 +71,7 @@ impl SubagentOrchestrator {
             base_tools,
             config,
             on_child_spawned: None,
+            on_child_finished: None,
             child_kind: None,
         }
     }
@@ -74,6 +81,14 @@ impl SubagentOrchestrator {
     /// `"team"`. The server uses it to link children to the active parent run.
     pub fn with_child_spawned_hook(mut self, hook: ChildSpawnedHook) -> Self {
         self.on_child_spawned = Some(hook);
+        self
+    }
+
+    /// Installs a callback fired once every child run returns, receiving
+    /// `(child_run_id, succeeded)`. The server uses it to move the child out
+    /// of its in-memory `running` status.
+    pub fn with_child_finished_hook(mut self, hook: ChildFinishedHook) -> Self {
+        self.on_child_finished = Some(hook);
         self
     }
 
@@ -92,6 +107,12 @@ impl SubagentOrchestrator {
                 .or(self.child_kind.as_deref())
                 .unwrap_or("subagent");
             hook(&run_id.0, &task.spec.name, kind);
+        }
+    }
+
+    fn notify_child_finished(&self, run_id: &zf_core::RunId, succeeded: bool) {
+        if let Some(hook) = &self.on_child_finished {
+            hook(&run_id.0, succeeded);
         }
     }
 
@@ -121,7 +142,9 @@ impl SubagentOrchestrator {
         let prompt = format!("{}\n\nTask: {}", task.spec.system_prompt, task.task);
         let child_id = zf_core::RunId::new();
         self.notify_child_spawned(&child_id, &task);
-        let outcome = runner.run_with_id(child_id, &prompt).await?;
+        let outcome = runner.run_with_id(child_id.clone(), &prompt).await;
+        self.notify_child_finished(&child_id, outcome.is_ok());
+        let outcome = outcome?;
         Ok(SubagentResult {
             name: task.spec.name,
             run_id: outcome.run_id,
@@ -140,7 +163,9 @@ impl SubagentOrchestrator {
         let runner = self.runner_for(&task);
         let prompt = format!("{}\n\nTask: {}", task.spec.system_prompt, task.task);
         self.notify_child_spawned(&run_id, &task);
-        let outcome = runner.continue_run(&run_id, &prompt).await?;
+        let outcome = runner.continue_run(&run_id, &prompt).await;
+        self.notify_child_finished(&run_id, outcome.is_ok());
+        let outcome = outcome?;
         Ok(SubagentResult {
             name: task.spec.name,
             run_id: outcome.run_id,
@@ -163,6 +188,7 @@ impl SubagentOrchestrator {
                 base_tools: Arc::clone(&self.base_tools),
                 config: self.config.clone(),
                 on_child_spawned: self.on_child_spawned.clone(),
+                on_child_finished: self.on_child_finished.clone(),
                 child_kind: self.child_kind.clone(),
             };
             handles.push(tokio::spawn(
@@ -317,6 +343,108 @@ mod tests {
             task: task.into(),
             kind: None,
         }
+    }
+
+    #[tokio::test]
+    async fn finished_hook_reports_success_and_failure_with_the_child_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let spawned: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let finished: Arc<std::sync::Mutex<Vec<(String, bool)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spawn_sink = Arc::clone(&spawned);
+        let finish_sink = Arc::clone(&finished);
+        let orchestrator = SubagentOrchestrator::new(
+            Arc::new(EchoModel),
+            event_log,
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(ToolRegistry::new()),
+            Config::new(dir.path()),
+        )
+        .with_child_spawned_hook(Arc::new(move |run_id, _, _| {
+            spawn_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(run_id.to_string());
+        }))
+        .with_child_finished_hook(Arc::new(move |run_id, succeeded| {
+            finish_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((run_id.to_string(), succeeded));
+        }));
+
+        let result = orchestrator
+            .run_one(task("reviewer", "You review.", "look"))
+            .await
+            .unwrap();
+        orchestrator
+            .continue_one(
+                result.run_id.clone(),
+                task("reviewer", "You review.", "again"),
+            )
+            .await
+            .unwrap();
+
+        let spawned = spawned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let finished = finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            spawned.len(),
+            2,
+            "spawn hook fires per child run: {spawned:?}"
+        );
+        assert_eq!(
+            finished,
+            vec![
+                (result.run_id.0.clone(), true),
+                (result.run_id.0.clone(), true)
+            ],
+            "finished hook must report the spawned child id after success"
+        );
+
+        // A failing child run also fires the finished hook with `succeeded=false`.
+        struct FailingModel;
+        #[async_trait]
+        impl ModelClient for FailingModel {
+            async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse> {
+                Err(ZfError::Model("boom".to_string()))
+            }
+        }
+        let failures: Arc<std::sync::Mutex<Vec<(String, bool)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_sink = Arc::clone(&failures);
+        let failing = SubagentOrchestrator::new(
+            Arc::new(FailingModel),
+            Arc::new(JsonlEventLog::new(dir.path().join("sessions-fail"))),
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(ToolRegistry::new()),
+            Config::new(dir.path()),
+        )
+        .with_child_finished_hook(Arc::new(move |run_id, succeeded| {
+            fail_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((run_id.to_string(), succeeded));
+        }));
+        assert!(
+            failing
+                .run_one(task("reviewer", "You review.", "fail"))
+                .await
+                .is_err()
+        );
+        let failures = failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!failures[0].1, "failed run must report succeeded=false");
     }
 
     #[tokio::test]

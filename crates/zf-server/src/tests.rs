@@ -3643,3 +3643,169 @@ async fn active_parent_scope_links_child_runs_through_the_hook() {
     assert_eq!(meta.children_of("parent-run-1").len(), 1);
     assert!(meta.child_of("unknown").is_none());
 }
+
+/// A model that gives the parent a `task` tool call, holds the child's model
+/// call until `release` fires, then answers each turn. Lets a test observe a
+/// child subagent while it is genuinely in flight.
+struct GatedChildModel {
+    calls: std::sync::atomic::AtomicUsize,
+    child_started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl ModelClient for GatedChildModel {
+    async fn complete(&self, _request: CompletionRequest) -> zf_core::Result<CompletionResponse> {
+        use std::sync::atomic::Ordering;
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            // Parent asks to delegate to the `helper` subagent.
+            Ok(CompletionResponse::with_tool_calls(
+                "",
+                vec![ToolCall {
+                    call_id: "call-1".into(),
+                    name: zf_subagent::TASK_TOOL_NAME.into(),
+                    args: serde_json::json!({ "spec": "helper", "task": "do child work" }),
+                }],
+            ))
+        } else if call == 1 {
+            // Child is live; hold here until the test has observed `running`.
+            self.child_started.send(()).unwrap();
+            self.release.notified().await;
+            Ok(CompletionResponse::text("child done"))
+        } else {
+            Ok(CompletionResponse::text("parent done"))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_child_subagent_reports_running_then_completed() {
+    use crate::sessions::SessionMetaStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hi\n").unwrap();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model: Arc<dyn ModelClient> = Arc::new(GatedChildModel {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        child_started: started_tx,
+        release: Arc::clone(&release),
+    });
+
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let checkpoints = Arc::new(MemoryCheckpointStore::default());
+    let config = Config {
+        max_steps: 8,
+        workspace_root: dir.path().to_path_buf(),
+    };
+
+    let meta = SessionMetaStore::open(dir.path()).unwrap();
+    let runs = crate::RunStatusTable::default();
+    let (spawned, finished) =
+        crate::child_status_hooks(&meta, Some(&dir.path().to_string_lossy()), &runs);
+
+    let orchestrator = Arc::new(
+        zf_subagent::SubagentOrchestrator::new(
+            Arc::clone(&model),
+            event_log.clone(),
+            Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>,
+            Arc::new(ToolRegistry::new()),
+            config.clone(),
+        )
+        .with_child_spawned_hook(spawned)
+        .with_child_finished_hook(finished),
+    );
+    let task_tool = zf_subagent::TaskTool::new(
+        orchestrator,
+        vec![zf_subagent::SubagentSpec {
+            name: "helper".into(),
+            system_prompt: "You are a helper.".into(),
+            allowed_tools: vec![],
+        }],
+    )
+    .unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(task_tool);
+
+    let parent_runner = Runner::new(
+        Arc::clone(&model),
+        tools,
+        event_log.clone(),
+        Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>,
+        config,
+    );
+    let state = AppState::new(Arc::new(parent_runner), event_log)
+        .with_session_meta(meta)
+        .with_checkpoints(Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>)
+        .with_runs(runs);
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs", "delegate the work"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let parent_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until the child's model call is in flight.
+    tokio::time::timeout(TEST_TIMEOUT, started_rx.recv())
+        .await
+        .expect("child model call should start")
+        .unwrap();
+
+    // While the child runs, the endpoint must report it as `running`, not
+    // mistake its non-terminal checkpoint for an `interrupted` zombie.
+    let running = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(get_request(&format!("/runs/{parent_id}/subagents")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value = response_json(response).await;
+            let rows = value["subagents"].as_array().unwrap().clone();
+            if let Some(row) = rows.first()
+                && row["status"] == "running"
+            {
+                return row.clone();
+            }
+            assert!(
+                rows.is_empty() || rows[0]["status"] != "interrupted",
+                "live child must not be reported as interrupted: {value}"
+            );
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("child subagent should report running");
+    assert_eq!(running["role"], "helper");
+
+    // Let the child finish; it must transition to `completed`.
+    release.notify_one();
+    let completed = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(get_request(&format!("/runs/{parent_id}/subagents")))
+                .await
+                .unwrap();
+            let value = response_json(response).await;
+            let rows = value["subagents"].as_array().unwrap().clone();
+            if let Some(row) = rows.first()
+                && row["status"] == "completed"
+            {
+                return row.clone();
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    })
+    .await
+    .expect("child subagent should report completed after finishing");
+    assert_eq!(completed["run_id"], running["run_id"]);
+}

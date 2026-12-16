@@ -211,6 +211,7 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
     let board = Arc::new(MessageBoard::new());
     let runner = Arc::clone(&state.runner);
     let session_meta = state.session_meta.clone();
+    let runs = state.run_status_table();
     let outcome = match TeamOrchestrator::run_dag(
         &team_id,
         specs,
@@ -221,7 +222,8 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
             let runner = Arc::clone(&runner);
             let workspace = workspace.clone();
             let session_meta = session_meta.clone();
-            async move { run_team_task(runner, workspace, session_meta, request).await }
+            let runs = Arc::clone(&runs);
+            async move { run_team_task(runner, workspace, session_meta, runs, request).await }
         },
     )
     .await
@@ -265,6 +267,7 @@ async fn run_team_task(
     runner: Arc<zf_runtime::Runner>,
     workspace: PathBuf,
     session_meta: crate::sessions::SessionMetaStore,
+    runs: crate::RunStatusTable,
     request: TaskRequest,
 ) -> Result<TaskExecution> {
     let TaskRequest {
@@ -308,7 +311,24 @@ async fn run_team_task(
         },
     );
     session_meta.bind(&child_id.0, &workspace.to_string_lossy());
-    let outcome = runner.run_with_id(child_id, &prompt).await;
+    crate::set_table_status(&runs, &child_id.0, crate::RunStatus::Running);
+    let outcome = runner.run_with_id(child_id.clone(), &prompt).await;
+    match &outcome {
+        Ok(_) => crate::set_table_status(
+            &runs,
+            &child_id.0,
+            crate::RunStatus::Completed {
+                content: String::new(),
+            },
+        ),
+        Err(error) => crate::set_table_status(
+            &runs,
+            &child_id.0,
+            crate::RunStatus::Failed {
+                error: error.to_string(),
+            },
+        ),
+    }
     let lease = lease;
     let outcome = outcome?;
     let mut content = outcome.content;
