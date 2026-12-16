@@ -982,9 +982,9 @@ export function ChatView(props: Props) {
   }
 
   const title = activeRun?.title || history?.title || activeRunId;
-  const status = activeRun?.status ?? history?.status ?? (isStreaming ? 'running' : 'idle');
-  const workspaceLabel = basename(activeRun?.workspace || history?.workspace || activeWorkspace);
   const streaming = isStreaming || liveState.isStreaming;
+  const status = streaming ? 'running' : (activeRun?.status ?? history?.status ?? 'idle');
+  const workspaceLabel = basename(activeRun?.workspace || history?.workspace || activeWorkspace);
 
   return (
     <div className="zf-main">
