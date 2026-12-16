@@ -240,4 +240,23 @@ final class ZenForgeKitTests: XCTestCase {
         XCTAssertEqual(unpaired.artifactURL(id: "art_1")?.absoluteString, "http://localhost:9000/artifacts/art_1")
         XCTAssertFalse(unpaired.isPaired)
     }
+
+    @MainActor
+    func testSkillCatalogAndMcpPresetDecoding() throws {
+        let catalogJSON = #"{"id":"code-reviewer","name":"Code Reviewer","category":"Coding","description":"Review code","content":"body","featured":true}"#
+        let item = try JSONDecoder().decode(SkillCatalogItem.self, from: Data(catalogJSON.utf8))
+        XCTAssertEqual(item.id, "code-reviewer")
+        XCTAssertEqual(item.name, "Code Reviewer")
+        XCTAssertEqual(item.category, "Coding")
+        XCTAssertEqual(item.content, "body")
+        XCTAssertTrue(item.featured)
+
+        let presetJSON = #"{"name":"GitHub","command":"npx","args":["-y","@modelcontextprotocol/server-github"],"category":"Coding","description":"Issues and PRs","featured":true}"#
+        let preset = try JSONDecoder().decode(McpPreset.self, from: Data(presetJSON.utf8))
+        XCTAssertEqual(preset.name, "GitHub")
+        XCTAssertEqual(preset.category, "Coding")
+        XCTAssertEqual(preset.descriptionText, "Issues and PRs")
+        XCTAssertTrue(preset.featured)
+        XCTAssertEqual(McpPreset.builtIns.count, 12)
+    }
 }

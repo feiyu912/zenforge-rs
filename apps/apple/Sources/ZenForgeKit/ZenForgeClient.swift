@@ -27,7 +27,11 @@ public final class ZenForgeClient {
     public private(set) var liveStreams: [String: LiveRun] = [:]
     /// Installed skills + registered MCP servers (Extensions hub).
     public var skills: [SkillItem] = []
+    /// Curated skill catalog surfaced in the Discover grid (`GET /skills` `catalog[]`).
+    public var skillCatalog: [SkillCatalogItem] = []
     public var mcpServers: [McpServerItem] = []
+    /// Curated MCP server presets surfaced in the Discover grid (`GET /mcp/servers` `presets[]`).
+    public var mcpPresets: [McpPreset] = []
     /// Session-wide token counters accumulated from `model_response.usage`
     /// events so the composer can show a live meter.
     public private(set) var sessionInputTokens: Int = 0
@@ -522,9 +526,15 @@ public final class ZenForgeClient {
     // MARK: - Extensions (Skills & MCP)
 
     public func listSkills() async throws -> [SkillItem] {
-        struct Wrapper: Decodable { let skills: [SkillItem] }
+        struct Wrapper: Decodable {
+            let skills: [SkillItem]
+            let catalog: [SkillCatalogItem]?
+        }
         let wrapper = try await send(try request("GET", "/skills"), as: Wrapper.self)
         skills = wrapper.skills
+        if let catalog = wrapper.catalog, !catalog.isEmpty {
+            skillCatalog = catalog
+        }
         return wrapper.skills
     }
 
@@ -534,10 +544,10 @@ public final class ZenForgeClient {
         struct Body: Encodable {
             let name: String
             let description: String
-            let body: String
+            let content: String
         }
         let item = try await send(
-            try request("POST", "/skills", body: Body(name: name, description: description, body: body)),
+            try request("POST", "/skills", body: Body(name: name, description: description, content: body)),
             as: SkillItem.self
         )
         if let index = skills.firstIndex(where: { $0.name == item.name }) {
@@ -570,9 +580,15 @@ public final class ZenForgeClient {
     }
 
     public func listMcpServers() async throws -> [McpServerItem] {
-        struct Wrapper: Decodable { let servers: [McpServerItem] }
+        struct Wrapper: Decodable {
+            let servers: [McpServerItem]
+            let presets: [McpPreset]?
+        }
         let wrapper = try await send(try request("GET", "/mcp/servers"), as: Wrapper.self)
         mcpServers = wrapper.servers
+        if let presets = wrapper.presets, !presets.isEmpty {
+            mcpPresets = presets
+        }
         return wrapper.servers
     }
 

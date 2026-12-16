@@ -33,6 +33,119 @@ pub struct SkillEntry {
     pub source: &'static str,
 }
 
+/// One curated skill offered by the Discover catalog in `GET /skills`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SkillCatalogItem {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub description: &'static str,
+    pub content: &'static str,
+    pub featured: bool,
+}
+
+/// Built-in curated skill catalog returned alongside the installed skills.
+pub fn catalog() -> Vec<SkillCatalogItem> {
+    vec![
+        SkillCatalogItem {
+            id: "code-reviewer",
+            name: "Code Reviewer",
+            category: "Coding",
+            description: "Line-by-line review focused on bugs, edge cases, and risky changes before merging.",
+            content: "Review the supplied diff or files like a senior maintainer. Prioritize correctness, edge cases, error handling, and unintended breakage over style nits. Call out concrete issues with file and line references, explain the failure mode, and suggest the smallest fix. Group findings by severity (blocker, important, nit) and end with an overall verdict: ship, ship with changes, or needs rework.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "rust-architect",
+            name: "Rust Architect",
+            category: "Coding",
+            description: "Designs idiomatic Rust module boundaries, ownership models, and async concurrency.",
+            content: "Act as a Rust systems architect. Propose module and crate boundaries, ownership and borrowing strategies, error types, and async/concurrency patterns for the task. Prefer idiomatic Rust over C-style porting: enums for state, newtypes for invariants, Result for recoverable errors. Explain tradeoffs, give a concrete type sketch, and flag where lifetimes or Send/Sync bounds will get tricky.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "bug-hunter",
+            name: "Bug Hunter",
+            category: "Coding",
+            description: "Reasons from reproduction to root cause and a minimal fix instead of guessing.",
+            content: "Hunt down the reported bug systematically. First restate the expected versus actual behavior and the smallest reproduction. Trace the data and control flow to the first point where reality diverges, form a hypothesis, and verify it against the code. State the root cause, then apply a minimal fix that addresses it rather than masking the symptom, and note any related paths that share the defect.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "test-driven-dev",
+            name: "Test Driven Dev",
+            category: "Coding",
+            description: "Writes a failing test first, makes it pass, then refactors under green.",
+            content: "Follow the red-green-refactor loop. Before writing implementation, write a focused failing test that encodes the desired behavior. Run it and confirm it fails for the right reason. Write the smallest implementation that makes it pass, then refactor for clarity without changing behavior. Cover edge cases and error paths, and keep tests deterministic.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "git-commit-pro",
+            name: "Git Commit Pro",
+            category: "Workflow",
+            description: "Crafts clear conventional commits and groups a messy diff into logical changes.",
+            content: "Review the staged changes and summarize them as accurate conventional-commit messages (type, scope, concise imperative subject, and a short why-focused body). If the diff mixes unrelated concerns, propose splitting it into several logical commits and list which files belong with each. Never invent changes that are not present in the diff.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "deep-research",
+            name: "Deep Research",
+            category: "Research",
+            description: "Decomposes a broad question into sub-queries and synthesizes a cited answer.",
+            content: "Treat the topic as a research brief. Break it into the key sub-questions, gather evidence from multiple sources, then synthesize a structured answer that separates established facts from open questions. Cite sources for each claim, note conflicting evidence, and finish with a short list of the most important takeaways and remaining unknowns.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "security-auditor",
+            name: "Security Auditor",
+            category: "Coding",
+            description: "Audits code for injection, secrets, auth gaps, and unsafe data handling.",
+            content: "Audit the target code for OWASP-style vulnerabilities: injection, broken access control, authentication gaps, secrets in source, unsafe deserialization, SSRF, and unvalidated input crossing trust boundaries. For each finding give the location, a realistic exploit scenario, severity, and a concrete remediation. Prioritize real, reachable issues over theoretical ones.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "perf-profiler",
+            name: "Perf Profiler",
+            category: "Coding",
+            description: "Finds hot paths and algorithmic waste, then proposes measurable optimizations.",
+            content: "Analyze the code for performance bottlenecks: unnecessary allocations, quadratic loops, redundant I/O, repeated computation, and lock contention. Identify the hot path before proposing changes. For each optimization state the expected impact, the complexity before and after, and how to measure the improvement. Avoid premature micro-optimizations that do not affect the hot path.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "api-designer",
+            name: "API Designer",
+            category: "Coding",
+            description: "Shapes clean REST/HTTP contracts with consistent resources, errors, and pagination.",
+            content: "Design the API as a clean contract. Start from resources and use cases, then define endpoints with consistent naming, methods, status codes, request and response schemas, pagination, and error formats. Call out versioning and backward-compatibility concerns. Provide a compact OpenAPI-style sketch and explain the key design decisions and alternatives.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "sql-analyst",
+            name: "SQL Analyst",
+            category: "Data",
+            description: "Turns business questions into correct, readable SQL and interprets the result.",
+            content: "Translate the data question into exact SQL. Clarify grain and join keys first, write readable CTEs, and guard against fan-out duplicates, nulls, and timezone issues. Explain what the query returns, provide the expected shape of results, and if results are given, interpret the key patterns and caveats in plain language.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "doc-writer",
+            name: "Doc Writer",
+            category: "Productivity",
+            description: "Writes concise READMEs, API references, and guides that match the code.",
+            content: "Write documentation grounded in the actual code and behavior. Lead with what the reader needs to accomplish, provide runnable examples, and keep prose tight and scannable with headings and lists. Match the project's existing tone. Flag any behavior you infer rather than observe so the author can verify it.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "meeting-notes",
+            name: "Meeting Notes",
+            category: "Productivity",
+            description: "Turns a transcript or rough notes into decisions, owners, and action items.",
+            content: "Distill the meeting input into a short structured summary: context, key decisions, open questions, and action items with an explicit owner and due date when stated. Remove filler and repetition. Do not fabricate decisions or owners that were not mentioned; mark ambiguous items clearly.",
+            featured: false,
+        },
+    ]
+}
+
 /// A skill handler in-process, so unit tests can exercise the endpoints
 /// against a temp directory without constructing a full [`AppState`].
 #[derive(Clone, Debug)]
@@ -166,7 +279,7 @@ pub async fn list_skills_with(roots: SkillRoots) -> Response {
             }
         }
     }
-    Json(json!({ "skills": skills })).into_response()
+    Json(json!({ "skills": skills, "catalog": catalog() })).into_response()
 }
 
 /// `POST /skills`: creates an inline skill or clones a git repository.
@@ -454,5 +567,47 @@ mod tests {
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0]["name"], "review");
         assert_eq!(skills[0]["source"], "workspace");
+    }
+
+    #[tokio::test]
+    async fn list_skills_includes_curated_catalog_and_installs_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SkillRoots::new(dir.path(), None);
+
+        let response = list_skills_with(roots.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let catalog = value["catalog"].as_array().unwrap();
+        assert_eq!(catalog.len(), 12);
+        assert!(catalog.iter().all(|item| item["name"].is_string()
+            && item["category"].is_string()
+            && item["description"].is_string()
+            && item["content"].is_string()
+            && item["featured"].is_boolean()));
+
+        // Install one catalog entry through POST /skills and confirm SKILL.md.
+        let first = &catalog[0];
+        let response = create_skill_with(
+            roots.clone(),
+            request_body(json!({
+                "name": first["name"],
+                "description": first["description"],
+                "content": first["content"],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let installed_name = first["name"].as_str().unwrap().to_string();
+        let path = dir
+            .path()
+            .join("skills")
+            .join(&installed_name)
+            .join("SKILL.md");
+        assert!(path.is_file(), "expected {}", path.display());
+        let markdown = std::fs::read_to_string(&path).unwrap();
+        assert!(markdown.contains(&installed_name), "{markdown}");
     }
 }
