@@ -17,6 +17,7 @@ import {
   type PairingInfo,
   type ThemeId,
   type WebConfig,
+  type WebTestResponse,
 } from '../api';
 
 export type SettingsSectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'devices';
@@ -290,15 +291,35 @@ export function SettingsModal({
   const [editorTestResult, setEditorTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  const [web, setWeb] = useState<
-    Pick<WebConfig, 'searxng_url' | 'exa_api_key' | 'tavily_api_key' | 'brave_api_key'>
-  >({
+  const [web, setWeb] = useState<{
+    searxng_url: string;
+    exa_api_key: string;
+    tavily_api_key: string;
+    brave_api_key: string;
+    jina_fallback: boolean;
+    rrf_merge: boolean;
+    firecrawl_url: string;
+  }>({
     searxng_url: '',
     exa_api_key: '',
     tavily_api_key: '',
     brave_api_key: '',
+    jina_fallback: false,
+    rrf_merge: false,
+    firecrawl_url: '',
   });
+  const [webKeyState, setWebKeyState] = useState<{
+    exa: boolean;
+    tavily: boolean;
+    brave: boolean;
+  }>({ exa: false, tavily: false, brave: false });
   const [webSaving, setWebSaving] = useState(false);
+  const [webTestKind, setWebTestKind] = useState<'search' | 'fetch'>('search');
+  const [webTestQuery, setWebTestQuery] = useState('rust programming language');
+  const [webTestUrl, setWebTestUrl] = useState('https://example.com');
+  const [webTesting, setWebTesting] = useState(false);
+  const [webTestResult, setWebTestResult] = useState<WebTestResponse | null>(null);
+  const [webTestError, setWebTestError] = useState<string | null>(null);
 
   const [tokenInput, setTokenInput] = useState(() => deviceToken ?? getToken());
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
@@ -351,9 +372,17 @@ export function SettingsModal({
         const cfg = await api.getWebConfig();
         setWeb({
           searxng_url: cfg.searxng_url ?? '',
-          exa_api_key: cfg.exa_api_key ?? '',
-          tavily_api_key: cfg.tavily_api_key ?? '',
-          brave_api_key: cfg.brave_api_key ?? '',
+          exa_api_key: '',
+          tavily_api_key: '',
+          brave_api_key: '',
+          jina_fallback: !!cfg.jina_fallback,
+          rrf_merge: !!cfg.rrf_merge,
+          firecrawl_url: cfg.firecrawl_url ?? '',
+        });
+        setWebKeyState({
+          exa: !!cfg.exa_api_key_set,
+          tavily: !!cfg.tavily_api_key_set,
+          brave: !!cfg.brave_api_key_set,
         });
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -621,12 +650,52 @@ export function SettingsModal({
     setError(null);
     setNotice(null);
     try {
-      await api.setWebConfig(web);
+      const payload: WebConfig = {
+        searxng_url: web.searxng_url,
+        jina_fallback: web.jina_fallback,
+        rrf_merge: web.rrf_merge,
+        firecrawl_url: web.firecrawl_url,
+      };
+      // Blank secret inputs keep the stored key server-side.
+      if (web.exa_api_key.trim()) payload.exa_api_key = web.exa_api_key.trim();
+      if (web.tavily_api_key.trim()) payload.tavily_api_key = web.tavily_api_key.trim();
+      if (web.brave_api_key.trim()) payload.brave_api_key = web.brave_api_key.trim();
+      const next = await api.setWebConfig(payload);
+      setWebKeyState({
+        exa: !!next.exa_api_key_set,
+        tavily: !!next.tavily_api_key_set,
+        brave: !!next.brave_api_key_set,
+      });
+      setWeb((prev) => ({ ...prev, exa_api_key: '', tavily_api_key: '', brave_api_key: '' }));
       setNotice('Web search configuration saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setWebSaving(false);
+    }
+  };
+
+  const runWebTest = async () => {
+    setWebTesting(true);
+    setWebTestError(null);
+    setWebTestResult(null);
+    try {
+      const base = {
+        searxng_url: web.searxng_url,
+        jina_fallback: web.jina_fallback,
+        rrf_merge: web.rrf_merge,
+        firecrawl_url: web.firecrawl_url,
+      };
+      const res = await api.testWeb(
+        webTestKind === 'search'
+          ? { kind: 'search', query: webTestQuery, ...base }
+          : { kind: 'fetch', url: webTestUrl, ...base },
+      );
+      setWebTestResult(res);
+    } catch (err) {
+      setWebTestError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWebTesting(false);
     }
   };
 
@@ -1852,6 +1921,118 @@ export function SettingsModal({
           {section === 'web-search' && (
             <>
               <h2 className="zf-modal-title">Web Search</h2>
+              <p
+                style={{
+                  fontSize: 12.5,
+                  color: 'var(--text-secondary)',
+                  margin: '0 0 14px',
+                }}
+              >
+                Free-first web search and layered webpage extraction. No keys are
+                required to search or fetch — configure optional backends below.
+              </p>
+
+              {/* Built-in free tools overview */}
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  color: 'var(--text-muted)',
+                  margin: '0 0 8px',
+                }}
+              >
+                Built-in Free Tools
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  marginBottom: 20,
+                }}
+              >
+                {[
+                  {
+                    name: 'web_search',
+                    detail: 'Bing RSS · DuckDuckGo · Wikipedia · SearXNG',
+                  },
+                  {
+                    name: 'web_fetch',
+                    detail: 'L1 Native Rust Readability → L2 Jina / Firecrawl Local',
+                  },
+                  { name: 'web_batch_fetch', detail: 'Concurrent fetch (4×, per-domain throttle)' },
+                  { name: 'web_find', detail: 'BM25 passage recall over a fetched page' },
+                ].map((tool) => (
+                  <div
+                    key={tool.name}
+                    style={{
+                      flex: '1 1 220px',
+                      minWidth: 200,
+                      padding: '9px 11px',
+                      borderRadius: 10,
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--surface-bg)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        marginBottom: 3,
+                      }}
+                    >
+                      <code
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {tool.name}
+                      </code>
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 600,
+                          padding: '1px 6px',
+                          borderRadius: 999,
+                          background: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        Free
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        lineHeight: 1.4,
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      {tool.detail}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Search backends */}
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  color: 'var(--text-muted)',
+                  margin: '0 0 8px',
+                }}
+              >
+                Search Backends
+              </div>
               <div className="zf-field">
                 <label>SearXNG URL</label>
                 <input
@@ -1863,7 +2044,14 @@ export function SettingsModal({
                 />
               </div>
               <div className="zf-field">
-                <label>Exa API Key</label>
+                <label>
+                  Exa API Key
+                  {webKeyState.exa && (
+                    <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)' }}>
+                      set — blank keeps it
+                    </span>
+                  )}
+                </label>
                 <input
                   type="password"
                   value={web.exa_api_key}
@@ -1874,7 +2062,14 @@ export function SettingsModal({
                 />
               </div>
               <div className="zf-field">
-                <label>Tavily API Key</label>
+                <label>
+                  Tavily API Key
+                  {webKeyState.tavily && (
+                    <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)' }}>
+                      set — blank keeps it
+                    </span>
+                  )}
+                </label>
                 <input
                   type="password"
                   value={web.tavily_api_key}
@@ -1885,7 +2080,14 @@ export function SettingsModal({
                 />
               </div>
               <div className="zf-field">
-                <label>Brave API Key</label>
+                <label>
+                  Brave API Key
+                  {webKeyState.brave && (
+                    <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)' }}>
+                      set — blank keeps it
+                    </span>
+                  )}
+                </label>
                 <input
                   type="password"
                   value={web.brave_api_key}
@@ -1895,7 +2097,82 @@ export function SettingsModal({
                   placeholder="BSA…"
                 />
               </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+
+              {/* Webpage extraction (L2) */}
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  color: 'var(--text-muted)',
+                  margin: '18px 0 8px',
+                }}
+              >
+                Webpage Extraction (L2)
+              </div>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 12.5,
+                  marginBottom: 10,
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={web.jina_fallback}
+                  onChange={(e) =>
+                    setWeb((prev) => ({ ...prev, jina_fallback: e.target.checked }))
+                  }
+                />
+                <span>Jina Reader fallback for short JS-shell pages</span>
+              </label>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 12.5,
+                  marginBottom: 10,
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={web.rrf_merge}
+                  onChange={(e) =>
+                    setWeb((prev) => ({ ...prev, rrf_merge: e.target.checked }))
+                  }
+                />
+                <span>Merge search providers in parallel via RRF</span>
+              </label>
+              <div className="zf-field">
+                <label>Firecrawl Local URL</label>
+                <input
+                  value={web.firecrawl_url}
+                  onChange={(e) =>
+                    setWeb((prev) => ({ ...prev, firecrawl_url: e.target.value }))
+                  }
+                  placeholder="http://127.0.0.1:3002 (optional)"
+                />
+              </div>
+              <p
+                style={{
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                  color: 'var(--text-secondary)',
+                  margin: '0 0 16px',
+                }}
+              >
+                When set, the local Firecrawl <code>/v1/scrape</code> endpoint is tried
+                first for extraction; any failure falls back cleanly to native Rust
+                extraction.
+              </p>
+
+              <div style={{ display: 'flex', gap: 8, marginBottom: 20 }}>
                 <button
                   className="zf-btn primary"
                   disabled={webSaving}
@@ -1903,6 +2180,165 @@ export function SettingsModal({
                 >
                   {webSaving ? 'Saving…' : 'Save'}
                 </button>
+              </div>
+
+              {/* Live test box */}
+              <div
+                style={{
+                  padding: 14,
+                  borderRadius: 12,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--surface-bg)',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    letterSpacing: '0.06em',
+                    textTransform: 'uppercase',
+                    color: 'var(--text-muted)',
+                    margin: '0 0 10px',
+                  }}
+                >
+                  Live Test
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                  <button
+                    className={`zf-btn ${webTestKind === 'search' ? 'primary' : ''}`}
+                    onClick={() => {
+                      setWebTestKind('search');
+                      setWebTestResult(null);
+                      setWebTestError(null);
+                    }}
+                  >
+                    Test Search
+                  </button>
+                  <button
+                    className={`zf-btn ${webTestKind === 'fetch' ? 'primary' : ''}`}
+                    onClick={() => {
+                      setWebTestKind('fetch');
+                      setWebTestResult(null);
+                      setWebTestError(null);
+                    }}
+                  >
+                    Test Fetch URL
+                  </button>
+                </div>
+                {webTestKind === 'search' ? (
+                  <div className="zf-field">
+                    <label>Query</label>
+                    <input
+                      value={webTestQuery}
+                      onChange={(e) => setWebTestQuery(e.target.value)}
+                      placeholder="rust programming language"
+                    />
+                  </div>
+                ) : (
+                  <div className="zf-field">
+                    <label>URL</label>
+                    <input
+                      value={webTestUrl}
+                      onChange={(e) => setWebTestUrl(e.target.value)}
+                      placeholder="https://example.com"
+                    />
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 8, marginTop: 4, marginBottom: 12 }}>
+                  <button
+                    className="zf-btn primary"
+                    disabled={webTesting}
+                    onClick={runWebTest}
+                  >
+                    {webTesting
+                      ? 'Testing…'
+                      : webTestKind === 'search'
+                        ? 'Run Search Test'
+                        : 'Run Fetch Test'}
+                  </button>
+                </div>
+
+                {webTestError && (
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {webTestError}
+                  </div>
+                )}
+
+                {webTestResult && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      borderTop: '1px solid var(--border-color)',
+                      paddingTop: 10,
+                    }}
+                  >
+                    {webTestResult.ok ? (
+                      webTestKind === 'search' ? (
+                        <>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: 'var(--text-secondary)',
+                              marginBottom: 8,
+                            }}
+                          >
+                            {webTestResult.count} result(s) · provider:{' '}
+                            {webTestResult.provider || 'none'} ·{' '}
+                            {webTestResult.elapsed_ms} ms
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            {webTestResult.results.map((r, i) => (
+                              <div key={`${r.url}-${i}`}>
+                                <div style={{ fontWeight: 600 }}>{r.title || r.url}</div>
+                                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                  {r.url}
+                                </div>
+                                {r.snippet && (
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                    {r.snippet}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: 'var(--text-secondary)',
+                              marginBottom: 8,
+                            }}
+                          >
+                            extractor: {webTestResult.extractor || 'l1-native'} ·{' '}
+                            {webTestResult.chars} chars · {webTestResult.elapsed_ms} ms
+                            {webTestResult.title ? ` · ${webTestResult.title}` : ''}
+                          </div>
+                          <pre
+                            style={{
+                              fontSize: 11.5,
+                              lineHeight: 1.5,
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                              margin: 0,
+                              maxHeight: 240,
+                              overflowY: 'auto',
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            {webTestResult.preview_markdown || '(empty)'}
+                          </pre>
+                        </>
+                      )
+                    ) : (
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                        Failed after {webTestResult.elapsed_ms} ms:{' '}
+                        {webTestResult.error || 'unknown error'}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </>
           )}

@@ -69,6 +69,9 @@ pub struct WebConfigUpdate {
     pub tavily_api_key: Option<String>,
     #[serde(default)]
     pub brave_api_key: Option<String>,
+    /// Optional L2 Firecrawl endpoint (e.g. local `http://127.0.0.1:3002`).
+    #[serde(default)]
+    pub firecrawl_url: Option<String>,
 }
 
 impl WebConfig {
@@ -89,6 +92,21 @@ impl WebConfig {
             }
             None => self.searxng_url.clone(),
         };
+        let firecrawl_url = match update.firecrawl_url.as_deref().map(str::trim) {
+            Some(value) => {
+                if value.is_empty() {
+                    String::new()
+                } else {
+                    let parsed = reqwest::Url::parse(value)
+                        .map_err(|_| format!("firecrawl_url `{value}` is not a valid URL"))?;
+                    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                        return Err(format!("firecrawl_url must use http or https: {value}"));
+                    }
+                    value.trim_end_matches('/').to_string()
+                }
+            }
+            None => self.firecrawl_url.clone(),
+        };
         let keep_secret = |current: &str, incoming: Option<&str>| -> String {
             match incoming.map(str::trim) {
                 Some(value) if !value.is_empty() => value.to_string(),
@@ -102,6 +120,7 @@ impl WebConfig {
             exa_api_key: keep_secret(&self.exa_api_key, update.exa_api_key.as_deref()),
             tavily_api_key: keep_secret(&self.tavily_api_key, update.tavily_api_key.as_deref()),
             brave_api_key: keep_secret(&self.brave_api_key, update.brave_api_key.as_deref()),
+            firecrawl_url,
         })
     }
 }
@@ -144,6 +163,9 @@ pub struct WebConfig {
     pub tavily_api_key: String,
     #[serde(default)]
     pub brave_api_key: String,
+    /// Optional L2 Firecrawl endpoint (e.g. local `http://127.0.0.1:3002`).
+    #[serde(default)]
+    pub firecrawl_url: String,
 }
 
 impl WebConfig {
@@ -156,6 +178,7 @@ impl WebConfig {
             exa_api_key_set: !self.exa_api_key.is_empty(),
             tavily_api_key_set: !self.tavily_api_key.is_empty(),
             brave_api_key_set: !self.brave_api_key.is_empty(),
+            firecrawl_url: self.firecrawl_url.clone(),
         }
     }
 
@@ -200,8 +223,11 @@ impl WebConfig {
 
     /// Fetch options derived from this configuration.
     pub fn fetch_options(&self) -> FetchOptions {
+        let firecrawl_url = Some(self.firecrawl_url.trim().to_string()).filter(|u| !u.is_empty());
         FetchOptions {
             jina_fallback: self.jina_fallback,
+            prefer_l2: firecrawl_url.is_some(),
+            firecrawl_url,
         }
     }
 }
@@ -215,6 +241,7 @@ pub struct WebConfigView {
     pub exa_api_key_set: bool,
     pub tavily_api_key_set: bool,
     pub brave_api_key_set: bool,
+    pub firecrawl_url: String,
 }
 
 /// Live, swappable web configuration shared by the four tools.
@@ -325,12 +352,13 @@ impl WebToolContext {
 
 fn config_cache_fingerprint(config: &WebConfig) -> String {
     format!(
-        "src={}|rrf={}|exa={}|tavily={}|brave={}",
+        "src={}|rrf={}|exa={}|tavily={}|brave={}|fc={}",
         config.searxng_url,
         config.rrf_merge,
         config.exa_api_key.is_empty(),
         config.tavily_api_key.is_empty(),
-        config.brave_api_key.is_empty()
+        config.brave_api_key.is_empty(),
+        config.firecrawl_url
     )
 }
 
@@ -754,6 +782,7 @@ mod tests {
             exa_api_key: "exa-secret".into(),
             tavily_api_key: "tvly-secret".into(),
             brave_api_key: "brave-secret".into(),
+            firecrawl_url: "http://127.0.0.1:3002".into(),
         };
         let json = serde_json::to_string(&config.view()).unwrap();
         for secret in ["exa-secret", "tvly-secret", "brave-secret"] {
@@ -763,6 +792,27 @@ mod tests {
         assert!(json.contains("\"tavily_api_key_set\":true"));
         assert!(json.contains("\"brave_api_key_set\":true"));
         assert!(json.contains("\"jina_fallback\":true"));
+        assert!(json.contains("\"firecrawl_url\":\"http://127.0.0.1:3002\""));
+    }
+
+    #[test]
+    fn fetch_options_derive_l2_firecrawl_and_preference() {
+        let config = WebConfig {
+            jina_fallback: true,
+            firecrawl_url: " http://127.0.0.1:3002/ ".into(),
+            ..WebConfig::default()
+        };
+        let opts = config.fetch_options();
+        assert!(opts.jina_fallback);
+        assert!(opts.prefer_l2);
+        assert_eq!(
+            opts.firecrawl_url.as_deref(),
+            Some("http://127.0.0.1:3002/")
+        );
+        // Blank firecrawl URL disables the L2-first shortcut.
+        let blank = WebConfig::default().fetch_options();
+        assert!(!blank.prefer_l2);
+        assert!(blank.firecrawl_url.is_none());
     }
 
     #[test]

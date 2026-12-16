@@ -81,101 +81,106 @@ impl WebConfigManager {
         Ok(self.view())
     }
 
-    /// Runs a small search using the live configuration and reports the
-    /// outcome. Uses the cache-backed context so a warm cache answers fast.
-    pub async fn probe(&self, query: Option<&str>) -> ProbeResult {
+    /// Runs a real `web_search` against the configured search backends and
+    /// returns the provider, hit count, and top results.
+    pub async fn test_search(
+        &self,
+        query: Option<&str>,
+        update: Option<WebConfigUpdate>,
+    ) -> WebTestResult {
         let query = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .unwrap_or(PROBE_QUERY);
-        let ctx = self.tool_context();
         let started = Instant::now();
-        match ctx.search(query, 3).await {
-            Ok(outcome) => ProbeResult {
+        let config = match Self::merge_candidate(&self.snapshot(), update) {
+            Ok(config) => config,
+            Err(error) => return WebTestResult::search_error(error, started),
+        };
+        let router = match config.build_router() {
+            Ok(router) => router,
+            Err(err) => return WebTestResult::search_error(err.to_string(), started),
+        };
+        match router.search(query, 5).await {
+            Ok(routed) => WebTestResult {
                 ok: true,
-                hits: outcome.hits.len(),
-                provider: outcome.providers_used.first().cloned().unwrap_or_default(),
-                providers: outcome.providers_used,
-                cached: outcome.cached,
-                latency_ms: started.elapsed().as_millis() as u64,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                provider: routed.providers_used.first().cloned().unwrap_or_default(),
+                count: routed.hits.len(),
+                results: routed
+                    .hits
+                    .into_iter()
+                    .map(|h| SearchResultItem {
+                        title: h.title,
+                        url: h.url,
+                        snippet: h.snippet,
+                    })
+                    .collect(),
+                extractor: String::new(),
+                title: String::new(),
+                chars: 0,
+                preview_markdown: String::new(),
                 error: None,
             },
-            Err(err) => ProbeResult {
-                ok: false,
-                hits: 0,
-                provider: String::new(),
-                providers: Vec::new(),
-                cached: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                error: Some(err.to_string()),
-            },
+            Err(err) => WebTestResult::search_error(err.to_string(), started),
         }
     }
 
-    /// Probes a candidate config without persisting it (when `update` is
-    /// supplied) so the Settings UI can test before saving.
-    pub async fn probe_with(
+    /// Runs a real `web_fetch` (L1/L2 layered extraction) against `url` and
+    /// returns extractor identity, title, char count and a preview.
+    pub async fn test_fetch(
         &self,
+        url: Option<&str>,
         update: Option<WebConfigUpdate>,
-        query: Option<&str>,
-    ) -> ProbeResult {
-        let candidate = match update {
-            Some(update) => match self.snapshot().merged(&update) {
-                Ok(config) => config,
-                Err(error) => {
-                    return ProbeResult {
-                        ok: false,
-                        hits: 0,
-                        provider: String::new(),
-                        providers: Vec::new(),
-                        cached: false,
-                        latency_ms: 0,
-                        error: Some(error),
-                    };
-                }
-            },
-            None => self.snapshot(),
-        };
-        let query = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .unwrap_or(PROBE_QUERY);
-        // For transient candidates skip the persistent cache so the result
-        // reflects the requested configuration.
+    ) -> WebTestResult {
         let started = Instant::now();
-        let router = match candidate.build_router() {
-            Ok(router) => router,
-            Err(err) => {
-                return ProbeResult {
-                    ok: false,
-                    hits: 0,
-                    provider: String::new(),
-                    providers: Vec::new(),
-                    cached: false,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    error: Some(err.to_string()),
-                };
-            }
+        let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+            return WebTestResult::fetch_error(
+                "WEB_INVALID_URL: `url` is required for a fetch test",
+                started,
+            );
         };
-        match router.search(query, 3).await {
-            Ok(routed) => ProbeResult {
-                ok: true,
-                hits: routed.hits.len(),
-                provider: routed.providers_used.first().cloned().unwrap_or_default(),
-                providers: routed.providers_used,
-                cached: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                error: None,
-            },
-            Err(err) => ProbeResult {
-                ok: false,
-                hits: 0,
-                provider: String::new(),
-                providers: Vec::new(),
-                cached: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                error: Some(err.to_string()),
-            },
+        let config = match Self::merge_candidate(&self.snapshot(), update) {
+            Ok(config) => config,
+            Err(error) => return WebTestResult::fetch_error(error, started),
+        };
+        let options = config.fetch_options();
+        match zf_web::fetch_page(url, &options).await {
+            Ok(page) => {
+                let preview: String = page.markdown.chars().take(4000).collect();
+                let extractor = if page.via_fallback {
+                    if options.prefer_l2 {
+                        "firecrawl"
+                    } else {
+                        "jina"
+                    }
+                } else {
+                    "l1-native"
+                };
+                WebTestResult {
+                    ok: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    provider: extractor.to_string(),
+                    count: 1,
+                    results: Vec::new(),
+                    extractor: extractor.to_string(),
+                    title: page.title,
+                    chars: page.markdown.chars().count(),
+                    preview_markdown: preview,
+                    error: None,
+                }
+            }
+            Err(err) => WebTestResult::fetch_error(err.to_string(), started),
+        }
+    }
+
+    fn merge_candidate(
+        current: &WebConfig,
+        update: Option<WebConfigUpdate>,
+    ) -> Result<WebConfig, String> {
+        match update {
+            Some(update) => current.merged(&update),
+            None => Ok(current.clone()),
         }
     }
 
@@ -210,27 +215,69 @@ fn restrict_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Outcome of `POST /config/web/test`.
+/// One search result row in a `POST /config/web/test` response.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct ProbeResult {
+pub struct SearchResultItem {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Unified outcome of `POST /config/web/test` for both test kinds.
+///
+/// For `"search"`: `{ok, elapsed_ms, provider, count, results}`; for `"fetch"`:
+/// `{ok, elapsed_ms, extractor, title, chars, preview_markdown}`. Fields not
+/// applicable to the requested kind are emitted as empty/zero so the response
+/// shape is stable.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebTestResult {
     pub ok: bool,
-    /// Number of results returned for the probe query.
-    pub hits: usize,
-    /// The first provider that answered (or `cache`).
+    pub elapsed_ms: u64,
     pub provider: String,
-    /// Every provider that contributed results.
-    pub providers: Vec<String>,
-    pub cached: bool,
-    pub latency_ms: u64,
+    pub count: usize,
+    pub results: Vec<SearchResultItem>,
+    pub extractor: String,
+    pub title: String,
+    pub chars: usize,
+    pub preview_markdown: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// Body of `POST /config/web/test`: optional overrides + query.
+impl WebTestResult {
+    fn search_error(error: impl Into<String>, started: Instant) -> Self {
+        Self {
+            ok: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            provider: String::new(),
+            count: 0,
+            results: Vec::new(),
+            extractor: String::new(),
+            title: String::new(),
+            chars: 0,
+            preview_markdown: String::new(),
+            error: Some(error.into()),
+        }
+    }
+
+    fn fetch_error(error: impl Into<String>, started: Instant) -> Self {
+        Self::search_error(error, started)
+    }
+}
+
+/// Body of `POST /config/web/test`.
+///
+/// `kind` selects the test: `"search"` (default for legacy bodies) runs the
+/// real search router; `"fetch"` runs the L1/L2 fetch extractor on `url`.
+/* Existing `WebProbeRequest` fields are retained for backwards compatibility. */
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct WebProbeRequest {
     #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub searxng_url: Option<String>,
     #[serde(default)]
@@ -243,6 +290,8 @@ pub struct WebProbeRequest {
     pub tavily_api_key: Option<String>,
     #[serde(default)]
     pub brave_api_key: Option<String>,
+    #[serde(default)]
+    pub firecrawl_url: Option<String>,
 }
 
 impl WebProbeRequest {
@@ -253,7 +302,8 @@ impl WebProbeRequest {
             || self.rrf_merge.is_some()
             || self.exa_api_key.is_some()
             || self.tavily_api_key.is_some()
-            || self.brave_api_key.is_some();
+            || self.brave_api_key.is_some()
+            || self.firecrawl_url.is_some();
         let update = has_override.then_some(WebConfigUpdate {
             searxng_url: self.searxng_url,
             jina_fallback: self.jina_fallback,
@@ -261,6 +311,7 @@ impl WebProbeRequest {
             exa_api_key: self.exa_api_key,
             tavily_api_key: self.tavily_api_key,
             brave_api_key: self.brave_api_key,
+            firecrawl_url: self.firecrawl_url,
         });
         (update, query)
     }
@@ -300,8 +351,11 @@ pub async fn set_web_config(
     }
 }
 
-/// `POST /config/web/test`: runs a probe search and reports hits, provider
-/// and latency. Always `200` with `{ok, hits, provider, latency_ms}`.
+/// `POST /config/web/test`: runs a real search or fetch test.
+///
+/// `kind: "search"` (default) runs the configured search router; `kind:
+/// "fetch"` runs the L1/L2 fetch extractor against `url`. Invalid input
+/// (unknown kind, missing query/url) is rejected with `400`.
 pub async fn test_web_config(
     State(state): State<AppState>,
     Json(body): Json<WebProbeRequest>,
@@ -313,9 +367,40 @@ pub async fn test_web_config(
         )
             .into_response();
     };
+    let kind = body
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .unwrap_or("search")
+        .to_ascii_lowercase();
+    let url = body.url.clone();
     let (update, query) = body.into_update();
-    let result = manager.probe_with(update, query.as_deref()).await;
-    Json(result).into_response()
+    match kind.as_str() {
+        "search" => {
+            if query.as_deref().is_some_and(|q| q.trim().is_empty()) {
+                return bad_request("`query` must not be blank for a search test");
+            }
+            Json(manager.test_search(query.as_deref(), update).await).into_response()
+        }
+        "fetch" => {
+            if url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                return bad_request("`url` is required for a fetch test");
+            }
+            Json(manager.test_fetch(url.as_deref(), update).await).into_response()
+        }
+        other => bad_request(&format!(
+            "unknown test kind `{other}` (expected `search` or `fetch`)"
+        )),
+    }
+}
+
+fn bad_request(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
 }
 
 /// Convenience for tests/integration: the normalized cache key of a URL.
@@ -338,6 +423,7 @@ mod tests {
                 exa_api_key: "exa-secret".into(),
                 tavily_api_key: "tvly-secret".into(),
                 brave_api_key: "brave-secret".into(),
+                firecrawl_url: "http://127.0.0.1:3002".into(),
             },
             dir.path(),
         )
@@ -347,6 +433,57 @@ mod tests {
             assert!(!json.contains(secret), "view leaked {secret}: {json}");
         }
         assert!(json.contains("\"exa_api_key_set\":true"));
+        assert!(json.contains("\"firecrawl_url\":\"http://127.0.0.1:3002\""));
+    }
+
+    #[test]
+    fn firecrawl_url_validates_and_roundtrips_through_merged() {
+        let base = WebConfig::default();
+        // Valid URL is trimmed of a trailing slash.
+        let merged = base
+            .merged(&WebConfigUpdate {
+                firecrawl_url: Some("http://127.0.0.1:3002/".into()),
+                ..WebConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(merged.firecrawl_url, "http://127.0.0.1:3002");
+        // Blank clears it; omitted keeps it.
+        let cleared = merged
+            .merged(&WebConfigUpdate {
+                firecrawl_url: Some("   ".into()),
+                ..WebConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.firecrawl_url, "");
+        let kept = merged.merged(&WebConfigUpdate::default()).unwrap();
+        assert_eq!(kept.firecrawl_url, "http://127.0.0.1:3002");
+        // Non-http scheme is rejected.
+        let err = base
+            .merged(&WebConfigUpdate {
+                firecrawl_url: Some("ftp://nope".into()),
+                ..WebConfigUpdate::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("http"), "{err}");
+    }
+
+    #[test]
+    fn web_test_request_kind_validation_and_override_detection() {
+        // Default kind is search; no overrides means no update doc.
+        let req: WebProbeRequest = serde_json::from_str("{}").unwrap();
+        let (update, query) = req.into_update();
+        assert!(update.is_none() && query.is_none());
+
+        // Any override field (including firecrawl_url) yields an update.
+        let req: WebProbeRequest =
+            serde_json::from_str(r#"{"kind":"fetch","url":"https://example.com","firecrawl_url":"http://127.0.0.1:3002"}"#).unwrap();
+        assert_eq!(req.kind.as_deref(), Some("fetch"));
+        assert_eq!(req.url.as_deref(), Some("https://example.com"));
+        let (update, _query) = req.into_update();
+        assert_eq!(
+            update.unwrap().firecrawl_url.as_deref(),
+            Some("http://127.0.0.1:3002")
+        );
     }
 
     #[tokio::test]
@@ -361,14 +498,17 @@ mod tests {
                 exa_api_key: Some("exa-secret".into()),
                 tavily_api_key: Some("tvly-secret".into()),
                 brave_api_key: Some("brave-secret".into()),
+                firecrawl_url: Some("http://127.0.0.1:3002/".into()),
             })
             .await
             .unwrap();
         assert_eq!(view.searxng_url, "https://searx.example");
+        assert_eq!(view.firecrawl_url, "http://127.0.0.1:3002");
         assert!(view.exa_api_key_set);
 
         let saved = WebConfig::load(dir.path()).unwrap();
         assert_eq!(saved.searxng_url, "https://searx.example");
+        assert_eq!(saved.firecrawl_url, "http://127.0.0.1:3002");
         assert_eq!(saved.exa_api_key, "exa-secret");
         assert!(saved.jina_fallback && saved.rrf_merge);
 

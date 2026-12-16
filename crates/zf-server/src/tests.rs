@@ -2941,6 +2941,7 @@ async fn web_config_get_and_post_persist_without_leaking_keys() {
     assert_eq!(initial["exa_api_key_set"], false);
     assert_eq!(initial["tavily_api_key_set"], false);
     assert_eq!(initial["brave_api_key_set"], false);
+    assert_eq!(initial["firecrawl_url"], "");
 
     // POST persists settings and secrets.
     let response = app
@@ -2953,7 +2954,8 @@ async fn web_config_get_and_post_persist_without_leaking_keys() {
                 "rrf_merge": true,
                 "exa_api_key": "exa-secret",
                 "tavily_api_key": "tvly-secret",
-                "brave_api_key": "brave-secret"
+                "brave_api_key": "brave-secret",
+                "firecrawl_url": "http://127.0.0.1:3002/"
             }),
         ))
         .await
@@ -2973,6 +2975,7 @@ async fn web_config_get_and_post_persist_without_leaking_keys() {
     assert_eq!(updated["exa_api_key_set"], true);
     assert_eq!(updated["tavily_api_key_set"], true);
     assert_eq!(updated["brave_api_key_set"], true);
+    assert_eq!(updated["firecrawl_url"], "http://127.0.0.1:3002");
 
     // GET never returns any secret value.
     let response = app
@@ -3014,6 +3017,75 @@ async fn web_config_get_and_post_persist_without_leaking_keys() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let reloaded = zf_web::WebConfig::load(dir.path()).unwrap();
     assert_eq!(reloaded.searxng_url, "https://searx.example");
+}
+
+#[tokio::test]
+async fn web_config_test_endpoint_validates_input_and_reports_structure() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(web_config_state(dir.path()));
+
+    // Unknown kind is rejected with 400.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/web/test",
+            serde_json::json!({ "kind": "bogus" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value = response_json(response).await;
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown test kind"),
+        "{value}"
+    );
+
+    // Fetch test without a URL is rejected with 400.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/web/test",
+            serde_json::json!({ "kind": "fetch" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value = response_json(response).await;
+    assert!(
+        value["error"].as_str().unwrap().contains("`url`"),
+        "{value}"
+    );
+
+    // Blank query for a search test is rejected with 400.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/config/web/test",
+            serde_json::json!({ "kind": "search", "query": "   " }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // A fetch test to a blocked loopback URL returns 200 with a structured
+    // failure (never panics or bypasses SSRF validation).
+    let response = app
+        .oneshot(post_json(
+            "/config/web/test",
+            serde_json::json!({ "kind": "fetch", "url": "http://127.0.0.1:9/" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].as_str().is_some(), "{value}");
+    assert!(value["elapsed_ms"].as_u64().is_some(), "{value}");
+    assert!(value.get("extractor").is_some(), "{value}");
+    assert!(value.get("preview_markdown").is_some(), "{value}");
 }
 
 #[test]

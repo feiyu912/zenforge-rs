@@ -942,6 +942,10 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <input type="checkbox" id="wsJina" />
         <span>Jina Reader fallback (L2) for short JS-shell pages</span>
       </label>
+      <label>Firecrawl Local URL (L2)
+        <input class="field" id="wsFirecrawl" placeholder="http://127.0.0.1:3002 (optional)" />
+      </label>
+      <div class="hint">When set, the local Firecrawl <code>/v1/scrape</code> endpoint is tried first; any failure falls back cleanly to native Rust extraction.</div>
       <label style="flex-direction:row; align-items:center; gap:8px">
         <input type="checkbox" id="wsRrf" />
         <span>Merge providers in parallel with Reciprocal Rank Fusion (RRF)</span>
@@ -2162,6 +2166,7 @@ async function loadWebConfig() {
     $('wsSearxng').value = cfg.searxng_url || '';
     $('wsJina').checked = !!cfg.jina_fallback;
     $('wsRrf').checked = !!cfg.rrf_merge;
+    $('wsFirecrawl').value = cfg.firecrawl_url || '';
     $('wsExa').placeholder = cfg.exa_api_key_set ? 'key set — blank keeps it' : 'enter key';
     $('wsTavily').placeholder = cfg.tavily_api_key_set ? 'key set — blank keeps it' : 'enter key';
     $('wsBrave').placeholder = cfg.brave_api_key_set ? 'key set — blank keeps it' : 'enter key';
@@ -2181,6 +2186,7 @@ function collectWebConfig() {
     searxng_url: $('wsSearxng').value.trim(),
     jina_fallback: $('wsJina').checked,
     rrf_merge: $('wsRrf').checked,
+    firecrawl_url: $('wsFirecrawl').value.trim(),
   };
   const exa = $('wsExa').value.trim();
   const tavily = $('wsTavily').value.trim();
@@ -2210,14 +2216,17 @@ async function saveWebConfig() {
 async function testWebSearch() {
   $('wsTestResult').textContent = 'Testing search...';
   try {
+    const body = Object.assign({ kind: 'search' }, collectWebConfig());
     const res = await api('/config/web/test', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(collectWebConfig()),
+      body: JSON.stringify(body),
     });
     if (res.ok) {
-      $('wsTestResult').textContent = `OK: ${res.hits} result(s) · provider: ${res.provider || (res.providers || []).join(', ') || 'none'} · ${res.latency_ms} ms`;
+      const first = (res.results || [])[0];
+      const preview = first ? ` — ${first.title || first.url}` : '';
+      $('wsTestResult').textContent = `OK: ${res.count} result(s) · provider: ${res.provider || 'none'} · ${res.elapsed_ms} ms${preview}`;
     } else {
-      $('wsTestResult').textContent = `Failed after ${res.latency_ms} ms: ${res.error || 'unknown error'}`;
+      $('wsTestResult').textContent = `Failed after ${res.elapsed_ms} ms: ${res.error || 'unknown error'}`;
     }
   } catch (e) {
     $('wsTestResult').textContent = `Error: ${e.message}`;
