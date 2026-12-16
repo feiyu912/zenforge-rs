@@ -427,6 +427,10 @@ export interface LiveRunState {
   streamStartMs: number | null;
   outputChars: number;
   tokensPerSec: number | null;
+  /** Provider-reported output tokens of the current generation burst. */
+  stepOutputTokens: number;
+  /** Characters emitted during the current generation burst (for speed). */
+  stepChars: number;
 }
 
 const TOKEN_KEY = 'zf_device_token';
@@ -717,6 +721,8 @@ export function emptyLiveState(runId: string | null = null): LiveRunState {
     streamStartMs: null,
     outputChars: 0,
     tokensPerSec: null,
+    stepOutputTokens: 0,
+    stepChars: 0,
   };
 }
 
@@ -754,10 +760,21 @@ function isValidSpeed(value: number | null | undefined): value is number {
 
 export function liveTokensPerSec(state: LiveRunState, nowMs = Date.now()): number | null {
   if (!state.isStreaming && state.tokensPerSec != null) return state.tokensPerSec;
-  return estimateTokensPerSec(state.streamStartMs, state.outputChars, nowMs) ?? state.tokensPerSec;
+  return estimateTokensPerSec(state.streamStartMs, state.stepChars, nowMs) ?? state.tokensPerSec;
 }
 
-export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
+/** Clears the current generation timer/chars while preserving the last speed. */
+function resetGenerationBurst(state: LiveRunState): LiveRunState {
+  return {
+    ...state,
+    streamStartMs: null,
+    outputChars: 0,
+    stepOutputTokens: 0,
+    stepChars: 0,
+  };
+}
+
+export function applyLiveEvent(state: LiveRunState, ev: any, nowMs = Date.now()): LiveRunState {
   if (!ev || typeof ev !== 'object') return state;
 
   // Mux frames wrap the run event under `data`; unwrap `{seq, event}` records too.
@@ -769,26 +786,29 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
         : ev;
   const inner = raw && raw.event && typeof raw.event === 'object' ? raw.event : raw;
   const type: string = inner.type ?? raw.type ?? '';
-  const now = Date.now();
+  const now = nowMs;
 
   switch (type) {
     case 'reasoning_delta': {
       const content = String(inner.content ?? '');
       const start = state.streamStartMs ?? now;
       const chars = state.outputChars + content.length;
+      const stepChars = state.stepChars + content.length;
       return {
         ...state,
         thinking: state.thinking + content,
         isThinking: true,
         streamStartMs: start,
         outputChars: chars,
-        tokensPerSec: estimateTokensPerSec(start, chars, now) ?? state.tokensPerSec,
+        stepChars,
+        tokensPerSec: estimateTokensPerSec(start, stepChars, now) ?? state.tokensPerSec,
       };
     }
     case 'model_delta': {
       const content = String(inner.content ?? '');
       const start = state.streamStartMs ?? now;
       const chars = state.outputChars + content.length;
+      const stepChars = state.stepChars + content.length;
       return {
         ...state,
         streamingText: state.streamingText + content,
@@ -796,15 +816,30 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
         isStreaming: true,
         streamStartMs: start,
         outputChars: chars,
-        tokensPerSec: estimateTokensPerSec(start, chars, now) ?? state.tokensPerSec,
+        stepChars,
+        tokensPerSec: estimateTokensPerSec(start, stepChars, now) ?? state.tokensPerSec,
       };
     }
     case 'model_response': {
+      const usage = inner.usage && typeof inner.usage === 'object' ? inner.usage : null;
+      const reportedOutput = Number(usage?.output_tokens ?? 0);
+      // Prefer exact provider tokens for this step; fall back to the burst's
+      // own char count when the provider omitted usage.
+      const stepTokens = reportedOutput > 0 ? reportedOutput : state.stepOutputTokens;
+      const refined =
+        (stepTokens > 0
+          ? reportedTokensPerSec(state.streamStartMs, stepTokens, now)
+          : null) ??
+        estimateTokensPerSec(state.streamStartMs, state.stepChars, now) ??
+        state.tokensPerSec;
+      // A step boundary ends the generation burst; whatever runs next (a tool
+      // call or the final answer) must start a fresh timer.
       return {
-        ...state,
+        ...resetGenerationBurst(state),
         streamingText: String(inner.content ?? ''),
         isThinking: false,
         isStreaming: false,
+        tokensPerSec: refined,
       };
     }
     case 'run_started': {
@@ -822,7 +857,9 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
         args: inner.args,
         status: 'running',
       };
-      return { ...state, workItems: [...state.workItems, item] };
+      // Tool execution is not model generation: stop the speed clock so the
+      // next burst measures pure LLM tokens, while keeping the last speed.
+      return { ...resetGenerationBurst(state), workItems: [...state.workItems, item] };
     }
     case 'tool_result': {
       const id = String(inner.call_id ?? inner.id ?? '');
@@ -830,7 +867,7 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
       const output = String(inner.output ?? '');
       const found = state.workItems.some((w) => w.id === id);
       return {
-        ...state,
+        ...resetGenerationBurst(state),
         workItems: found
           ? state.workItems.map((w) => (w.id === id ? { ...w, output, status } : w))
           : [...state.workItems, { id, name: 'tool', args: null, output, status }],
@@ -843,14 +880,16 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
       const output = Number(usage.output_tokens ?? 0);
       const total = Number(usage.total_tokens ?? input + output);
       const outputTokens = output || state.outputTokens;
-      // Refine the speed estimate with exact provider output tokens when the
-      // stream has produced a measurable elapsed window.
-      const refined = reportedTokensPerSec(state.streamStartMs, outputTokens, now);
+      // `usage.output_tokens` describes the step that just finished; never
+      // divide a cumulative run total by the current step's timer.
+      const stepTokens = output > 0 ? output : state.stepOutputTokens;
+      const refined = reportedTokensPerSec(state.streamStartMs, stepTokens, now);
       return {
         ...state,
         inputTokens: input || state.inputTokens,
         outputTokens,
         totalTokens: total || state.totalTokens,
+        stepOutputTokens: stepTokens,
         tokensPerSec: refined ?? state.tokensPerSec,
       };
     }

@@ -8,6 +8,7 @@ use zf_core::{Result, ZfError};
 use zf_tools::Tool;
 
 use crate::board::MessageBoard;
+use crate::builtin::spec_for_role;
 use crate::orchestrator::SubagentOrchestrator;
 use crate::team::{TaskExecution, TaskGraph, TaskRequest, TaskSpec, TeamOrchestrator};
 use crate::types::{SubagentSpec, SubagentTask};
@@ -81,13 +82,7 @@ impl TeamRunTool {
     }
 
     fn spec_for(role: &str) -> SubagentSpec {
-        SubagentSpec {
-            name: role.to_string(),
-            system_prompt: format!(
-                "You are the `{role}` member of a team. Complete your task and answer with a concise result."
-            ),
-            allowed_tools: Vec::new(),
-        }
+        spec_for_role(role)
     }
 }
 

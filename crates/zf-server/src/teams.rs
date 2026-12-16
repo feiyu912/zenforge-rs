@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use zf_core::{Result, RunId, ZfError};
 use zf_subagent::{
     BoardMessage, MessageBoard, TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec,
-    TeamOrchestrator, WorktreeLease, WorktreeManager, detect_repo_root,
+    TeamOrchestrator, WorktreeLease, WorktreeManager, detect_repo_root, spec_for_role,
 };
 
 use crate::AppState;
@@ -285,6 +285,16 @@ async fn run_team_task(
     }
     prompt.push_str(&spec.prompt);
 
+    // Team members run on the shared runner with its full tool registry; the
+    // role guidance from `spec_for_role` travels in the prompt so custom roles
+    // still get a purpose-built instruction instead of a starved empty toolset.
+    let role_spec = spec_for_role(&spec.role);
+    if !role_spec.system_prompt.is_empty() {
+        prompt.push_str(&format!(
+            "\n\n[role: {}]\n{}",
+            role_spec.name, role_spec.system_prompt
+        ));
+    }
     let outcome = runner.run_with_id(RunId::new(), &prompt).await;
     let lease = lease;
     let outcome = outcome?;
@@ -504,6 +514,105 @@ mod tests {
         git(dir.path(), &["add", "README.md"]);
         git(dir.path(), &["commit", "-q", "-m", "initial"]);
         dir
+    }
+
+    /// Records the tool names and prompts each model call sees.
+    struct ToolAwareModel {
+        tools: Mutex<Vec<Vec<String>>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl ToolAwareModel {
+        fn new() -> Self {
+            Self {
+                tools: Mutex::new(Vec::new()),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for ToolAwareModel {
+        async fn complete(
+            &self,
+            request: zf_model::CompletionRequest,
+        ) -> Result<zf_model::CompletionResponse> {
+            let names = request.tools.iter().map(|t| t.name.clone()).collect();
+            self.tools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(names);
+            let user = request
+                .messages
+                .iter()
+                .find(|message| message.role == zf_core::Role::User)
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            self.prompts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(user);
+            Ok(CompletionResponse::text("done"))
+        }
+    }
+
+    #[tokio::test]
+    async fn team_members_see_the_runner_tools_and_role_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(ToolAwareModel::new());
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Runner::new(
+            Arc::clone(&model) as Arc<dyn ModelClient>,
+            ToolRegistry::with_builtins(dir.path()).unwrap(),
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        );
+        let app = crate::build_router(AppState::new(Arc::new(runner), event_log));
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/teams/run",
+                Some(serde_json::json!({
+                    "tasks": [
+                        { "id": "a", "role": "researcher", "prompt": "look" },
+                        { "id": "b", "role": "custom_analyst", "prompt": "analyze" }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let tool_lists = model
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(tool_lists.len(), 2);
+        for names in &tool_lists {
+            assert!(
+                names.iter().any(|name| name == "read_file"),
+                "team member must see the runner's tools: {names:?}"
+            );
+        }
+        let prompts = model
+            .prompts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            prompts.iter().any(|p| p.contains("[role: researcher]")),
+            "researcher role guidance must reach the model: {prompts:?}"
+        );
+        assert!(
+            prompts.iter().any(|p| p.contains("[role: custom_analyst]")),
+            "custom role guidance must reach the model: {prompts:?}"
+        );
     }
 
     #[tokio::test]
