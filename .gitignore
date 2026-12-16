@@ -13,6 +13,7 @@ computer-config.json
 
 # Packaged desktop bundles & frontend outputs
 /dist/
+apps/learning-studio/
 apps/*/dist/
 apps/*/node_modules/
 node_modules/
