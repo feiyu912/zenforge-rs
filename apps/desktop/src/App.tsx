@@ -1,0 +1,516 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api,
+  applyLiveEvent,
+  emptyLiveState,
+  getToken,
+  setToken,
+  WebSocketMux,
+  type ApprovalItem,
+  type HistoryEvent,
+  type LiveRunState,
+  type ModelConfig,
+  type RunSummary,
+  type RuntimeConfig,
+  type ThemeId,
+  type WsMuxFrame,
+} from './api';
+import Sidebar, { type NavSection } from './components/Sidebar';
+import ChatView, { type SandboxMode } from './components/ChatView';
+import RightPanel, { type RightTab } from './components/RightPanel';
+import ExtensionsView from './components/ExtensionsView';
+import BotsView from './components/BotsView';
+import TeamsView from './components/TeamsView';
+import SettingsModal from './components/SettingsModal';
+
+const THEME_KEY = 'zf_theme';
+const THEMES: ThemeId[] = ['warm-cream', 'obsidian', 'midnight', 'pure-light'];
+
+function readTheme(): ThemeId {
+  try {
+    const stored = localStorage.getItem(THEME_KEY);
+    if (stored && (THEMES as string[]).includes(stored)) return stored as ThemeId;
+  } catch {
+    /* ignore */
+  }
+  return 'warm-cream';
+}
+
+const ACTIVE_STATUSES = new Set(['running', 'pending', 'waiting_approval']);
+
+function isActiveStatus(status?: string | null): boolean {
+  return !!status && ACTIVE_STATUSES.has(status);
+}
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+export function App() {
+  const [theme, setThemeState] = useState<ThemeId>(readTheme);
+  const [section, setSection] = useState<NavSection>('chat');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [history, setHistory] = useState<HistoryEvent | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [liveState, setLiveState] = useState<LiveRunState>(() => emptyLiveState());
+  const [streamingRunId, setStreamingRunId] = useState<string | null>(null);
+
+  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig | null>(null);
+  const [modelConfig, setModelConfig] = useState<ModelConfig | null>(null);
+  const [activeWorkspace, setActiveWorkspace] = useState('');
+  const [knownWorkspaces, setKnownWorkspaces] = useState<string[]>([]);
+  const [sandboxMode, setSandboxModeState] = useState<SandboxMode>('default');
+  const [deviceToken, setDeviceToken] = useState<string>(() => getToken());
+
+  const [sidebarWidth, setSidebarWidth] = useState(264);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [rightOpen, setRightOpen] = useState(false);
+  const [rightWidth, setRightWidth] = useState(340);
+  const [rightTab, setRightTab] = useState<RightTab>('changes');
+  const [dragging, setDragging] = useState<'left' | 'right' | null>(null);
+
+  const wsRef = useRef<WebSocketMux | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const lastSeqRef = useRef<number | null>(null);
+  const finishingRef = useRef<boolean>(false);
+
+  activeRunIdRef.current = activeRunId;
+
+  const setTheme = useCallback((next: ThemeId) => {
+    setThemeState(next);
+    try {
+      localStorage.setItem(THEME_KEY, next);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  const refreshRuns = useCallback(async () => {
+    try {
+      const res = await api.runs();
+      setRuns(res.runs ?? []);
+      const workspaces = Array.from(
+        new Set(
+          (res.runs ?? [])
+            .map((r) => r.workspace)
+            .filter((w): w is string => typeof w === 'string' && w.length > 0),
+        ),
+      );
+      setKnownWorkspaces((prev) => Array.from(new Set([...prev, ...workspaces])));
+    } catch {
+      /* keep last list */
+    }
+  }, []);
+
+  const refreshApprovals = useCallback(async () => {
+    try {
+      const res = await api.approvals();
+      setApprovals(res.approvals ?? []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const loadInitial = useCallback(async () => {
+    await Promise.all([
+      refreshRuns(),
+      refreshApprovals(),
+      api
+        .getRuntimeConfig()
+        .then((cfg) => {
+          setRuntimeConfig(cfg);
+          if (cfg.workspace_root) {
+            setActiveWorkspace(cfg.workspace_root);
+            setKnownWorkspaces((prev) => Array.from(new Set([...prev, cfg.workspace_root as string])));
+          }
+          if (cfg.sandbox_mode) setSandboxModeState(cfg.sandbox_mode as SandboxMode);
+        })
+        .catch(() => {}),
+      api
+        .getModelConfig()
+        .then((cfg) => setModelConfig(cfg))
+        .catch(() => {}),
+    ]);
+  }, [refreshRuns, refreshApprovals]);
+
+  const loadHistory = useCallback(async (id: string): Promise<HistoryEvent | null> => {
+    setHistoryLoading(true);
+    try {
+      const event = await api.runHistory(id);
+      setHistory(event);
+      return event;
+    } catch {
+      setHistory(null);
+      return null;
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  const handleRunTerminal = useCallback(
+    async (runId: string) => {
+      if (finishingRef.current) return;
+      finishingRef.current = true;
+      try {
+        await loadHistory(runId);
+        await refreshRuns();
+        if (activeRunIdRef.current === runId) {
+          setLiveState(emptyLiveState(runId));
+          setStreamingRunId(null);
+          wsRef.current?.unsubscribeRun();
+        }
+      } finally {
+        finishingRef.current = false;
+      }
+    },
+    [loadHistory, refreshRuns],
+  );
+
+  const handlerRef = useRef<(frame: WsMuxFrame) => void>(() => {});
+  handlerRef.current = (frame: WsMuxFrame) => {
+    if (frame.op === 'snapshot') {
+      const data = frame.data as unknown;
+      if (frame.stream === 'approvals') {
+        setApprovals(Array.isArray(data) ? (data as ApprovalItem[]) : []);
+      }
+      return;
+    }
+    if (frame.stream !== 'run' && frame.op !== 'eof') return;
+
+    if (frame.op === 'eof') {
+      const runId = activeRunIdRef.current;
+      if (runId) void handleRunTerminal(runId);
+      return;
+    }
+
+    if (frame.op === 'event') {
+      const record = frame.data as { seq?: number; event?: { type?: string; run_id?: string } } | undefined;
+      const inner = record?.event;
+      const type = inner?.type ?? '';
+      const eventRunId: string | undefined =
+        inner?.run_id ?? (typeof frame.run_id === 'string' ? frame.run_id : undefined);
+      if (typeof record?.seq === 'number') lastSeqRef.current = record.seq;
+
+      setLiveState((prev) => {
+        if (eventRunId && prev.runId && eventRunId !== prev.runId) return prev;
+        return applyLiveEvent(prev, frame);
+      });
+
+      if (type === 'run_completed' || type === 'run_failed' || type === 'run_cancelled') {
+        const runId = eventRunId ?? activeRunIdRef.current;
+        if (runId) {
+          setStreamingRunId((cur) => (cur === runId ? null : cur));
+          void handleRunTerminal(runId);
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    const ws = new WebSocketMux(() => {
+      ws.subscribeSnapshot('approvals');
+      ws.subscribeSnapshot('jobs');
+      const activeRun = activeRunIdRef.current;
+      if (activeRun) ws.subscribeRun(activeRun, lastSeqRef.current ?? undefined);
+    });
+    wsRef.current = ws;
+    const off = ws.onFrame((frame) => handlerRef.current(frame));
+    void loadInitial();
+    return () => {
+      off();
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [loadInitial]);
+
+  const handleSelectRun = useCallback(
+    async (id: string) => {
+      setSection('chat');
+      if (id === activeRunIdRef.current && history) return;
+      wsRef.current?.unsubscribeRun();
+      setActiveRunId(id);
+      setStreamingRunId(null);
+      setLiveState(emptyLiveState(id));
+      lastSeqRef.current = null;
+      const event = await api.runHistory(id).catch(() => null);
+      if (activeRunIdRef.current !== id) return;
+      setHistory(event);
+      setHistoryLoading(false);
+      if (event) {
+        setRuns((prev) => prev.map((r) => (r.run_id === id ? { ...r, status: event.status ?? r.status } : r)));
+        const status = event.status ?? runs.find((r) => r.run_id === id)?.status;
+        if (isActiveStatus(status)) {
+          setLiveState({ ...emptyLiveState(id), runId: id, isStreaming: true });
+          setStreamingRunId(id);
+          wsRef.current?.subscribeRun(id);
+        } else {
+          setLiveState(emptyLiveState(id));
+          setStreamingRunId(null);
+        }
+      }
+    },
+    [history, runs],
+  );
+
+  const handleNewConversation = useCallback(() => {
+    wsRef.current?.unsubscribeRun();
+    setSection('chat');
+    setActiveRunId(null);
+    setHistory(null);
+    setLiveState(emptyLiveState());
+    setStreamingRunId(null);
+    lastSeqRef.current = null;
+  }, []);
+
+  const handleSubmit = useCallback(
+    async (prompt: string) => {
+      const trimmed = prompt.trim();
+      if (!trimmed) return;
+      setSection('chat');
+
+      const currentId = activeRunIdRef.current;
+      lastSeqRef.current = null;
+      setLiveState((prev) => ({
+        ...emptyLiveState(currentId),
+        runId: currentId,
+        isStreaming: true,
+        isThinking: true,
+        inputTokens: prev.inputTokens,
+        outputTokens: prev.outputTokens,
+        totalTokens: prev.totalTokens,
+      }));
+
+      try {
+        if (currentId) {
+          await api.continueRun(currentId, trimmed);
+          setStreamingRunId(currentId);
+          wsRef.current?.subscribeRun(currentId);
+          void refreshRuns();
+        } else {
+          const res = await api.createRun(trimmed);
+          const newId = res.run_id;
+          activeRunIdRef.current = newId;
+          setActiveRunId(newId);
+          setHistory(null);
+          setLiveState({ ...emptyLiveState(newId), runId: newId, isStreaming: true, isThinking: true });
+          setStreamingRunId(newId);
+          wsRef.current?.subscribeRun(newId);
+          void refreshRuns();
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setLiveState((prev) => ({ ...prev, isStreaming: false, isThinking: false, error: message }));
+        setStreamingRunId(null);
+      }
+    },
+    [refreshRuns],
+  );
+
+  const handleStop = useCallback(() => {
+    const id = activeRunIdRef.current;
+    if (!id) return;
+    wsRef.current?.cancelRun(id);
+    api.cancelRun(id).catch(() => {});
+  }, []);
+
+  const handleClear = useCallback(() => {
+    setLiveState((prev) => ({ ...prev, error: null }));
+  }, []);
+
+  const handleResolveApproval = useCallback(
+    async (id: string, decision: 'approved' | 'denied') => {
+      setApprovals((prev) => prev.filter((a) => a.id !== id));
+      try {
+        await api.resolveApproval(id, decision);
+        wsRef.current?.resolveApproval(id, decision === 'approved');
+      } catch {
+        void refreshApprovals();
+      }
+    },
+    [refreshApprovals],
+  );
+
+  const handleModelConfigChange = useCallback((cfg: ModelConfig) => {
+    setModelConfig(cfg);
+    api.setModelConfig(cfg).catch(() => {});
+  }, []);
+
+  const handleSandboxModeChange = useCallback((mode: SandboxMode) => {
+    setSandboxModeState(mode);
+    api
+      .setRuntimeConfig({ workspace_root: activeWorkspace || undefined, sandbox_mode: mode })
+      .catch(() => {});
+  }, [activeWorkspace]);
+
+  const handleWorkspaceChange = useCallback((workspace: string) => {
+    setActiveWorkspace(workspace);
+    setKnownWorkspaces((prev) => Array.from(new Set([...prev, workspace])));
+    api.setRuntimeConfig({ workspace_root: workspace }).catch(() => {});
+  }, []);
+
+  const handleDeviceTokenChange = useCallback((token: string) => {
+    setDeviceToken(token);
+    setToken(token);
+  }, []);
+
+  const startDrag = useCallback(
+    (which: 'left' | 'right') => (ev: React.MouseEvent) => {
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startLeft = sidebarWidth;
+      const startRight = rightWidth;
+      setDragging(which);
+
+      const onMove = (e: MouseEvent) => {
+        const dx = e.clientX - startX;
+        if (which === 'left') {
+          setSidebarWidth(clamp(startLeft + dx, 200, 380));
+        } else {
+          setRightWidth(clamp(startRight - dx, 280, 520));
+        }
+      };
+      const onUp = () => {
+        setDragging(null);
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        document.body.style.userSelect = '';
+        document.body.style.cursor = '';
+      };
+      document.body.style.userSelect = 'none';
+      document.body.style.cursor = 'col-resize';
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    },
+    [sidebarWidth, rightWidth],
+  );
+
+  const isStreaming = useMemo(
+    () => liveState.isStreaming || liveState.isThinking || streamingRunId != null,
+    [liveState.isStreaming, liveState.isThinking, streamingRunId],
+  );
+
+  const pendingApprovals = approvals.length;
+
+  return (
+    <div className="zf-shell" data-theme={theme}>
+      <Sidebar
+        section={section}
+        onSection={setSection}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onNewConversation={handleNewConversation}
+        runs={runs}
+        activeRunId={activeRunId}
+        streamingRunId={streamingRunId}
+        onSelectRun={(id) => void handleSelectRun(id)}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        activeWorkspace={activeWorkspace}
+        knownWorkspaces={knownWorkspaces}
+        onWorkspaceChange={handleWorkspaceChange}
+        width={sidebarWidth}
+      />
+
+      {!sidebarCollapsed && (
+        <div
+          className={`zf-split-handle${dragging === 'left' ? ' dragging' : ''}`}
+          onMouseDown={startDrag('left')}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+        />
+      )}
+
+      {section === 'chat' && (
+        <ChatView
+          runs={runs}
+          activeRunId={activeRunId}
+          history={history}
+          historyLoading={historyLoading}
+          liveState={liveState}
+          isStreaming={isStreaming}
+          onSubmit={(prompt) => void handleSubmit(prompt)}
+          onStop={handleStop}
+          onNewConversation={handleNewConversation}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onClear={handleClear}
+          activeWorkspace={activeWorkspace}
+          gitBranch={null}
+          modelConfig={modelConfig}
+          onModelConfigChange={handleModelConfigChange}
+          sandboxMode={sandboxMode}
+          onSandboxModeChange={handleSandboxModeChange}
+          rightOpen={rightOpen}
+          onToggleRight={() => setRightOpen((o) => !o)}
+          pendingApprovals={pendingApprovals}
+        />
+      )}
+
+      {section === 'automations' && (
+        <div className="zf-main">
+          <BotsView />
+        </div>
+      )}
+
+      {section === 'teams' && (
+        <div className="zf-main">
+          <TeamsView />
+        </div>
+      )}
+
+      {section === 'extensions' && (
+        <div className="zf-main">
+          <ExtensionsView />
+        </div>
+      )}
+
+      {rightOpen && section === 'chat' && (
+        <>
+          <div
+            className={`zf-split-handle${dragging === 'right' ? ' dragging' : ''}`}
+            onMouseDown={startDrag('right')}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize right panel"
+          />
+          <aside
+            className="zf-panel"
+            style={{
+              width: rightWidth,
+              flex: '0 0 auto',
+              minWidth: 280,
+              maxWidth: 520,
+              display: 'flex',
+              flexDirection: 'column',
+              borderLeft: 'none',
+              overflow: 'hidden',
+            }}
+          >
+            <RightPanel
+              activeTab={rightTab}
+              onTabChange={setRightTab}
+              approvals={approvals}
+              onResolveApproval={handleResolveApproval}
+            />
+          </aside>
+        </>
+      )}
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        theme={theme}
+        onThemeChange={setTheme}
+        deviceToken={deviceToken}
+        onDeviceTokenChange={handleDeviceTokenChange}
+      />
+    </div>
+  );
+}
+
+export default App;
