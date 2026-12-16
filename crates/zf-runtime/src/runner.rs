@@ -35,6 +35,13 @@ const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 8;
 /// The system message every new run starts with.
 const BASE_SYSTEM_PROMPT: &str = "You are a helpful agent. Use tools when needed.";
 
+/// Computes the extra system-prompt text for a new run at the moment it
+/// starts, so the prompt always reflects current memory, workspace
+/// instructions and settings without restarting the runner.
+pub type SystemPromptProvider = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> + Send + Sync,
+>;
+
 #[derive(Debug)]
 pub struct RunOutcome {
     pub run_id: RunId,
@@ -64,6 +71,10 @@ pub struct Runner {
     streaming: bool,
     /// Extra text appended to the base system prompt of new runs.
     system_prompt: Option<String>,
+    /// Dynamic provider evaluated at the start of every new run. When set, it
+    /// overrides `system_prompt` with fresh content (memory, workspace
+    /// instructions, policy).
+    system_prompt_provider: Option<SystemPromptProvider>,
     /// Automatic context compaction: pressure checks at each step boundary
     /// and recovery from provider context-overflow failures.
     compactor: Option<Arc<Compactor>>,
@@ -100,6 +111,7 @@ impl Runner {
             cancels: Arc::new(Mutex::new(HashMap::new())),
             streaming: false,
             system_prompt: None,
+            system_prompt_provider: None,
             compactor: None,
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
             hooks: None,
@@ -188,6 +200,20 @@ impl Runner {
     /// their checkpointed system message.
     pub fn with_system_prompt(mut self, extra: String) -> Self {
         self.system_prompt = Some(extra);
+        self
+    }
+
+    /// Registers a provider that computes a run's system-prompt extension at
+    /// the start of every new run.
+    ///
+    /// The provider is awaited before the run's first model call, so the text
+    /// it returns is always fresh: newly saved memories, edited workspace
+    /// instruction files and updated policy settings take effect on the next
+    /// run without restarting the runner. Resumed and forked conversations
+    /// keep their checkpointed system message. When both are set the provider
+    /// wins over [`Runner::with_system_prompt`].
+    pub fn with_system_prompt_provider(mut self, provider: SystemPromptProvider) -> Self {
+        self.system_prompt_provider = Some(provider);
         self
     }
 
@@ -293,7 +319,13 @@ impl Runner {
         budget: Option<RunBudget>,
     ) -> Result<RunOutcome> {
         let mut seq = 0u64;
-        let system = match &self.system_prompt {
+        let extra = match &self.system_prompt_provider {
+            Some(provider) => Some(provider().await),
+            None => self.system_prompt.clone(),
+        }
+        .map(|extra| extra.trim().to_string())
+        .filter(|extra| !extra.is_empty());
+        let system = match extra {
             Some(extra) => format!("{BASE_SYSTEM_PROMPT}\n\n{extra}"),
             None => BASE_SYSTEM_PROMPT.to_string(),
         };
@@ -2333,6 +2365,77 @@ mod tests {
         let system = &request.first().unwrap().content;
         assert!(system.contains(BASE_SYSTEM_PROMPT), "{system}");
         assert!(system.contains("Extra guidance: be terse."), "{system}");
+    }
+
+    #[tokio::test]
+    async fn dynamic_system_prompt_provider_is_evaluated_per_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let runner = Arc::new(
+            Runner::new(
+                Arc::new(FakeModel::new(vec![
+                    CompletionResponse::text("ok"),
+                    CompletionResponse::text("ok"),
+                ])),
+                ToolRegistry::new(),
+                event_log.clone(),
+                Arc::new(MemoryCheckpointStore::default()),
+                Config {
+                    max_steps: 4,
+                    workspace_root: dir.path().to_path_buf(),
+                },
+            )
+            .with_system_prompt("stale static prompt".to_string())
+            .with_system_prompt_provider(Arc::new(move || {
+                let provider_calls = Arc::clone(&provider_calls);
+                Box::pin(async move {
+                    let nth = provider_calls.fetch_add(1, Ordering::SeqCst);
+                    format!("dynamic prompt #{nth}")
+                })
+            })),
+        );
+
+        let first = runner.run("first").await.unwrap();
+        let second = runner.run("second").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let system_of = |run_id: &RunId| {
+            let event_log = Arc::clone(&event_log);
+            let run_id = run_id.clone();
+            async move {
+                event_log
+                    .read_all(&run_id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|record| match record.event {
+                        Event::ModelRequest { messages } => {
+                            messages.first().map(|message| message.content.clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("a model request must be recorded")
+            }
+        };
+        let first_system = system_of(&first.run_id).await;
+        let second_system = system_of(&second.run_id).await;
+        assert!(first_system.contains(BASE_SYSTEM_PROMPT), "{first_system}");
+        assert!(first_system.contains("dynamic prompt #0"), "{first_system}");
+        assert!(
+            !first_system.contains("stale static prompt"),
+            "{first_system}"
+        );
+        assert!(
+            second_system.contains("dynamic prompt #1"),
+            "{second_system}"
+        );
+        assert!(
+            !second_system.contains("dynamic prompt #0"),
+            "{second_system}"
+        );
     }
 
     #[tokio::test]

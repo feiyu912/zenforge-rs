@@ -81,3 +81,80 @@ async fn summary_respects_its_byte_budget() {
     assert!(summary.len() <= 300);
     assert!(summary.starts_with(HEADER_LINE));
 }
+
+#[tokio::test]
+async fn save_deduped_avoids_duplicates_and_merges_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path());
+    let task = Entry {
+        scope: Scope::User,
+        tags: vec!["ci".into()],
+        source: "agent".into(),
+        ..Entry::new(Scope::User, "Always run tests offline")
+    };
+    let (id, created) = store.save_deduped(task).await.unwrap();
+    assert!(created);
+    assert!(id.starts_with("mem_"));
+
+    // Same text with different case/whitespace and an extra tag: refreshed
+    // in place, no duplicate block, tags merged.
+    let repeat = Entry {
+        scope: Scope::User,
+        tags: vec!["ci".into(), "testing".into()],
+        source: "agent".into(),
+        ..Entry::new(Scope::User, "  always   RUN tests\noffline ")
+    };
+    let (repeat_id, created) = store.save_deduped(repeat).await.unwrap();
+    assert_eq!(repeat_id, id);
+    assert!(!created);
+
+    let stored = store.list(Scope::User, "").await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].tags,
+        vec!["ci".to_string(), "testing".to_string()]
+    );
+    let raw = std::fs::read_to_string(dir.path().join(RAW_FILE_NAME)).unwrap();
+    assert_eq!(raw.matches("## mem_").count(), 1);
+
+    // Same text in a different scope is a distinct memory.
+    let project = Entry {
+        scope: Scope::Project,
+        project: "/repo/a".into(),
+        ..Entry::new(Scope::Project, "always run tests offline")
+    };
+    let (project_id, created) = store.save_deduped(project).await.unwrap();
+    assert!(created);
+    assert_ne!(project_id, id);
+    assert_eq!(
+        store.list(Scope::Project, "/repo/a").await.unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_entry_from_disk_and_updates_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path());
+    let (first, _) = store
+        .save_deduped(Entry::new(Scope::User, "first memory"))
+        .await
+        .unwrap();
+    let (second, _) = store
+        .save_deduped(Entry::new(Scope::User, "second memory"))
+        .await
+        .unwrap();
+
+    assert!(store.delete(&first).await.unwrap());
+    assert!(!store.delete(&first).await.unwrap());
+
+    let remaining = store.list(Scope::User, "").await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second);
+    let raw = std::fs::read_to_string(dir.path().join(RAW_FILE_NAME)).unwrap();
+    assert!(!raw.contains("first memory"), "{raw}");
+    assert!(raw.contains("second memory"), "{raw}");
+    let summary = store.summary("").await.unwrap();
+    assert!(!summary.contains("first memory"), "{summary}");
+    assert!(summary.contains("second memory"), "{summary}");
+}
