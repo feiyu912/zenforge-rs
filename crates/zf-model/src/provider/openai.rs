@@ -9,7 +9,7 @@ use zf_core::{Message, Result, Role, TokenUsage, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
 use crate::sse::SseParser;
-use crate::{CompletionRequest, CompletionResponse, ModelClient, ReasoningEffort};
+use crate::{CompletionRequest, CompletionResponse, ModelClient, ReasoningEffort, StreamDelta};
 
 /// Environment variable holding the API key. Required by [`OpenAiClient::from_env`].
 pub const API_KEY_ENV: &str = "OPENAI_API_KEY";
@@ -205,7 +205,7 @@ impl ModelClient for OpenAiClient {
     async fn complete_streamed(
         &self,
         request: CompletionRequest,
-        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<CompletionResponse> {
         let body = self.build_stream_body(&request);
         // The handshake retries exactly like `complete`: a 429, 5xx or connect
@@ -315,7 +315,7 @@ fn apply_stream_frame(
     content: &mut String,
     calls: &mut BTreeMap<u32, PendingToolCall>,
     usage: &mut Option<TokenUsage>,
-    delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    delta: Option<&tokio::sync::mpsc::UnboundedSender<StreamDelta>>,
 ) -> Result<bool> {
     if payload.trim() == "[DONE]" {
         return Ok(true);
@@ -335,13 +335,28 @@ fn apply_stream_frame(
         return Ok(false);
     };
 
+    // Reasoning chunks (`reasoning_content` from DeepSeek/OpenCode,
+    // `reasoning` from other OpenAI-compatible endpoints) are forwarded as
+    // reasoning deltas and never appended to the visible assistant content.
+    let reasoning = choice
+        .delta
+        .reasoning_content
+        .filter(|text| !text.is_empty())
+        .or_else(|| choice.delta.reasoning.filter(|text| !text.is_empty()));
+    if let Some(reasoning) = reasoning
+        && let Some(delta) = delta
+    {
+        // A closed receiver only means the caller stopped listening.
+        let _ = delta.send(StreamDelta::Reasoning(reasoning));
+    }
+
     if let Some(text) = choice.delta.content
         && !text.is_empty()
     {
         content.push_str(&text);
         if let Some(delta) = delta {
             // A closed receiver only means the caller stopped listening.
-            let _ = delta.send(text);
+            let _ = delta.send(StreamDelta::Text(text));
         }
     }
 
@@ -512,6 +527,12 @@ struct ChatChunkChoice {
 struct ChatDelta {
     #[serde(default)]
     content: Option<String>,
+    /// DeepSeek / OpenCode reasoning trail.
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    /// OpenAI-compatible servers that name the reasoning trail `reasoning`.
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Vec<ChatDeltaToolCall>,
 }
@@ -911,7 +932,7 @@ async fn stream_once(
     body: &str,
 ) -> (
     Result<CompletionResponse>,
-    Vec<String>,
+    Vec<StreamDelta>,
     crate::provider::test_server::SseServer,
 ) {
     let server = crate::provider::test_server::SseServer::start(body).await;
@@ -1015,7 +1036,13 @@ mod stream_tests {
         let (response, deltas, server) = stream_once(SSE).await;
         let response = response.expect("the stream must succeed");
 
-        assert_eq!(deltas, ["Hel", "lo"]);
+        assert_eq!(
+            deltas,
+            [
+                StreamDelta::Text("Hel".into()),
+                StreamDelta::Text("lo".into())
+            ]
+        );
         assert_eq!(response.content, "Hello");
         assert_eq!(response.tool_calls.len(), 2);
         assert_eq!(response.tool_calls[0].call_id, "call_1");
@@ -1041,9 +1068,51 @@ mod stream_tests {
         let (response, deltas, _) = stream_once(body).await;
         let response = response.expect("end of stream ends the call");
 
-        assert_eq!(deltas, ["tail"]);
+        assert_eq!(deltas, [StreamDelta::Text("tail".into())]);
         assert_eq!(response.content, "tail");
         assert!(response.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reasoning_content_chunks_emit_separate_reasoning_deltas() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 2\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (response, deltas, _) = stream_once(body).await;
+        let response = response.expect("stream must succeed");
+
+        assert_eq!(
+            deltas,
+            [
+                StreamDelta::Reasoning("step 1 ".into()),
+                StreamDelta::Reasoning("step 2".into()),
+                StreamDelta::Text("answer".into()),
+            ]
+        );
+        // Reasoning never leaks into the assembled assistant content.
+        assert_eq!(response.content, "answer");
+    }
+
+    #[tokio::test]
+    async fn reasoning_field_alias_also_emits_reasoning_deltas() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (response, deltas, _) = stream_once(body).await;
+        assert_eq!(response.unwrap().content, "ok");
+        assert_eq!(
+            deltas,
+            [
+                StreamDelta::Reasoning("think".into()),
+                StreamDelta::Text("ok".into()),
+            ]
+        );
     }
 
     #[tokio::test]

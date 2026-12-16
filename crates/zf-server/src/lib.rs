@@ -156,6 +156,10 @@ pub struct AppState {
     /// workspace. The default in-memory store keeps `/runs` working
     /// unconfigured.
     pub(crate) session_meta: sessions::SessionMetaStore,
+    /// Optional built UI directory: when it contains `index.html`,
+    /// `GET /` and `GET /assets/{*path}` are served from it instead of the
+    /// embedded console.
+    pub ui_dir: Option<PathBuf>,
     runs: Arc<Mutex<HashMap<String, RunStatus>>>,
 }
 
@@ -206,6 +210,7 @@ impl AppState {
             mcp_servers: mcp_api::McpServerStore::in_memory(),
             teams: Arc::new(teams::TeamStore::in_memory()),
             session_meta: sessions::SessionMetaStore::in_memory(),
+            ui_dir: None,
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -311,6 +316,19 @@ impl AppState {
         self
     }
 
+    /// Serves a built UI directory (`index.html` and `assets/`) from `GET /`
+    /// and `GET /assets/{*path}` instead of the embedded console.
+    pub fn with_ui_dir(mut self, ui_dir: impl Into<PathBuf>) -> Self {
+        self.ui_dir = Some(ui_dir.into());
+        self
+    }
+
+    /// Sets the built UI directory only when one was detected.
+    pub fn with_optional_ui_dir(mut self, ui_dir: Option<PathBuf>) -> Self {
+        self.ui_dir = ui_dir;
+        self
+    }
+
     /// Returns the tracked status of `run_id`, if this process started it.
     pub fn run_status(&self, run_id: &str) -> Option<RunStatus> {
         self.runs
@@ -356,7 +374,8 @@ impl AppState {
 /// Builds the axum router for the given state.
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
-        .route("/", get(webui::index))
+        .route("/", get(index))
+        .route("/assets/{*path}", get(ui_asset))
         .route("/health", get(health))
         .route("/runs", post(create_run).get(sessions::list))
         .route("/runs/{run_id}", get(get_run))
@@ -382,6 +401,7 @@ pub fn build_router(state: AppState) -> Router {
             get(runtime_config::get_runtime_config).post(runtime_config::set_runtime_config),
         )
         .route("/workspaces/browse", get(runtime_config::browse_workspaces))
+        .route("/workspace/diff", get(runtime_config::get_workspace_diff))
         .route(
             "/config/web",
             get(web_config::get_web_config).post(web_config::set_web_config),
@@ -422,7 +442,159 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws", get(ws_mux::handle))
         .route("/api/remote.mux", get(ws_mux::handle))
         .merge(bots::router());
-    auth::layer(state.clone(), router).with_state(state)
+    let router = auth::layer(state.clone(), router);
+    let router = router.layer(axum::middleware::from_fn(dev_cors));
+    router.with_state(state)
+}
+
+/// Origins allowed by the localhost dev CORS policy: a `vite dev` server on
+/// the default port talking to `zf-server` cross-origin.
+const DEV_CORS_ORIGINS: &[&str] = &["http://localhost:5173", "http://127.0.0.1:5173"];
+
+/// Origin header value for CORS responses: the echoed request origin when it
+/// is a known localhost dev origin, `*` for requests without an `Origin`.
+fn cors_allow_origin(headers: &HeaderMap) -> Option<&'static str> {
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    match origin {
+        Some(origin) => DEV_CORS_ORIGINS
+            .iter()
+            .copied()
+            .find(|allowed| *allowed == origin),
+        None => Some("*"),
+    }
+}
+
+/// Lightweight CORS middleware for local development: answers `OPTIONS`
+/// preflights and tags every other response with the allow headers when the
+/// request comes from a known `vite dev` origin (or carries no origin).
+async fn dev_cors(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::Method;
+
+    let Some(allowed) = cors_allow_origin(request.headers()) else {
+        return next.run(request).await;
+    };
+    let is_preflight = request.method() == Method::OPTIONS;
+
+    let mut response = if is_preflight {
+        Response::default()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        axum::http::HeaderValue::from_static(allowed),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        axum::http::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        axum::http::HeaderValue::from_static("authorization, content-type, last-event-id"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_MAX_AGE,
+        axum::http::HeaderValue::from_static("600"),
+    );
+    if is_preflight {
+        *response.status_mut() = StatusCode::NO_CONTENT;
+    }
+    response
+}
+
+fn has_ui_dir(state: &AppState) -> Option<&PathBuf> {
+    state
+        .ui_dir
+        .as_ref()
+        .filter(|dir| dir.join("index.html").is_file())
+}
+
+/// Resolves `relative` under `root`, rejecting `..` traversal and symlinks or
+/// paths that escape `root`. Returns `None` when the file does not exist.
+fn safe_ui_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.starts_with('\\')
+        || relative
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part == ".")
+    {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let candidate = std::fs::canonicalize(canonical_root.join(relative)).ok()?;
+    if !candidate.starts_with(&canonical_root) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// MIME type for a UI asset path, defaulting to octet-stream for unknown
+/// extensions.
+fn ui_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json",
+        Some("wasm") => "application/wasm",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("map") => "application/json",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Reads `file` into a response with its MIME type.
+fn file_response(file: &Path) -> Response {
+    match std::fs::read(file) {
+        Ok(bytes) => (
+            [
+                (axum::http::header::CONTENT_TYPE, ui_content_type(file)),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// `GET /`: serves `<ui_dir>/index.html` when a UI dir is configured, else
+/// the embedded console.
+async fn index(State(state): State<AppState>) -> Response {
+    if let Some(dir) = has_ui_dir(&state)
+        && let Some(file) = safe_ui_file(dir, "index.html")
+    {
+        return file_response(&file);
+    }
+    webui::index().await.into_response()
+}
+
+/// `GET /assets/{*path}`: serves static assets from `<ui_dir>/assets/`.
+async fn ui_asset(State(state): State<AppState>, UrlPath(path): UrlPath<String>) -> Response {
+    let Some(dir) = has_ui_dir(&state) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Some(file) = safe_ui_file(dir, &format!("assets/{path}")) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    file_response(&file)
 }
 
 /// Serves the HTTP API on `addr` until the process is stopped.

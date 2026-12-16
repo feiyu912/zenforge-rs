@@ -9,7 +9,7 @@ use zf_core::{Message, Result, Role, TokenUsage, ToolCall, ToolSpec, ZfError};
 
 use crate::provider::send_with_retry;
 use crate::sse::SseParser;
-use crate::{CompletionRequest, CompletionResponse, ModelClient, ReasoningEffort};
+use crate::{CompletionRequest, CompletionResponse, ModelClient, ReasoningEffort, StreamDelta};
 
 /// Environment variable holding the API key. Required by [`AnthropicClient::from_env`].
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
@@ -202,7 +202,7 @@ impl ModelClient for AnthropicClient {
     async fn complete_streamed(
         &self,
         request: CompletionRequest,
-        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<CompletionResponse> {
         let body = self.build_stream_body(&request);
         // The handshake retries exactly like `complete`: a 429, 5xx or connect
@@ -314,7 +314,7 @@ fn apply_stream_frame(
     content: &mut String,
     calls: &mut BTreeMap<u32, PendingToolUse>,
     usage: &mut UsageAccumulator,
-    delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    delta: Option<&tokio::sync::mpsc::UnboundedSender<StreamDelta>>,
 ) -> Result<bool> {
     let event: StreamEvent = serde_json::from_str(payload)
         .map_err(|err| ZfError::Model(format!("anthropic stream frame was not JSON: {err}")))?;
@@ -344,8 +344,18 @@ fn apply_stream_frame(
                 content.push_str(&text);
                 if let Some(delta) = delta {
                     // A closed receiver only means the caller stopped listening.
-                    let _ = delta.send(text);
+                    let _ = delta.send(StreamDelta::Text(text));
                 }
+            }
+        }
+        StreamEvent::ContentBlockDelta {
+            delta: Some(BlockDelta::ThinkingDelta { thinking }),
+            ..
+        } => {
+            if !thinking.is_empty()
+                && let Some(delta) = delta
+            {
+                let _ = delta.send(StreamDelta::Reasoning(thinking));
             }
         }
         StreamEvent::ContentBlockDelta {
@@ -588,6 +598,10 @@ enum BlockDelta {
     TextDelta {
         #[serde(default)]
         text: String,
+    },
+    ThinkingDelta {
+        #[serde(default)]
+        thinking: String,
     },
     InputJsonDelta {
         #[serde(default)]
@@ -1077,7 +1091,7 @@ async fn stream_once(
     body: &str,
 ) -> (
     Result<CompletionResponse>,
-    Vec<String>,
+    Vec<StreamDelta>,
     crate::provider::test_server::SseServer,
 ) {
     let server = crate::provider::test_server::SseServer::start(body).await;
@@ -1135,7 +1149,13 @@ mod stream_tests {
         let (response, deltas, server) = stream_once(SSE).await;
         let response = response.expect("the stream must succeed");
 
-        assert_eq!(deltas, ["Hel", "lo"]);
+        assert_eq!(
+            deltas,
+            [
+                StreamDelta::Text("Hel".into()),
+                StreamDelta::Text("lo".into())
+            ]
+        );
         assert_eq!(response.content, "Hello");
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].call_id, "toolu_1");
@@ -1160,8 +1180,34 @@ mod stream_tests {
         let (response, deltas, _) = stream_once(body).await;
         let response = response.expect("end of stream ends the call");
 
-        assert_eq!(deltas, ["tail"]);
+        assert_eq!(deltas, [StreamDelta::Text("tail".into())]);
         assert_eq!(response.content, "tail");
+    }
+
+    #[tokio::test]
+    async fn thinking_delta_emits_separate_reasoning_deltas() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\
+             \"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm \"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\
+             \"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ok\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\
+             \"delta\":{\"type\":\"text_delta\",\"text\":\"final\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (response, deltas, _) = stream_once(body).await;
+        let response = response.expect("stream must succeed");
+
+        assert_eq!(
+            deltas,
+            [
+                StreamDelta::Reasoning("hmm ".into()),
+                StreamDelta::Reasoning("ok".into()),
+                StreamDelta::Text("final".into()),
+            ]
+        );
+        // Thinking never leaks into the assembled assistant content.
+        assert_eq!(response.content, "final");
     }
 
     #[tokio::test]

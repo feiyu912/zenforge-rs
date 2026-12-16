@@ -1343,6 +1343,11 @@ function renderThread() {
 
   el.innerHTML = run.turns.map((turn, idx) => {
     const isLast = idx === run.turns.length - 1;
+    const reasoningHtml = turn.reasoning ? `
+      <details class="trace">
+        <summary>Thinking &middot; ${turn.reasoning.length} chars &rsaquo;</summary>
+        <div class="trace-list"><div class="trace-item"><span class="tag">reasoning</span>${esc(turn.reasoning)}</div></div>
+      </details>` : '';
     const traceHtml = turn.events.length ? `
       <details class="trace" ${turn.status === 'running' ? 'open' : ''}>
         <summary>Worked &middot; ${turn.events.length} events &rsaquo;</summary>
@@ -1359,6 +1364,7 @@ function renderThread() {
         <div class="msg-user">${esc(turn.prompt)}</div>
         <div class="msg-assistant">
           ${traceHtml}
+          ${reasoningHtml}
           ${isLast ? approvalHtml : ''}
           <div class="md">${renderMarkdown(bodyContent)}</div>
           ${turn.status !== 'running' ? `<div class="msg-actions"><button data-copy-turn="${idx}">Copy</button><span>${esc(turn.status)}</span>${usageLine(turn.usage)}</div>` : ''}
@@ -1391,6 +1397,7 @@ function summarizeEvent(rec) {
     case 'tool_call': return `${rec.name}(${JSON.stringify(rec.args || {})})`;
     case 'tool_result': return `${rec.call_id}: ${(rec.output || '').slice(0, 260)}`;
     case 'model_response': return rec.tool_calls?.length ? `${rec.tool_calls.length} tool call(s)` : (rec.content || '').slice(0, 180);
+    case 'reasoning_delta': return '(thinking)';
     case 'run_completed': return 'completed';
     case 'run_failed': return rec.error || 'failed';
     case 'run_cancelled': return 'cancelled';
@@ -1465,6 +1472,13 @@ function handleRunEventRecord(run, turn, rec) {
     if (activeRunId === run.id) renderThread();
     return;
   }
+  // Live hidden reasoning streams into its own trace entry so it is never
+  // mixed into the visible assistant answer.
+  if (rec.type === 'reasoning_delta' && typeof rec.content === 'string') {
+    turn.reasoning = (turn.reasoning || '') + rec.content;
+    if (activeRunId === run.id) renderThread();
+    return;
+  }
   if (!turn.events.some((e) => e.seq === rec.seq)) {
     turn.events.push({ seq: rec.seq, type: rec.type, summary: summarizeEvent(rec) });
   }
@@ -1495,7 +1509,7 @@ function startSse(run, turn, afterSeq) {
   const onEvent = (ev) => {
     try { handleRunEventRecord(run, turn, JSON.parse(ev.data)); } catch {}
   };
-  ['run_started','run_resumed','run_forked','model_request','model_delta','model_response','tool_call','tool_result','context_compacted','run_completed','run_failed','run_cancelled']
+  ['run_started','run_resumed','run_forked','model_request','model_delta','reasoning_delta','model_response','tool_call','tool_result','context_compacted','run_completed','run_failed','run_cancelled']
     .forEach((t) => sse.addEventListener(t, onEvent));
   sse.onerror = () => {
     if (turn.status !== 'running') finishStream();
@@ -1672,9 +1686,9 @@ function buildTurnsFromHistory(messages) {
   for (const m of messages) {
     if (m.role === 'user') {
       if (current) turns.push(current);
-      current = { prompt: m.content || '', content: '', error: '', status: 'completed', events: [] };
+      current = { prompt: m.content || '', content: '', reasoning: '', error: '', status: 'completed', events: [] };
     } else if (m.role === 'assistant') {
-      if (!current) current = { prompt: '', content: '', error: '', status: 'completed', events: [] };
+      if (!current) current = { prompt: '', content: '', reasoning: '', error: '', status: 'completed', events: [] };
       current.content = (current.content ? current.content + '\n\n' : '') + (m.content || '');
     }
   }
@@ -1720,7 +1734,7 @@ async function startRun() {
   input.value = '';
   input.style.height = 'auto';
   const existing = activeRun();
-  const newTurn = { prompt, content: '', error: '', status: 'running', events: [] };
+  const newTurn = { prompt, content: '', reasoning: '', error: '', status: 'running', events: [] };
   try {
     if (existing) {
       // Make sure a restored conversation has its history before appending.

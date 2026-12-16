@@ -294,6 +294,219 @@ async fn current_git_branch(workspace_root: &str) -> Option<String> {
     }
 }
 
+/// Runs `git` with `args` against `root`, returning stdout on success.
+async fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether `root` lies inside a git work tree.
+async fn is_git_workspace(root: &Path) -> bool {
+    git_stdout(root, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_some_and(|text| text.trim() == "true")
+}
+
+/// One changed file row of `GET /workspace/diff`.
+#[derive(Clone, Debug, Serialize)]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+/// Query parameters of `GET /workspace/diff`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DiffParams {
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
+/// Largest unified diff returned in a `GET /workspace/diff` response body.
+const MAX_DIFF_BYTES: usize = 128 * 1024;
+
+/// Rejects absolute paths and `..` traversal in a diff's `?file=` selector.
+fn valid_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    !Path::new(path).components().any(|part| {
+        matches!(
+            part,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+/// Unstaged + staged per-file line counts parsed from `git diff --numstat`.
+fn parse_numstat(text: &str) -> std::collections::HashMap<String, (u64, u64)> {
+    let mut stats = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(insertions), Some(deletions), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        // Binary files report `-` for both counts.
+        let insertions = insertions.parse::<u64>().unwrap_or(0);
+        let deletions = deletions.parse::<u64>().unwrap_or(0);
+        stats.insert(path.to_string(), (insertions, deletions));
+    }
+    stats
+}
+
+/// Porcelain status rows (`XY path`) mapped to path, with renames taking the
+/// destination path.
+fn parse_porcelain(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut rows = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let (flags, raw_path) = line.split_at(3);
+        let path = raw_path
+            .rsplit_once(" -> ")
+            .map_or(raw_path, |(_, to)| to)
+            .trim_matches('"')
+            .to_string();
+        let code = flags.trim().chars().next().unwrap_or('?');
+        let status = match code {
+            '?' => "untracked",
+            'A' => "added",
+            'D' => "deleted",
+            'R' => "renamed",
+            'C' => "copied",
+            'U' => "conflicted",
+            _ => "modified",
+        };
+        rows.insert(path, status.to_string());
+    }
+    rows
+}
+
+/// `GET /workspace/diff[?file=<rel>]`: reports the live workspace git status
+/// (branch, per-file line counts and an optional unified diff). A workspace
+/// outside any git repository answers `is_git: false` rather than an error.
+pub async fn get_workspace_diff(
+    State(state): State<AppState>,
+    Query(params): Query<DiffParams>,
+) -> Response {
+    let Some(manager) = state.runtime_config.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "runtime configuration is not managed" })),
+        )
+            .into_response();
+    };
+    let root = PathBuf::from(manager.snapshot().workspace_root);
+    let selected = match params.file.as_deref() {
+        Some(file) if !valid_relative_path(file) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "file must be a relative path inside the workspace" })),
+            )
+                .into_response();
+        }
+        Some(file) => Some(file.to_string()),
+        None => None,
+    };
+
+    if !is_git_workspace(&root).await {
+        return Json(serde_json::json!({
+            "is_git": false,
+            "branch": null,
+            "insertions": 0,
+            "deletions": 0,
+            "files": [],
+            "diff": null,
+        }))
+        .into_response();
+    }
+
+    let branch = current_git_branch(&root.display().to_string()).await;
+    let status_text = git_stdout(&root, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default();
+    let unstaged = git_stdout(&root, &["diff", "--numstat"])
+        .await
+        .unwrap_or_default();
+    let staged = git_stdout(&root, &["diff", "--cached", "--numstat"])
+        .await
+        .unwrap_or_default();
+
+    let mut numstat = parse_numstat(&unstaged);
+    for (path, counts) in parse_numstat(&staged) {
+        let entry = numstat.entry(path).or_insert((0, 0));
+        entry.0 += counts.0;
+        entry.1 += counts.1;
+    }
+
+    let rows = parse_porcelain(&status_text);
+    let mut files = Vec::with_capacity(rows.len());
+    let (mut total_insertions, mut total_deletions) = (0u64, 0u64);
+    for (path, status) in rows {
+        let (insertions, deletions) = numstat.get(&path).copied().unwrap_or((0, 0));
+        total_insertions += insertions;
+        total_deletions += deletions;
+        files.push(DiffFile {
+            path,
+            status,
+            insertions,
+            deletions,
+        });
+    }
+
+    let diff = match &selected {
+        Some(file) => {
+            // Worktree diff for the file, plus staged changes if the path is
+            // tracked in the index.
+            let mut text = String::new();
+            if let Some(part) = git_stdout(&root, &["diff", "--", file]).await {
+                text.push_str(&part);
+            }
+            if let Some(part) = git_stdout(&root, &["diff", "--cached", "--", file]).await
+                && !part.is_empty()
+                && !text.contains(&part)
+            {
+                text.push_str(&part);
+            }
+            if text.len() > MAX_DIFF_BYTES {
+                let mut cut = MAX_DIFF_BYTES;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
+            if text.is_empty() { None } else { Some(text) }
+        }
+        None => None,
+    };
+
+    Json(serde_json::json!({
+        "is_git": true,
+        "branch": branch,
+        "insertions": total_insertions,
+        "deletions": total_deletions,
+        "files": files,
+        "diff": diff,
+    }))
+    .into_response()
+}
+
 /// The runtime configuration body served by `GET /config/runtime`: stored
 /// fields plus the detected git branch of `workspace_root`.
 fn runtime_view_json(snapshot: &RuntimeConfig, git_branch: Option<String>) -> serde_json::Value {
@@ -691,5 +904,101 @@ mod tests {
             body["recent"].as_array().unwrap().first().unwrap(),
             root.to_string_lossy().as_ref()
         );
+    }
+
+    /// Runs a git command in `dir`, panicking with git's stderr on failure.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git must be installed for the workspace diff test");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn workspace_diff_reports_changed_files_and_unified_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("hello.txt"), "one\ntwo\nthree\n").unwrap();
+        git(root, &["add", "hello.txt"]);
+        git(root, &["commit", "-m", "initial"]);
+
+        // Modify the tracked file: one line changed, one line added.
+        std::fs::write(root.join("hello.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+
+        let manager = RuntimeConfigManager::new(RuntimeConfig::new(root), root);
+        let state = test_state(root).with_runtime_config(manager);
+
+        let response =
+            get_workspace_diff(State(state.clone()), Query(DiffParams { file: None })).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = browse_json(response).await;
+        assert_eq!(body["is_git"], true);
+        assert_eq!(body["branch"], "main");
+        assert_eq!(body["insertions"], 2);
+        assert_eq!(body["deletions"], 1);
+        let files = body["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "hello.txt");
+        assert_eq!(files[0]["status"], "modified");
+        assert_eq!(files[0]["insertions"], 2);
+        assert_eq!(files[0]["deletions"], 1);
+        assert!(body["diff"].is_null());
+
+        // Selecting the file returns the unified diff.
+        let response = get_workspace_diff(
+            State(state.clone()),
+            Query(DiffParams {
+                file: Some("hello.txt".into()),
+            }),
+        )
+        .await;
+        let body = browse_json(response).await;
+        let diff = body["diff"].as_str().expect("selected file returns diff");
+        assert!(
+            diff.contains("diff --git a/hello.txt b/hello.txt"),
+            "{diff}"
+        );
+        assert!(diff.contains("-two"), "{diff}");
+        assert!(diff.contains("+TWO"), "{diff}");
+        assert!(diff.contains("+four"), "{diff}");
+
+        // Path traversal is rejected.
+        let response = get_workspace_diff(
+            State(state),
+            Query(DiffParams {
+                file: Some("../outside.txt".into()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn workspace_diff_reports_non_git_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manager = RuntimeConfigManager::new(RuntimeConfig::new(root), root);
+        let state = test_state(root).with_runtime_config(manager);
+
+        let response = get_workspace_diff(State(state), Query(DiffParams::default())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = browse_json(response).await;
+        assert_eq!(body["is_git"], false);
+        assert!(body["branch"].is_null());
+        assert_eq!(body["insertions"], 0);
+        assert_eq!(body["deletions"], 0);
+        assert_eq!(body["files"].as_array().unwrap().len(), 0);
+        assert!(body["diff"].is_null());
     }
 }

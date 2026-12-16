@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use async_trait::async_trait;
 use zf_core::Result;
 
-use crate::{CompletionRequest, CompletionResponse, ModelClient};
+use crate::{CompletionRequest, CompletionResponse, ModelClient, StreamDelta};
 
 pub struct SwappableModelClient {
     inner: RwLock<Arc<dyn ModelClient>>,
@@ -49,7 +49,7 @@ impl ModelClient for SwappableModelClient {
     async fn complete_streamed(
         &self,
         request: CompletionRequest,
-        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<CompletionResponse> {
         self.current().complete_streamed(request, delta).await
     }
@@ -109,6 +109,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.content, "streamed");
-        assert_eq!(rx.try_recv(), Ok("streamed".to_string()));
+        assert_eq!(rx.try_recv(), Ok(StreamDelta::Text("streamed".to_string())));
     }
 }

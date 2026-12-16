@@ -179,18 +179,30 @@ impl CompletionResponse {
     }
 }
 
+/// One live slice of a streamed completion, tagged so hidden reasoning stays
+/// separate from the visible assistant text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    /// Visible assistant content (`delta.content` / `text_delta`).
+    Text(String),
+    /// Hidden reasoning (`delta.reasoning_content`, `delta.reasoning` or
+    /// Anthropic `thinking_delta`); never concatenated into the answer.
+    Reasoning(String),
+}
+
 #[async_trait]
 pub trait ModelClient: Send + Sync {
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse>;
 
-    /// Like [`ModelClient::complete`], but reports the assistant text while it
-    /// arrives.
+    /// Like [`ModelClient::complete`], but reports the assistant text and
+    /// reasoning while they arrive.
     ///
-    /// `delta` receives successive slices of the assistant content; it is
-    /// `None` when the caller only wants the assembled response. Providers
-    /// that can stream override this; the default keeps the non-streaming
-    /// contract authoritative and forwards the whole content as exactly one
-    /// delta, so every model supports the same streamed call.
+    /// `delta` receives successive [`StreamDelta`] slices; it is `None` when
+    /// the caller only wants the assembled response. Providers that can
+    /// stream override this; the default keeps the non-streaming contract
+    /// authoritative and forwards the whole content as exactly one
+    /// [`StreamDelta::Text`] delta, so every model supports the same streamed
+    /// call.
     ///
     /// The returned response is always the assembled one, so a caller that
     /// ignores the channel sees exactly what [`ModelClient::complete`] would
@@ -198,13 +210,13 @@ pub trait ModelClient: Send + Sync {
     async fn complete_streamed(
         &self,
         request: CompletionRequest,
-        delta: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        delta: Option<tokio::sync::mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<CompletionResponse> {
         let response = self.complete(request).await?;
         if let Some(delta) = delta {
             // A closed receiver means the caller stopped listening, which is
             // not a failure of the call itself, so the send error is dropped.
-            let _ = delta.send(response.content.clone());
+            let _ = delta.send(StreamDelta::Text(response.content.clone()));
         }
         Ok(response)
     }
@@ -318,7 +330,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(response, CompletionResponse::text("hi there"));
-        assert_eq!(rx.try_recv(), Ok("hi there".to_string()));
+        assert_eq!(rx.try_recv(), Ok(StreamDelta::Text("hi there".to_string())));
         assert!(rx.try_recv().is_err(), "exactly one delta is sent");
     }
 
