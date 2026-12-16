@@ -210,6 +210,7 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
         .unwrap_or_else(|| state.runner.workspace_root().to_path_buf());
     let board = Arc::new(MessageBoard::new());
     let runner = Arc::clone(&state.runner);
+    let session_meta = state.session_meta.clone();
     let outcome = match TeamOrchestrator::run_dag(
         &team_id,
         specs,
@@ -219,7 +220,8 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
         move |request: TaskRequest| {
             let runner = Arc::clone(&runner);
             let workspace = workspace.clone();
-            async move { run_team_task(runner, workspace, request).await }
+            let session_meta = session_meta.clone();
+            async move { run_team_task(runner, workspace, session_meta, request).await }
         },
     )
     .await
@@ -262,6 +264,7 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
 async fn run_team_task(
     runner: Arc<zf_runtime::Runner>,
     workspace: PathBuf,
+    session_meta: crate::sessions::SessionMetaStore,
     request: TaskRequest,
 ) -> Result<TaskExecution> {
     let TaskRequest {
@@ -276,7 +279,7 @@ async fn run_team_task(
         }
         prompt.push('\n');
     }
-    let lease = lease_for(workspace, spec.write_isolated);
+    let lease = lease_for(workspace.clone(), spec.write_isolated);
     if let Some(lease) = &lease {
         prompt.push_str(&format!(
             "[isolated_worktree: {}]\nDo all file edits inside this worktree directory.\n\n",
@@ -295,7 +298,17 @@ async fn run_team_task(
             role_spec.name, role_spec.system_prompt
         ));
     }
-    let outcome = runner.run_with_id(RunId::new(), &prompt).await;
+    let child_id = RunId::new();
+    session_meta.bind_child(
+        &child_id.0,
+        crate::sessions::ChildMeta {
+            parent_run_id: crate::active_parent_run_id().unwrap_or_default(),
+            role: spec.role.clone(),
+            kind: "team".to_string(),
+        },
+    );
+    session_meta.bind(&child_id.0, &workspace.to_string_lossy());
+    let outcome = runner.run_with_id(child_id, &prompt).await;
     let lease = lease;
     let outcome = outcome?;
     let mut content = outcome.content;

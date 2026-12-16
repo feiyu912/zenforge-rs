@@ -80,6 +80,59 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Buffer between the tailing task and the response body.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
+tokio::task_local! {
+    /// Run id of the parent conversation whose task currently drives
+    /// `Runner`. `SubagentOrchestrator`'s spawn hook reads it (via
+    /// [`active_parent_run_id`]) so every `task` / `team_run` child is linked
+    /// to the conversation that spawned it, even when the tool runs on a
+    /// detached task inside the runtime.
+    pub static ACTIVE_PARENT_RUN_ID: String;
+}
+
+/// The parent run id of the current task, when this server task completed its
+/// setup and is driving a conversation; `None` in detached contexts.
+pub fn active_parent_run_id() -> Option<String> {
+    ACTIVE_PARENT_RUN_ID
+        .try_with(String::clone)
+        .ok()
+        .filter(|parent| !parent.is_empty())
+}
+
+/// Runs `future` with `parent_run_id` bound as the active parent so child
+/// spawns inside it are linked to that conversation.
+pub async fn with_active_parent<F: std::future::Future>(
+    parent_run_id: String,
+    future: F,
+) -> F::Output {
+    ACTIVE_PARENT_RUN_ID.scope(parent_run_id, future).await
+}
+
+/// Builds the `SubagentOrchestrator` child-spawned hook: every child run
+/// spawned while a parent conversation is active is persisted as a child of
+/// that parent (`parent_run_id`, `role`, `kind`) and inherits the parent's
+/// workspace binding so its new conversation stays grouped with the parent.
+pub fn child_spawned_hook(
+    session_meta: &sessions::SessionMetaStore,
+    workspace: Option<&str>,
+) -> zf_subagent::ChildSpawnedHook {
+    let session_meta = session_meta.clone();
+    let workspace = workspace.map(str::to_string);
+    Arc::new(move |child_run_id, role, kind| {
+        let parent = active_parent_run_id().unwrap_or_default();
+        session_meta.bind_child(
+            child_run_id,
+            sessions::ChildMeta {
+                parent_run_id: parent,
+                role: role.to_string(),
+                kind: kind.to_string(),
+            },
+        );
+        if let Some(workspace) = workspace.as_deref() {
+            session_meta.bind(child_run_id, workspace);
+        }
+    })
+}
+
 /// Lifecycle state of a run as tracked by this server process.
 ///
 /// The registry is only an in-memory convenience for `GET /runs/{run_id}`;
@@ -395,6 +448,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs", post(create_run).get(sessions::list))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/history", get(sessions::history))
+        .route("/runs/{run_id}/subagents", get(sessions::subagents))
         .route("/runs/{run_id}/compact", post(sessions::compact))
         .route("/runs/{run_id}/messages", post(continue_run_endpoint))
         .route("/runs/{run_id}/events", get(run_events))
@@ -699,9 +753,10 @@ async fn create_run(
 
     if let Some(jobs) = state.jobs.clone() {
         let drive_state = state.clone();
+        let parent = name.clone();
         let job_id = jobs.submit(&name, async move {
             let _registration = registration;
-            drive_run(drive_state, run_id, prompt).await
+            with_active_parent(parent, drive_run(drive_state, run_id, prompt)).await
         });
         return (
             StatusCode::ACCEPTED,
@@ -711,9 +766,10 @@ async fn create_run(
     }
 
     let spawning_state = state.clone();
+    let parent = name.clone();
     tokio::spawn(async move {
         let _registration = registration;
-        let _ = drive_run(spawning_state, run_id, prompt).await;
+        let _ = with_active_parent(parent, drive_run(spawning_state, run_id, prompt)).await;
     });
     (
         StatusCode::ACCEPTED,
@@ -761,34 +817,38 @@ async fn continue_run_endpoint(
     let registration = state.runner.pre_register(&id);
     let spawning_state = state.clone();
     let spawned_id = id.clone();
+    let parent = run_id.clone();
     let prompt = body.prompt;
     let drive = async move {
         let _registration = registration;
-        match spawning_state
-            .runner
-            .continue_run(&spawned_id, &prompt)
-            .await
-        {
-            Ok(outcome) => {
-                spawning_state.set_run_status(
-                    spawned_id.0,
-                    RunStatus::Completed {
-                        content: outcome.content.clone(),
-                    },
-                );
-                Ok(outcome.content)
+        with_active_parent(parent, async {
+            match spawning_state
+                .runner
+                .continue_run(&spawned_id, &prompt)
+                .await
+            {
+                Ok(outcome) => {
+                    spawning_state.set_run_status(
+                        spawned_id.0,
+                        RunStatus::Completed {
+                            content: outcome.content.clone(),
+                        },
+                    );
+                    Ok(outcome.content)
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    spawning_state.set_run_status(
+                        spawned_id.0,
+                        RunStatus::Failed {
+                            error: error.clone(),
+                        },
+                    );
+                    Err(error)
+                }
             }
-            Err(error) => {
-                let error = error.to_string();
-                spawning_state.set_run_status(
-                    spawned_id.0,
-                    RunStatus::Failed {
-                        error: error.clone(),
-                    },
-                );
-                Err(error)
-            }
-        }
+        })
+        .await
     };
     if let Some(jobs) = state.jobs.as_ref() {
         let job_id = jobs.submit("run", drive);

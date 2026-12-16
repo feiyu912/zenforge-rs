@@ -3392,3 +3392,254 @@ async fn dev_cors_allows_vite_origin_and_answers_options_preflight() {
             .is_none()
     );
 }
+
+// ---- persistent child subagents and history error ------------------------
+/// A persisted child checkpoint under `run_id` whose first user prompt is
+/// `prompt`, saved at `state`'s checkpoint store.
+async fn save_checkpoint(
+    store: &Arc<zf_store::SqliteStore>,
+    run_id: &RunId,
+    prompt: &str,
+    state: zf_store::CheckpointState,
+) {
+    use zf_core::Message;
+    use zf_store::{Checkpoint, CheckpointStore};
+
+    store
+        .save(&Checkpoint {
+            run_id: run_id.clone(),
+            seq: 4,
+            state,
+            messages: vec![Message::user(prompt)],
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn get_runs_hides_child_subagents_and_lists_them_under_their_parent() {
+    use crate::sessions::{ChildMeta, SessionMetaStore};
+    use zf_store::CheckpointState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store) = sqlite_session_state(dir.path());
+    let meta = SessionMetaStore::open(dir.path()).unwrap();
+    let app = build_router(state.clone().with_session_meta(meta.clone()));
+
+    // Parent conversation created through the normal flow.
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let parent_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A child subagent linked to the parent, plus a legacy pre-linkage child
+    // whose title starts with the built-in `helper` prompt.
+    let child_id = RunId("child-subagent-1".to_string());
+    save_checkpoint(
+        &store,
+        &child_id,
+        "You are the `coder` teammate.\n\nTask: add a test",
+        CheckpointState::Completed,
+    )
+    .await;
+    meta.bind_child(
+        &child_id.0,
+        ChildMeta {
+            parent_run_id: parent_id.clone(),
+            role: "coder".to_string(),
+            kind: "subagent".to_string(),
+        },
+    );
+
+    let legacy_id = RunId("legacy-child-1".to_string());
+    save_checkpoint(
+        &store,
+        &legacy_id,
+        "You are a general-purpose helper subagent. Complete the task",
+        CheckpointState::Completed,
+    )
+    .await;
+
+    let response = app.clone().oneshot(get_request("/runs")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    let run_ids: Vec<&str> = value["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["run_id"].as_str().unwrap())
+        .collect();
+    assert!(run_ids.contains(&parent_id.as_str()), "{value}");
+    assert!(
+        !run_ids.contains(&child_id.0.as_str()),
+        "linked child must stay out of the sidebar: {value}"
+    );
+    assert!(
+        !run_ids.contains(&legacy_id.0.as_str()),
+        "legacy child title must stay out of the sidebar: {value}"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{parent_id}/subagents")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    let subagents = value["subagents"].as_array().unwrap();
+    assert_eq!(subagents.len(), 1, "{value}");
+    assert_eq!(subagents[0]["run_id"], child_id.0.as_str());
+    assert_eq!(subagents[0]["role"], "coder");
+    assert_eq!(subagents[0]["kind"], "subagent");
+    assert_eq!(subagents[0]["status"], "completed");
+    assert_eq!(subagents[0]["title"], "add a test");
+    assert_eq!(subagents[0]["turn_count"], 1);
+
+    // The linkage is durable across a reopen.
+    let reopened = SessionMetaStore::open(dir.path()).unwrap();
+    let child = reopened
+        .child_of(&child_id.0)
+        .expect("child linkage persisted");
+    assert_eq!(child.parent_run_id, parent_id);
+    assert_eq!(child.role, "coder");
+}
+
+#[tokio::test]
+async fn get_runs_subagents_is_empty_for_an_unknown_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+    let response = app
+        .oneshot(get_request("/runs/no-such-parent/subagents"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["subagents"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn get_run_history_returns_the_latest_run_failed_error() {
+    use crate::sessions::SessionMetaStore;
+    use zf_store::CheckpointState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store) = sqlite_session_state(dir.path());
+    let meta = SessionMetaStore::open(dir.path()).unwrap();
+    let state = state
+        .with_session_meta(meta)
+        .with_checkpoints(Arc::clone(&store) as _);
+    let event_log = Arc::clone(&state.event_log);
+    let app = build_router(state);
+
+    let run_id = RunId("failed-run-1".to_string());
+    save_checkpoint(&store, &run_id, "do the thing", CheckpointState::Failed).await;
+    let records = [
+        Event::RunStarted {
+            run_id: run_id.clone(),
+            prompt: "do the thing".to_string(),
+        },
+        Event::RunFailed {
+            error: "model exploded".to_string(),
+        },
+    ];
+    for (index, event) in records.into_iter().enumerate() {
+        event_log
+            .append(&run_id, &EventRecord::new(index as u64 + 1, event))
+            .await
+            .unwrap();
+    }
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{}/history", run_id.0)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = response_json(response).await;
+    assert_eq!(history["status"], "failed");
+    assert_eq!(history["error"], "model exploded");
+
+    // A later successful completion clears the recorded error.
+    event_log
+        .append(
+            &run_id,
+            &EventRecord::new(
+                3,
+                Event::RunCompleted {
+                    content: "recovered".to_string(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(get_request(&format!("/runs/{}/history", run_id.0)))
+        .await
+        .unwrap();
+    let history = response_json(response).await;
+    assert!(history["error"].is_null(), "{history}");
+}
+
+#[test]
+fn insights_capture_and_clear_run_failed_errors() {
+    let run_id = RunId("r".to_string());
+    let failed = [
+        EventRecord::new(
+            1,
+            Event::RunStarted {
+                run_id: run_id.clone(),
+                prompt: "p".to_string(),
+            },
+        ),
+        EventRecord::new(
+            2,
+            Event::RunFailed {
+                error: "boom".to_string(),
+            },
+        ),
+    ];
+    let insights = crate::sessions::insights_from_records(&failed);
+    assert_eq!(insights.error.as_deref(), Some("boom"));
+
+    let mut recovered = failed.to_vec();
+    recovered.push(EventRecord::new(
+        3,
+        Event::RunCompleted {
+            content: "ok".to_string(),
+        },
+    ));
+    let insights = crate::sessions::insights_from_records(&recovered);
+    assert_eq!(insights.error, None);
+}
+
+#[tokio::test]
+async fn active_parent_scope_links_child_runs_through_the_hook() {
+    use crate::sessions::SessionMetaStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let meta = SessionMetaStore::open(dir.path()).unwrap();
+    let hook = crate::child_spawned_hook(&meta, Some("/tmp/workspace"));
+
+    // Outside a parent scope the child has no parent; inside one it does.
+    crate::with_active_parent("parent-run-1".to_string(), async {
+        hook("child-run-1", "coder", "subagent");
+    })
+    .await;
+
+    let child = meta.child_of("child-run-1").expect("child recorded");
+    assert_eq!(child.parent_run_id, "parent-run-1");
+    assert_eq!(child.role, "coder");
+    assert_eq!(child.kind, "subagent");
+    assert_eq!(
+        meta.workspace_of("child-run-1").as_deref(),
+        Some("/tmp/workspace")
+    );
+    assert_eq!(meta.children_of("parent-run-1").len(), 1);
+    assert!(meta.child_of("unknown").is_none());
+}

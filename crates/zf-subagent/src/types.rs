@@ -24,6 +24,19 @@ pub struct SubagentTask {
     pub spec: SubagentSpec,
     /// The work item handed to the child run.
     pub task: String,
+    /// Which delegation edge spawned this child: `"subagent"` for the `task`
+    /// tool, `"team"` for a `team_run` DAG member. Carried to the spawn hook so
+    /// the UI can tell a standalone subagent from a team member.
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+impl SubagentTask {
+    /// The delegation kind reported to the spawn hook, defaulting to
+    /// `"subagent"` when the caller did not tag the task.
+    pub fn kind_label(&self) -> &str {
+        self.kind.as_deref().unwrap_or("subagent")
+    }
 }
 
 /// What one subagent run produced.

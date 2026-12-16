@@ -17,8 +17,8 @@ import {
   type WsMuxFrame,
 } from './api';
 import Sidebar, { type NavSection } from './components/Sidebar';
-import ChatView, { type SandboxMode } from './components/ChatView';
-import RightPanel, { type RightTab } from './components/RightPanel';
+import ChatView, { type InspectAgentInfo, type SandboxMode } from './components/ChatView';
+import RightPanel, { type InspectedAgent, type RightTab } from './components/RightPanel';
 import ExtensionsView from './components/ExtensionsView';
 import BotsView from './components/BotsView';
 import TeamsView from './components/TeamsView';
@@ -91,6 +91,7 @@ export function App() {
   const [rightOpen, setRightOpen] = useState(false);
   const [rightWidth, setRightWidth] = useState(340);
   const [rightTab, setRightTab] = useState<RightTab>('changes');
+  const [inspectedAgent, setInspectedAgent] = useState<InspectedAgent | null>(null);
   const [dragging, setDragging] = useState<'left' | 'right' | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
@@ -320,6 +321,7 @@ export function App() {
       setActiveRunId(id);
       setStreamingRunId(null);
       setLiveState(emptyLiveState(id));
+      setInspectedAgent(null);
       lastSeqRef.current = null;
       const event = await api.runHistory(id).catch(() => null);
       if (activeRunIdRef.current !== id) return;
@@ -351,6 +353,18 @@ export function App() {
     setLiveState(emptyLiveState());
     setStreamingRunId(null);
     lastSeqRef.current = null;
+    setInspectedAgent(null);
+  }, []);
+
+  const handleInspectAgent = useCallback((info: InspectAgentInfo) => {
+    setInspectedAgent({ ...info });
+    setRightTab('agents');
+    setRightOpen(true);
+  }, []);
+
+  const handleInspectDesktop = useCallback(() => {
+    setRightTab('desktop');
+    setRightOpen(true);
   }, []);
 
   const handleSubmit = useCallback(
@@ -713,6 +727,8 @@ export function App() {
           onToggleRight={() => setRightOpen((o) => !o)}
           pendingApprovals={pendingApprovals}
           onOpenMobileMenu={() => setMobileDrawerOpen(true)}
+          onInspectAgent={handleInspectAgent}
+          onInspectDesktop={handleInspectDesktop}
         />
       )}
 
@@ -762,6 +778,8 @@ export function App() {
               approvals={approvals}
               onResolveApproval={handleResolveApproval}
               onClose={() => setRightOpen(false)}
+              activeRunId={activeRunId}
+              inspectedAgent={inspectedAgent}
             />
           </aside>
         </>
