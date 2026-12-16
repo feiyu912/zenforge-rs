@@ -25,7 +25,6 @@ import { VoiceButton } from './VoiceButton';
 import {
   api,
   effortLabel,
-  liveTokensPerSec,
   modelProfileLabel,
   type ContextBreakdown,
   type HistoryEvent,
@@ -397,17 +396,6 @@ function SpeedBadge({
   liveState: LiveRunState;
   lastTokensPerSec?: number | null;
 }) {
-  // Tick while streaming so the badge advances even between delta chunks.
-  const [, setTick] = useState(0);
-  const streaming = liveState.isStreaming || liveState.isThinking;
-  useEffect(() => {
-    if (!streaming) return;
-    const timer = window.setInterval(() => setTick((n) => n + 1), 500);
-    return () => window.clearInterval(timer);
-  }, [streaming]);
-
-  const liveSpeed = liveTokensPerSec(liveState);
-  const validLive = liveSpeed != null && Number.isFinite(liveSpeed) && liveSpeed > 0 ? liveSpeed : null;
   const validState =
     liveState.tokensPerSec != null &&
     Number.isFinite(liveState.tokensPerSec) &&
@@ -418,10 +406,10 @@ function SpeedBadge({
     lastTokensPerSec != null && Number.isFinite(lastTokensPerSec) && lastTokensPerSec > 0
       ? lastTokensPerSec
       : null;
-  const speed = validLive ?? validState ?? validLast;
+  const speed = validState ?? validLast;
   if (speed == null) return null;
   const label = speed >= 100 ? speed.toFixed(0) : speed.toFixed(1);
-  const fromLive = validLive != null || validState != null;
+  const fromLive = validState != null;
   return (
     <span
       title={fromLive ? 'Output speed' : 'Output speed (last turn)'}
