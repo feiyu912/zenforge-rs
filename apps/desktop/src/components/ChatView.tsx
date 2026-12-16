@@ -1,0 +1,1039 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  GitBranch,
+  Loader2,
+  PanelRight,
+  Send,
+  Square,
+  Terminal,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { Markdown } from './Markdown';
+import type { HistoryEvent, LiveRunState, ModelConfig, RunSummary, WorkItem } from '../api';
+
+export type SandboxMode = 'default' | 'read-only' | 'workspace-write' | 'full-access';
+
+interface Props {
+  runs: RunSummary[];
+  activeRunId: string | null;
+  history: HistoryEvent | null;
+  historyLoading?: boolean;
+  liveState: LiveRunState;
+  isStreaming: boolean;
+  onSubmit: (prompt: string) => void;
+  onStop: () => void;
+  onNewConversation: () => void;
+  onOpenSettings: () => void;
+  onClear: () => void;
+  activeWorkspace: string;
+  gitBranch?: string | null;
+  modelConfig: ModelConfig | null;
+  onModelConfigChange: (cfg: ModelConfig) => void;
+  sandboxMode: SandboxMode;
+  onSandboxModeChange: (mode: SandboxMode) => void;
+  rightOpen: boolean;
+  onToggleRight: () => void;
+  pendingApprovals: number;
+}
+
+const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const SANDBOX_MODES: SandboxMode[] = ['default', 'read-only', 'workspace-write', 'full-access'];
+
+const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
+  { cmd: '/new', desc: 'Start a new conversation' },
+  { cmd: '/web', desc: 'Enable web search for this prompt' },
+  { cmd: '/team', desc: 'Run with a multi-agent team' },
+  { cmd: '/desktop', desc: 'Use macOS computer-use tools' },
+  { cmd: '/settings', desc: 'Open settings' },
+  { cmd: '/clear', desc: 'Clear the input' },
+];
+
+const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
+
+const SUGGESTIONS = [
+  'Explain this codebase and its architecture',
+  'Fix the failing tests and summarize the changes',
+  'Draft a small CLI tool with tests and docs',
+  'Review recent changes for bugs and regressions',
+];
+
+function basename(path?: string | null): string {
+  if (!path) return '';
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+function isDiffText(text: string): boolean {
+  return /^(?:\+\+\+|---|@@|\+[^+]|-[^-])/m.test(text);
+}
+
+function DiffLines({ text }: { text: string }) {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  return (
+    <div className="zf-diff">
+      {lines.map((line, i) => {
+        const cls =
+          line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---')
+            ? 'hunk'
+            : line.startsWith('+')
+              ? 'add'
+              : line.startsWith('-')
+                ? 'del'
+                : '';
+        return (
+          <span key={i} className={`zf-diff-line${cls ? ` ${cls}` : ''}`}>
+            {line || ' '}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function ArtifactImages({ text }: { text: string }) {
+  const matches = Array.from(text.matchAll(/\/artifacts\/[A-Za-z0-9._-]+/g)).map((m) => m[0]);
+  const unique = Array.from(new Set(matches));
+  if (unique.length === 0) return null;
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+      {unique.map((src) => (
+        <a key={src} href={src} target="_blank" rel="noreferrer noopener">
+          <img
+            src={src}
+            alt={basename(src)}
+            style={{
+              maxWidth: 240,
+              maxHeight: 180,
+              borderRadius: 9,
+              border: '1px solid var(--border-color)',
+              background: 'var(--surface-bg)',
+              objectFit: 'contain',
+              display: 'block',
+            }}
+          />
+        </a>
+      ))}
+    </div>
+  );
+}
+
+function ToolIcon({ name }: { name: string }) {
+  const lower = name.toLowerCase();
+  if (lower.includes('shell') || lower.includes('bash') || lower.includes('exec') || lower.includes('command')) {
+    return <Terminal size={14} color="var(--text-muted)" />;
+  }
+  return <Wrench size={14} color="var(--text-muted)" />;
+}
+
+function ToolCard({ item }: { item: WorkItem }) {
+  const [open, setOpen] = useState(false);
+  const output = item.output ?? '';
+  const hasDiff = isDiffText(output);
+  const argsText = useMemo(() => {
+    if (item.args === undefined || item.args === null) return '';
+    if (typeof item.args === 'string') return item.args;
+    try {
+      return JSON.stringify(item.args, null, 2);
+    } catch {
+      return String(item.args);
+    }
+  }, [item.args]);
+
+  return (
+    <div className="zf-card">
+      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <ToolIcon name={item.name} />
+        <span className="zf-card-title">{item.name}</span>
+        <span className={`zf-card-status ${item.status}`}>
+          {item.status === 'running' ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Loader2 size={11} style={spinStyle} />
+              running
+            </span>
+          ) : item.status === 'error' ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <X size={11} />
+              error
+            </span>
+          ) : (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Check size={11} />
+              done
+            </span>
+          )}
+        </span>
+      </button>
+      {open && (
+        <div className="zf-card-body">
+          {argsText && (
+            <div style={{ marginBottom: output ? 10 : 0 }}>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>ARGS</div>
+              <pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{argsText}</pre>
+            </div>
+          )}
+          {output && (
+            <div>
+              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 3 }}>OUTPUT</div>
+              {hasDiff ? (
+                <DiffLines text={output} />
+              ) : (
+                <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{output}</pre>
+              )}
+              <ArtifactImages text={output} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ThinkingBlock({ text, active }: { text: string; active: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (!text) return null;
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 7,
+          padding: '4px 9px',
+          borderRadius: 999,
+          border: '1px solid var(--border-color)',
+          background: 'var(--surface-bg)',
+          fontSize: 12,
+          color: 'var(--text-secondary)',
+        }}
+      >
+        {active ? (
+          <span className="zf-thinking-dot" style={{ width: 7, height: 7 }} />
+        ) : (
+          <Brain size={13} />
+        )}
+        <span>{active ? 'Thinking…' : 'Thought for a moment'}</span>
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+      </button>
+      {open && (
+        <div
+          className="zf-thinking-text"
+          style={{
+            marginTop: 6,
+            padding: '8px 10px',
+            borderRadius: 10,
+            border: '1px solid var(--border-color)',
+            background: 'var(--surface-bg)',
+            color: 'var(--text-secondary)',
+            fontSize: 12.5,
+          }}
+        >
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Transcript({ history, liveState, isStreaming }: { history: HistoryEvent | null; liveState: LiveRunState; isStreaming: boolean }) {
+  const messages = history?.messages ?? [];
+  const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const liveText = liveState.streamingText;
+  const liveThinking = liveState.thinking;
+  const liveWork = liveState.workItems;
+
+  const showLiveAssistant =
+    Boolean(liveThinking) ||
+    Boolean(liveText) ||
+    liveWork.length > 0 ||
+    liveState.isThinking ||
+    liveState.isStreaming ||
+    Boolean(liveState.error);
+  const lastAssistantIsLive = lastMessage?.role === 'assistant' && (isStreaming || liveState.isStreaming);
+  const showLiveBlock = showLiveAssistant && !lastAssistantIsLive;
+
+  const errorText = liveState.error && !isStreaming ? liveState.error : null;
+
+  return (
+    <>
+      {messages.map((msg, i) => {
+        if (msg.role === 'user') {
+          return (
+            <div key={`u-${i}`} style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <div
+                style={{
+                  maxWidth: '82%',
+                  padding: '9px 14px',
+                  borderRadius: 16,
+                  background: 'var(--surface-bg)',
+                  border: '1px solid var(--border-color)',
+                  color: 'var(--text-primary)',
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {msg.content}
+              </div>
+            </div>
+          );
+        }
+        const isLastAssistant = i === messages.length - 1 && lastMessage?.role === 'assistant';
+        const streaming = isLastAssistant && (isStreaming || liveState.isStreaming);
+        const extraText = streaming && liveText ? liveText : '';
+        return (
+          <div key={`a-${i}`} className="zf-msg">
+            <div className="zf-msg-avatar">Z</div>
+            <div className="zf-msg-body">
+              {streaming && <ThinkingBlock text={liveThinking} active={liveState.isThinking} />}
+              {streaming && liveWork.length > 0 && (
+                <div className="zf-work">
+                  {liveWork.map((item) => (
+                    <ToolCard key={item.id} item={item} />
+                  ))}
+                </div>
+              )}
+              {(msg.content || extraText) && <Markdown content={(msg.content ?? '') + extraText} />}
+              {streaming && errorText && (
+                <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--diff-del-text)' }}>{errorText}</div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+
+      {showLiveBlock && (
+        <div className="zf-msg">
+          <div className="zf-msg-avatar">Z</div>
+          <div className="zf-msg-body">
+            {liveThinking && <ThinkingBlock text={liveThinking} active={liveState.isThinking} />}
+            {liveWork.length > 0 && (
+              <div className="zf-work">
+                {liveWork.map((item) => (
+                  <ToolCard key={item.id} item={item} />
+                ))}
+              </div>
+            )}
+            {liveText && <Markdown content={liveText} />}
+            {liveState.isThinking && !liveText && !liveThinking && (
+              <div className="zf-thinking">
+                <span className="zf-thinking-dot" />
+                <span>Thinking…</span>
+              </div>
+            )}
+            {errorText && (
+              <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--diff-del-text)' }}>{errorText}</div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function PillComposer({
+  value,
+  onChange,
+  onSubmit,
+  onStop,
+  isStreaming,
+  modelConfig,
+  onModelConfigChange,
+  sandboxMode,
+  onSandboxModeChange,
+  activeWorkspace,
+  gitBranch,
+  liveState,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  onStop: () => void;
+  isStreaming: boolean;
+  modelConfig: ModelConfig | null;
+  onModelConfigChange: (cfg: ModelConfig) => void;
+  sandboxMode: SandboxMode;
+  onSandboxModeChange: (mode: SandboxMode) => void;
+  activeWorkspace: string;
+  gitBranch?: string | null;
+  liveState: LiveRunState;
+}) {
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [effortOpen, setEffortOpen] = useState(false);
+  const [slashOpen, setSlashOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+
+  const showSlash = slashOpen && value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
+  const slashQuery = showSlash ? value.slice(1).toLowerCase() : '';
+  const filteredCommands = showSlash
+    ? SLASH_COMMANDS.filter((c) => c.cmd.slice(1).startsWith(slashQuery))
+    : [];
+
+  useEffect(() => {
+    const ta = taRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
+  }, [value]);
+
+  useEffect(() => {
+    if (!modelOpen && !effortOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (popRef.current && !popRef.current.contains(ev.target as Node)) {
+        setModelOpen(false);
+        setEffortOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [modelOpen, effortOpen]);
+
+  const activeProfile =
+    modelConfig?.active_profile ??
+    (modelConfig?.profiles?.find((p) => p.active === true)?.id as string | undefined) ??
+    (modelConfig?.profiles?.[0]?.id as string | undefined) ??
+    'default';
+  const effort = modelConfig?.reasoning_effort ?? 'auto';
+  const supportedRaw = (modelConfig?.profiles?.find((p) => p.id === activeProfile)?.supported_efforts ??
+    modelConfig?.profiles?.[0]?.supported_efforts) as string[] | undefined;
+  const efforts = (supportedRaw && supportedRaw.length > 0
+    ? supportedRaw
+    : [...REASONING_LEVELS]) as string[];
+
+  const selectModel = (profileId: string) => {
+    if (!modelConfig) return;
+    onModelConfigChange({ ...modelConfig, active_profile: profileId });
+    setModelOpen(false);
+  };
+
+  const selectEffort = (level: string) => {
+    if (!modelConfig) return;
+    onModelConfigChange({ ...modelConfig, reasoning_effort: level });
+    setEffortOpen(false);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (showSlash && filteredCommands.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % filteredCommands.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const picked = filteredCommands[Math.min(slashIndex, filteredCommands.length - 1)];
+        onChange(`${picked.cmd} `);
+        setSlashOpen(false);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setSlashOpen(false);
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      onSubmit();
+    }
+  };
+
+  return (
+    <div className="zf-composer-wrap">
+      <div style={{ maxWidth: 820, margin: '0 auto' }}>
+        <div style={{ position: 'relative' }}>
+          {showSlash && filteredCommands.length > 0 && (
+            <div
+              style={{
+                position: 'absolute',
+                zIndex: 50,
+                left: 12,
+                bottom: 'calc(100% + 8px)',
+                minWidth: 260,
+                background: 'var(--canvas-bg)',
+                border: '1px solid var(--border-color)',
+                borderRadius: 12,
+                boxShadow: 'var(--shadow-pop)',
+                padding: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+              }}
+            >
+              {filteredCommands.map((c, i) => (
+                <button
+                  key={c.cmd}
+                  type="button"
+                  onMouseEnter={() => setSlashIndex(i)}
+                  onClick={() => {
+                    onChange(`${c.cmd} `);
+                    setSlashOpen(false);
+                    taRef.current?.focus();
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 14,
+                    textAlign: 'left',
+                    padding: '6px 9px',
+                    borderRadius: 8,
+                    background: i === slashIndex ? 'var(--surface-active)' : undefined,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{c.cmd}</span>
+                  <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{c.desc}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="zf-composer" style={{ flexDirection: 'column', alignItems: 'stretch', borderRadius: 22, padding: '10px 12px 8px' }}>
+            <textarea
+              ref={taRef}
+              value={value}
+              rows={1}
+              placeholder="Ask ZenForge to build, code, or explain anything…"
+              onChange={(e) => {
+                const next = e.target.value;
+                onChange(next);
+                if (next.startsWith('/') && !next.includes(' ')) {
+                  setSlashOpen(true);
+                  setSlashIndex(0);
+                } else {
+                  setSlashOpen(false);
+                }
+              }}
+              onKeyDown={handleKeyDown}
+            />
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+                paddingTop: 6,
+                borderTop: '1px solid var(--border-color)',
+              }}
+            >
+              <div ref={popRef} style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModelOpen((v) => !v);
+                    setEffortOpen(false);
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="Model"
+                >
+                  {activeProfile}
+                  <ChevronDown size={12} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEffortOpen((v) => !v);
+                    setModelOpen(false);
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="Reasoning effort"
+                >
+                  <Brain size={12} />
+                  {effort}
+                  <ChevronDown size={12} />
+                </button>
+
+                {modelOpen && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      zIndex: 60,
+                      left: 0,
+                      bottom: 'calc(100% + 6px)',
+                      minWidth: 200,
+                      maxHeight: 260,
+                      overflowY: 'auto',
+                      background: 'var(--canvas-bg)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 12,
+                      boxShadow: 'var(--shadow-pop)',
+                      padding: 6,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                    }}
+                  >
+                    {(modelConfig?.profiles?.length ?? 0) === 0 && (
+                      <div style={{ padding: '6px 8px', fontSize: 12, color: 'var(--text-muted)' }}>No profiles configured</div>
+                    )}
+                    {modelConfig?.profiles?.map((profile, idx) => {
+                      const id = String(profile.id ?? profile.name ?? `profile-${idx}`);
+                      const label = String(profile.name ?? profile.display_name ?? id);
+                      const active = id === activeProfile;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => selectModel(id)}
+                          style={{
+                            textAlign: 'left',
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            fontSize: 12.5,
+                            background: active ? 'var(--surface-active)' : undefined,
+                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            fontWeight: active ? 550 : 400,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                          }}
+                        >
+                          <span>{label}</span>
+                          {active && <Check size={13} color="var(--accent)" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {effortOpen && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      zIndex: 60,
+                      left: 0,
+                      bottom: 'calc(100% + 6px)',
+                      minWidth: 170,
+                      background: 'var(--canvas-bg)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 12,
+                      boxShadow: 'var(--shadow-pop)',
+                      padding: 6,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                    }}
+                  >
+                    {efforts.map((level) => {
+                      const active = level === effort;
+                      return (
+                        <button
+                          key={level}
+                          type="button"
+                          onClick={() => selectEffort(level)}
+                          style={{
+                            textAlign: 'left',
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            fontSize: 12.5,
+                            background: active ? 'var(--surface-active)' : undefined,
+                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            fontWeight: active ? 550 : 400,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                          }}
+                        >
+                          <span>{level}</span>
+                          {active && <Check size={13} color="var(--accent)" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  padding: '4px 9px',
+                  borderRadius: 999,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--surface-bg)',
+                  fontSize: 12,
+                  color: 'var(--text-muted)',
+                }}
+                title="Live token usage"
+              >
+                {liveState.totalTokens.toLocaleString()} tokens
+              </span>
+
+              <select
+                value={sandboxMode}
+                onChange={(e) => onSandboxModeChange(e.target.value as SandboxMode)}
+                title="Sandbox mode"
+                aria-label="Sandbox mode"
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 999,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--surface-bg)',
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  outline: 'none',
+                  cursor: 'pointer',
+                }}
+              >
+                {SANDBOX_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {mode}
+                  </option>
+                ))}
+              </select>
+
+              <div style={{ flex: 1 }} />
+
+              {isStreaming ? (
+                <button type="button" className="zf-send-btn" onClick={onStop} title="Stop" aria-label="Stop">
+                  <Square size={14} fill="currentColor" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="zf-send-btn"
+                  onClick={onSubmit}
+                  disabled={!value.trim()}
+                  title="Send"
+                  aria-label="Send"
+                >
+                  <Send size={15} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            marginTop: 8,
+            fontSize: 11.5,
+            color: 'var(--text-muted)',
+          }}
+        >
+          <span>Local</span>
+          <span>·</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Folder size={12} />
+            {activeWorkspace ? basename(activeWorkspace) : 'workspace'}
+          </span>
+          {gitBranch && (
+            <>
+              <span>·</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <GitBranch size={12} />
+                {gitBranch}
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ChatView(props: Props) {
+  const {
+    runs,
+    activeRunId,
+    history,
+    historyLoading,
+    liveState,
+    isStreaming,
+    onSubmit,
+    onStop,
+    onNewConversation,
+    onOpenSettings,
+    onClear,
+    activeWorkspace,
+    gitBranch,
+    modelConfig,
+    onModelConfigChange,
+    sandboxMode,
+    onSandboxModeChange,
+    rightOpen,
+    onToggleRight,
+    pendingApprovals,
+  } = props;
+
+  const [input, setInput] = useState('');
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const activeRun = useMemo(
+    () => runs.find((r) => r.run_id === activeRunId) ?? null,
+    [runs, activeRunId],
+  );
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [history, liveState.streamingText, liveState.thinking, liveState.workItems.length, activeRunId]);
+
+  const submit = () => {
+    const raw = input.trim();
+    if (!raw || isStreaming) return;
+    let prompt = raw;
+    if (raw.startsWith('/')) {
+      const [cmd, ...rest] = raw.split(/\s+/);
+      const args = rest.join(' ').trim();
+      switch (cmd) {
+        case '/new':
+          onNewConversation();
+          setInput('');
+          return;
+        case '/settings':
+          onOpenSettings();
+          setInput('');
+          return;
+        case '/clear':
+          setInput('');
+          return;
+        case '/web':
+        case '/team':
+        case '/desktop':
+          if (!args) return;
+          prompt = args;
+          break;
+        default:
+          break;
+      }
+    }
+    onSubmit(prompt);
+    setInput('');
+  };
+
+  const composer = (
+    <PillComposer
+      value={input}
+      onChange={setInput}
+      onSubmit={submit}
+      onStop={onStop}
+      isStreaming={isStreaming}
+      modelConfig={modelConfig}
+      onModelConfigChange={onModelConfigChange}
+      sandboxMode={sandboxMode}
+      onSandboxModeChange={onSandboxModeChange}
+      activeWorkspace={activeWorkspace}
+      gitBranch={gitBranch}
+      liveState={liveState}
+    />
+  );
+
+  if (!activeRunId) {
+    return (
+      <div className="zf-main">
+        <div className="zf-chat-scroll" style={{ display: 'flex', flexDirection: 'column' }}>
+          <div
+            style={{
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 18,
+              padding: '24px 0 12px',
+              textAlign: 'center',
+            }}
+          >
+            <div
+              style={{
+                width: 54,
+                height: 54,
+                borderRadius: 16,
+                background: 'var(--accent)',
+                color: 'var(--accent-contrast)',
+                display: 'grid',
+                placeItems: 'center',
+                fontSize: 24,
+                fontWeight: 700,
+                boxShadow: 'var(--shadow-soft)',
+              }}
+            >
+              Z
+            </div>
+            <h1 style={{ margin: 0, fontSize: 26, fontWeight: 650, letterSpacing: '-0.01em' }}>
+              What can ZenForge help you build?
+            </h1>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
+                gap: 8,
+                maxWidth: 620,
+              }}
+            >
+              {SUGGESTIONS.map((suggestion) => (
+                <button
+                  key={suggestion}
+                  type="button"
+                  onClick={() => setInput(suggestion)}
+                  style={{
+                    padding: '7px 13px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    color: 'var(--text-secondary)',
+                    fontSize: 12.5,
+                    transition: 'background 120ms ease, border-color 120ms ease',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'var(--surface-hover)';
+                    e.currentTarget.style.borderColor = 'var(--accent)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'var(--surface-bg)';
+                    e.currentTarget.style.borderColor = 'var(--border-color)';
+                  }}
+                >
+                  {suggestion}
+                </button>
+              ))}
+            </div>
+          </div>
+          {composer}
+        </div>
+      </div>
+    );
+  }
+
+  const title = activeRun?.title || history?.title || activeRunId;
+  const status = activeRun?.status ?? history?.status ?? (isStreaming ? 'running' : 'idle');
+  const workspaceLabel = basename(activeRun?.workspace || history?.workspace || activeWorkspace);
+  const streaming = isStreaming || liveState.isStreaming;
+
+  return (
+    <div className="zf-main">
+      <div className="zf-topbar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <span style={{ color: 'var(--text-muted)', fontSize: 12.5, whiteSpace: 'nowrap' }}>
+            {workspaceLabel || 'workspace'} /
+          </span>
+          <span className="zf-topbar-title" title={title}>
+            {title}
+          </span>
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '2px 8px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 550,
+              background: streaming ? 'var(--accent-soft)' : 'var(--surface-bg)',
+              color: streaming ? 'var(--accent)' : 'var(--text-muted)',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+            }}
+          >
+            {streaming && (
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: 'var(--accent)',
+                  animation: 'zf-pulse 1.2s ease-in-out infinite',
+                }}
+              />
+            )}
+            {status}
+          </span>
+        </div>
+
+        <div className="zf-topbar-actions">
+          <button
+            type="button"
+            className={`zf-icon-btn${rightOpen ? ' active' : ''}`}
+            onClick={onToggleRight}
+            title="Toggle right panel"
+            aria-label="Toggle right panel"
+            style={{ position: 'relative' }}
+          >
+            <PanelRight size={16} />
+            {pendingApprovals > 0 && (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: -3,
+                  right: -3,
+                  minWidth: 15,
+                  height: 15,
+                  padding: '0 4px',
+                  borderRadius: 999,
+                  background: '#ef4444',
+                  color: '#fff',
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  display: 'grid',
+                  placeItems: 'center',
+                  lineHeight: 1,
+                }}
+              >
+                {pendingApprovals > 9 ? '9+' : pendingApprovals}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <div className="zf-chat-scroll" ref={scrollRef}>
+        <div className="zf-chat-column">
+          {historyLoading && !history && (
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center', padding: '12px 0' }}>
+              Loading conversation…
+            </div>
+          )}
+          <Transcript history={history} liveState={liveState} isStreaming={isStreaming} />
+        </div>
+      </div>
+
+      {composer}
+    </div>
+  );
+}
+
+export default ChatView;

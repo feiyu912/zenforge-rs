@@ -1,0 +1,561 @@
+export type ThemeId = 'warm-cream' | 'obsidian' | 'midnight' | 'pure-light';
+
+export interface RunSummary {
+  run_id: string;
+  title: string;
+  status: string;
+  seq: number;
+  turn_count: number;
+  workspace: string | null;
+  workspace_name: string | null;
+  updated_at?: string | null;
+}
+
+export interface HistoryMessage {
+  role: string;
+  content: string;
+}
+
+export interface HistoryEvent {
+  seq: number;
+  type?: string;
+  event?: { type: string; [k: string]: unknown };
+  title?: string;
+  status?: string;
+  last_seq?: number;
+  turn_count?: number;
+  workspace?: string | null;
+  workspace_name?: string | null;
+  messages?: HistoryMessage[];
+}
+
+export interface ApprovalItem {
+  id: string;
+  run_id: string;
+  kind:
+    | { type: 'shell_command'; command: string }
+    | { type: 'tool_call'; name: string; args: unknown }
+    | { type: 'sandbox_escalation'; command: string; backend: string; denial: string };
+  reason: string;
+  created_at: string;
+}
+
+export interface BotInfo {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  memory_namespace: string;
+  workspace?: string | null;
+  schedule_spec?: string | null;
+  timezone: string;
+  max_tokens?: number | null;
+  max_tool_calls?: number | null;
+  max_wall_time_secs?: number | null;
+  allow_overlap: boolean;
+  enabled: boolean;
+  last_scheduled_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  activity?: BotActivity[];
+  memories?: BotMemory[];
+}
+
+export interface BotActivity {
+  id: string;
+  bot_id: string;
+  run_id?: string | null;
+  trigger: string;
+  status: string;
+  started_at: string;
+  finished_at?: string | null;
+  summary?: string | null;
+  error?: string | null;
+}
+
+export interface BotMemory {
+  id: string;
+  text: string;
+  tags: string[];
+  project: string;
+  scope: string;
+}
+
+export interface TeamInfo {
+  team_id: string;
+  created_at: string;
+  status: string;
+  total_tokens: number;
+  results: Array<{
+    task_id: string;
+    role: string;
+    status: string;
+    summary: string;
+    error: string | null;
+    tokens_used: number;
+    duration_ms: number;
+  }>;
+  board_messages: Array<{ [k: string]: unknown }>;
+  error: string | null;
+}
+
+export interface ArtifactInfo {
+  id: string;
+  sha256: string;
+  mime_type: string;
+  filename: string;
+  size_bytes: number;
+  run_id: string | null;
+  created_at: string;
+}
+
+export interface ComputerStatus {
+  enabled: boolean;
+  killed: boolean;
+  browser_enabled: boolean;
+  platform: string;
+}
+
+export interface ModelConfig {
+  profiles: Array<Record<string, unknown>>;
+  active_profile?: string;
+  reasoning_effort?: string;
+}
+
+export interface WebConfig {
+  searxng_url?: string;
+  jina_fallback?: boolean;
+  rrf_merge?: boolean;
+  exa_api_key?: string;
+  tavily_api_key?: string;
+  brave_api_key?: string;
+}
+
+export interface RuntimeConfig {
+  workspace_root?: string;
+  sandbox_mode?: string;
+  approval_mode?: string;
+}
+
+export interface WorkspaceBrowse {
+  current: string;
+  parent: string | null;
+  recent: string[];
+  dirs: Array<{ name: string; path: string }>;
+}
+
+export interface WorkspaceDiff {
+  path: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  path: string;
+  source: string;
+}
+
+export interface SkillCatalogItem {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  content: string;
+  featured: boolean;
+}
+
+export interface McpServerInfo {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface McpPreset {
+  name: string;
+  command: string;
+  args: string[];
+  category: string;
+  description: string;
+  featured: boolean;
+}
+
+export interface PairingInfo {
+  device_id?: string;
+  code?: string;
+  token?: string;
+  expires_at?: string;
+  [k: string]: unknown;
+}
+
+export interface WorkItem {
+  id: string;
+  name: string;
+  args: unknown;
+  status: 'running' | 'done' | 'error';
+  output?: string;
+}
+
+export interface LiveRunState {
+  runId: string | null;
+  thinking: string;
+  isThinking: boolean;
+  streamingText: string;
+  isStreaming: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  workItems: WorkItem[];
+  error: string | null;
+}
+
+const TOKEN_KEY = 'zf_device_token';
+const API_BASE = 'http://127.0.0.1:8787';
+
+export function getToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setToken(token: string) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers: authHeaders(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const msg =
+      data && typeof data === 'object' && 'error' in data
+        ? String((data as { error: unknown }).error)
+        : `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+const get = <T>(path: string) => request<T>('GET', path);
+const post = <T>(path: string, body: unknown = {}) => request<T>('POST', path, body);
+
+export const api = {
+  health: () => get<{ ok: boolean }>('/health'),
+  runs: () => get<{ runs: RunSummary[] }>('/runs'),
+  createRun: (prompt: string) => post<{ run_id: string; content?: string; job_id?: string }>('/runs', { prompt }),
+  runHistory: (id: string) => get<HistoryEvent>(`/runs/${encodeURIComponent(id)}/history`),
+  continueRun: (id: string, prompt: string) =>
+    post<{ run_id: string; content?: string }>(`/runs/${encodeURIComponent(id)}/messages`, { prompt }),
+  cancelRun: (id: string) => post<{ ok: boolean }>(`/runs/${encodeURIComponent(id)}/cancel`),
+  approvals: () => get<{ approvals: ApprovalItem[] }>('/approvals'),
+  resolveApproval: (id: string, decision: 'approved' | 'approved_for_session' | 'denied' = 'approved') =>
+    post<{ ok: boolean }>(`/approvals/${encodeURIComponent(id)}`, { decision }),
+  bots: () => get<{ bots: BotInfo[] }>('/bots'),
+  bot: (id: string) => get<BotInfo>(`/bots/${encodeURIComponent(id)}`),
+  updateBot: (id: string, payload: Partial<BotInfo>) =>
+    post<BotInfo>(`/bots/${encodeURIComponent(id)}`, payload),
+  toggleBot: (id: string, enabled: boolean) =>
+    post<BotInfo>(`/bots/${encodeURIComponent(id)}/toggle`, { enabled }),
+  triggerBot: (id: string) =>
+    post<{ ok: boolean; activity?: BotActivity }>(`/bots/${encodeURIComponent(id)}/trigger`),
+  botActivity: (id: string) =>
+    get<{ activity: BotActivity[] }>(`/bots/${encodeURIComponent(id)}/activity`),
+  botMemories: (id: string) =>
+    get<{ memories: BotMemory[] }>(`/bots/${encodeURIComponent(id)}/memories`),
+  teams: () => get<{ teams: TeamInfo[] }>('/teams'),
+  runTeam: (payload: {
+    team_id?: string;
+    max_concurrency?: number;
+    team_max_tokens?: number;
+    tasks: Array<{
+      id: string;
+      role: string;
+      prompt: string;
+      depends_on?: string[];
+      write_isolated?: boolean;
+    }>;
+  }) => post<TeamInfo>('/teams/run', payload),
+  artifacts: (runId?: string) =>
+    get<{ artifacts: ArtifactInfo[] }>(runId ? `/artifacts?run_id=${encodeURIComponent(runId)}` : '/artifacts'),
+  computerStatus: () => get<ComputerStatus>('/computer/status'),
+  computerScreenshot: () =>
+    post<{ ok: boolean; artifact_id?: string; url?: string }>('/computer/screenshot'),
+  computerKill: () => post<{ ok: boolean }>('/computer/kill'),
+  computerResume: () => post<{ ok: boolean }>('/computer/resume'),
+  getModelConfig: () => get<ModelConfig>('/config/model'),
+  setModelConfig: (cfg: ModelConfig) => post<ModelConfig>('/config/model', cfg),
+  testModelConfig: (profileId?: string) =>
+    post<{ ok: boolean; reply?: string; error?: string }>('/config/model/test', {
+      profile_id: profileId,
+    }),
+  getWebConfig: () => get<WebConfig>('/config/web'),
+  setWebConfig: (cfg: WebConfig) => post<WebConfig>('/config/web', cfg),
+  getRuntimeConfig: () => get<RuntimeConfig>('/config/runtime'),
+  setRuntimeConfig: (cfg: RuntimeConfig) => post<RuntimeConfig>('/config/runtime', cfg),
+  browseWorkspaces: (path?: string) =>
+    get<WorkspaceBrowse>(path ? `/workspaces/browse?path=${encodeURIComponent(path)}` : '/workspaces/browse'),
+  workspaceDiff: (path?: string) =>
+    get<WorkspaceDiff>(path ? `/workspace/diff?path=${encodeURIComponent(path)}` : '/workspace/diff'),
+  skills: () =>
+    get<{ skills: SkillInfo[]; catalog: SkillCatalogItem[] }>('/skills'),
+  installSkill: (payload: { name: string; content: string; description?: string; git_url?: string }) =>
+    post<{ ok: boolean; skill?: SkillInfo }>('/skills', payload),
+  mcpServers: () =>
+    get<{ servers: McpServerInfo[]; presets: McpPreset[] }>('/mcp/servers'),
+  addMcpServer: (payload: { name: string; command: string; args?: string[] }) =>
+    post<McpServerInfo>('/mcp/servers', payload),
+  pairingStart: () => post<PairingInfo>('/pairing/start'),
+};
+
+const WS_BASE = 'ws://127.0.0.1:8787/ws';
+
+export type WsMuxFrame = {
+  op: string;
+  id?: string;
+  stream?: string;
+  data?: unknown;
+  [k: string]: unknown;
+};
+
+type WsListener = (frame: WsMuxFrame) => void;
+
+export class WebSocketMux {
+  private ws: WebSocket | null = null;
+  private listeners = new Set<WsListener>();
+  private runId: string | null = null;
+  private backoff = 500;
+  private reconnectTimer: number | undefined;
+  private closed = false;
+  private pendingRunSub: string | null = null;
+
+  constructor(private onOpen?: () => void) {
+    this.connect();
+  }
+
+  private connect() {
+    if (this.closed) return;
+    const token = getToken();
+    const url = token ? `${WS_BASE}?token=${encodeURIComponent(token)}` : WS_BASE;
+    const ws = new WebSocket(url);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.backoff = 500;
+      this.onOpen?.();
+      for (const stream of this.subscribedSnapshots) {
+        this.sendFrame({ op: 'subscribe', id: `sub-${stream}`, stream });
+      }
+      if (this.runId) this.sendFrame({ op: 'subscribe', id: 'sub-run', stream: 'run', run_id: this.runId });
+      if (this.pendingRunSub) {
+        const run = this.pendingRunSub;
+        this.pendingRunSub = null;
+        this.sendFrame({ op: 'subscribe', id: 'sub-run', stream: 'run', run_id: run });
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      let frame: WsMuxFrame;
+      try {
+        frame = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      for (const listener of this.listeners) listener(frame);
+    };
+
+    ws.onclose = () => {
+      this.ws = null;
+      if (this.closed) return;
+      const delay = this.backoff;
+      this.backoff = Math.min(this.backoff * 2, 8000);
+      this.reconnectTimer = window.setTimeout(() => this.connect(), delay);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  private sendFrame(frame: Record<string, unknown>) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(frame));
+    }
+  }
+
+  onFrame(listener: WsListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private subscribedSnapshots = new Set<string>();
+
+  subscribeSnapshot(stream: 'approvals' | 'jobs') {
+    if (this.subscribedSnapshots.has(stream)) return;
+    this.subscribedSnapshots.add(stream);
+    this.sendFrame({ op: 'subscribe', id: `sub-${stream}`, stream });
+  }
+
+  subscribeRun(runId: string, afterSeq?: number) {
+    this.runId = runId;
+    this.sendFrame({
+      op: 'subscribe',
+      id: 'sub-run',
+      stream: 'run',
+      run_id: runId,
+      ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}),
+    });
+  }
+
+  unsubscribeRun() {
+    this.runId = null;
+    this.sendFrame({ op: 'unsubscribe', id: 'sub-run' });
+  }
+
+  resolveApproval(id: string, approved: boolean) {
+    this.sendFrame({
+      op: 'resolve_approval',
+      approval_id: id,
+      decision: approved ? 'approved' : 'denied',
+    });
+  }
+
+  cancelRun(runId: string) {
+    this.sendFrame({ op: 'cancel_run', run_id: runId });
+  }
+
+  close() {
+    this.closed = true;
+    window.clearTimeout(this.reconnectTimer);
+    this.ws?.close();
+    this.ws = null;
+  }
+}
+
+export function emptyLiveState(runId: string | null = null): LiveRunState {
+  return {
+    runId,
+    thinking: '',
+    isThinking: false,
+    streamingText: '',
+    isStreaming: false,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    workItems: [],
+    error: null,
+  };
+}
+
+export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
+  if (!ev || typeof ev !== 'object') return state;
+
+  // Mux frames wrap the run event under `data`; unwrap `{seq, event}` records too.
+  const raw =
+    ev.op === 'event' && ev.data
+      ? ev.data
+      : ev.op === 'eof'
+        ? { type: 'eof' }
+        : ev;
+  const inner = raw && raw.event && typeof raw.event === 'object' ? raw.event : raw;
+  const type: string = inner.type ?? raw.type ?? '';
+
+  switch (type) {
+    case 'reasoning_delta': {
+      const content = String(inner.content ?? '');
+      return { ...state, thinking: state.thinking + content, isThinking: true };
+    }
+    case 'model_delta': {
+      const content = String(inner.content ?? '');
+      return {
+        ...state,
+        streamingText: state.streamingText + content,
+        isThinking: false,
+        isStreaming: true,
+      };
+    }
+    case 'model_response': {
+      return {
+        ...state,
+        streamingText: String(inner.content ?? ''),
+        isThinking: false,
+        isStreaming: false,
+      };
+    }
+    case 'run_started': {
+      return { ...state, runId: inner.run_id?.toString?.() ?? state.runId, isStreaming: true };
+    }
+    case 'tool_call': {
+      const item: WorkItem = {
+        id: String(inner.call_id ?? inner.id ?? crypto.randomUUID()),
+        name: String(inner.name ?? 'tool'),
+        args: inner.args,
+        status: 'running',
+      };
+      return { ...state, workItems: [...state.workItems, item] };
+    }
+    case 'tool_result': {
+      const id = String(inner.call_id ?? inner.id ?? '');
+      const status = inner.is_error === true || inner.ok === false ? 'error' : 'done';
+      const output = String(inner.output ?? '');
+      const found = state.workItems.some((w) => w.id === id);
+      return {
+        ...state,
+        workItems: found
+          ? state.workItems.map((w) => (w.id === id ? { ...w, output, status } : w))
+          : [...state.workItems, { id, name: 'tool', args: null, output, status }],
+      };
+    }
+    case 'usage':
+    case 'token_usage': {
+      const usage = inner.usage ?? inner;
+      const input = Number(usage.input_tokens ?? 0);
+      const output = Number(usage.output_tokens ?? 0);
+      const total = Number(usage.total_tokens ?? input + output);
+      return {
+        ...state,
+        inputTokens: input || state.inputTokens,
+        outputTokens: output || state.outputTokens,
+        totalTokens: total || state.totalTokens,
+      };
+    }
+    case 'run_completed':
+    case 'run_failed':
+    case 'run_cancelled':
+    case 'eof': {
+      const error =
+        type === 'run_failed'
+          ? String(inner.error ?? 'Run failed')
+          : type === 'run_cancelled'
+            ? String(inner.error ?? 'Run cancelled')
+            : state.error;
+      return { ...state, isStreaming: false, isThinking: false, error };
+    }
+    case 'run_resumed':
+      return { ...state, isStreaming: true, isThinking: false };
+    case 'context_compacted':
+    default:
+      return state;
+  }
+}
