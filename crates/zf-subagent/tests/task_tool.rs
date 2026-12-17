@@ -14,7 +14,7 @@ use zf_model::{CompletionResponse, FakeModel, ModelClient};
 use zf_policy::{Decision as PolicyDecision, Policy, Rule, RuleMatch};
 use zf_runtime::{Gates, Runner};
 use zf_store::{CheckpointStore, EventLog, JsonlEventLog, MemoryCheckpointStore};
-use zf_subagent::{SubagentOrchestrator, SubagentSpec, TASK_TOOL_NAME, TaskTool};
+use zf_subagent::{SubagentOrchestrator, SubagentSpec, TASK_TOOL_NAME, TaskTool, builtin_specs};
 use zf_tools::{Tool, ToolRegistry};
 
 struct Harness {
@@ -138,6 +138,75 @@ async fn task_tool_runs_the_named_spec_and_reports_the_child_run() {
     );
     assert_eq!(tool.name(), TASK_TOOL_NAME);
     assert_eq!(tool.names(), vec!["helper"]);
+}
+
+#[test]
+fn schema_enumerates_every_registered_spec() {
+    let harness = Harness::new();
+    let model: Arc<dyn ModelClient> = Arc::new(FakeModel::new(vec![]));
+    let specs = builtin_specs();
+    let names: Vec<String> = {
+        let mut names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names,
+        vec!["coder", "helper", "researcher", "reviewer"],
+        "built-in roster must expose the four specialist roles"
+    );
+    let tool = TaskTool::new(harness.orchestrator(model), specs).unwrap();
+    assert_eq!(
+        tool.names(),
+        vec!["coder", "helper", "researcher", "reviewer"]
+    );
+
+    let schema = tool.parameters_schema();
+    let spec = &schema["properties"]["spec"];
+    assert_eq!(
+        spec["enum"],
+        json!(["coder", "helper", "researcher", "reviewer"])
+    );
+    let description = spec["description"].as_str().unwrap();
+    for name in &names {
+        assert!(
+            description.contains(name.as_str()),
+            "spec description must mention `{name}`: {description}"
+        );
+    }
+}
+
+#[test]
+fn builtin_specs_keep_research_and_review_read_only() {
+    let specs = builtin_specs();
+    let tools_for = |name: &str| -> Vec<String> {
+        specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .unwrap_or_else(|| panic!("missing builtin spec `{name}`"))
+            .allowed_tools
+            .clone()
+    };
+    for role in ["researcher", "reviewer"] {
+        let tools = tools_for(role);
+        assert!(
+            tools.contains(&"read_file".to_string()),
+            "{role}: {tools:?}"
+        );
+        assert!(
+            tools.contains(&"grep_files".to_string()),
+            "{role}: {tools:?}"
+        );
+        for forbidden in ["write_file", "apply_patch", "shell"] {
+            assert!(
+                !tools.iter().any(|tool| tool == forbidden),
+                "read-only `{role}` must not reach `{forbidden}`"
+            );
+        }
+    }
+    let coder = tools_for("coder");
+    assert!(coder.contains(&"write_file".to_string()));
+    assert!(coder.contains(&"shell".to_string()));
 }
 
 #[tokio::test]

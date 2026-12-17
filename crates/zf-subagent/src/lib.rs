@@ -20,6 +20,7 @@
 //! result aggregation strategies.
 
 pub mod board;
+mod builtin;
 mod orchestrator;
 mod task_tool;
 pub mod team;
@@ -28,6 +29,7 @@ mod types;
 pub mod worktree;
 
 pub use board::{BoardMessage, MessageBoard, MessageKind};
+pub use builtin::builtin_specs;
 pub use orchestrator::{SubagentOrchestrator, filter_tools};
 pub use task_tool::{TASK_TOOL_NAME, TaskTool};
 pub use team::{

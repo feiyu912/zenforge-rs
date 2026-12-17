@@ -30,7 +30,7 @@ use zf_server::{
     RuntimeConfigManager, StoredConfig, serve,
 };
 use zf_store::{CheckpointStore, EventLog, JsonlEventLog, SqliteStore};
-use zf_subagent::{SubagentOrchestrator, SubagentSpec, TaskTool, TeamRunTool};
+use zf_subagent::{SubagentOrchestrator, TaskTool, TeamRunTool, builtin_specs};
 use zf_tools::ToolRegistry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,7 +293,11 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagent
             .map_or_else(|| "off".to_string(), |dir| dir.display().to_string()),
         args.mcp.len(),
         if args.browser { "playwright" } else { "off" },
-        if args.subagents { "helper" } else { "off" },
+        if args.subagents {
+            "helper, researcher, coder, reviewer"
+        } else {
+            "off"
+        },
         if args.require_auth {
             "required"
         } else {
@@ -488,12 +492,6 @@ fn install_task_tool(
     config: Config,
 ) -> std::io::Result<ToolRegistry> {
     let base = Arc::new(tools);
-    let allowed_tools: Vec<String> = base.names().into_iter().map(str::to_string).collect();
-    let spec = SubagentSpec {
-        name: "helper".to_string(),
-        system_prompt: "You are a helper subagent.".to_string(),
-        allowed_tools,
-    };
     let orchestrator = Arc::new(SubagentOrchestrator::new(
         model,
         event_log,
@@ -502,7 +500,7 @@ fn install_task_tool(
         config,
     ));
     let team_tool = TeamRunTool::new(Arc::clone(&orchestrator));
-    let task_tool = TaskTool::new(orchestrator, vec![spec]).map_err(std::io::Error::other)?;
+    let task_tool = TaskTool::new(orchestrator, builtin_specs()).map_err(std::io::Error::other)?;
 
     let mut outer = ToolRegistry::new();
     for name in base.names() {
@@ -1006,5 +1004,18 @@ done
         assert!(names.contains(&"task".to_string()));
         assert!(names.contains(&"team_run".to_string()));
         assert_eq!(names.len(), base_names.len() + 2);
+
+        let task = outer.get("task").expect("task tool is registered");
+        let schema = task.parameters_schema();
+        let enum_specs: Vec<&str> = schema["properties"]["spec"]["enum"]
+            .as_array()
+            .expect("spec enum must be an array")
+            .iter()
+            .map(|value| value.as_str().expect("spec names are strings"))
+            .collect();
+        assert_eq!(
+            enum_specs,
+            vec!["coder", "helper", "researcher", "reviewer"]
+        );
     }
 }
