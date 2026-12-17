@@ -12,8 +12,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 
 use crate::types::{
-    ActionReceipt, ComputerAction, ComputerError, CursorSample, FrameObservation, PermissionStatus,
-    Result, SessionId, runtime_err,
+    ActionReceipt, AxElement, BackgroundAction, ComputerAction, ComputerError, CursorSample,
+    FrameObservation, PermissionStatus, Result, SessionId, runtime_err,
 };
 
 /// Abstract desktop capture/input backend.
@@ -32,6 +32,23 @@ pub trait DesktopRuntime: Send + Sync {
 
     /// Reports the current OS permission state for capture and input.
     async fn permissions(&self) -> PermissionStatus;
+
+    /// Lists the interactive Accessibility elements of `app` (frontmost app
+    /// when empty). Default: the platform has no AX tree — an explicit
+    /// runtime error rather than fabricated output.
+    async fn ax_tree(&self, _app: &str) -> Result<Vec<AxElement>> {
+        Err(ComputerError::Runtime(
+            "accessibility UI tree inspection is not supported on this platform".into(),
+        ))
+    }
+
+    /// Executes one background Accessibility action without moving the real
+    /// mouse cursor. Default: unsupported on this platform.
+    async fn execute_background(&self, _action: &BackgroundAction) -> Result<()> {
+        Err(ComputerError::Runtime(
+            "background accessibility actions are not supported on this platform".into(),
+        ))
+    }
 }
 
 /// Returns the current wall-clock time in milliseconds since the Unix epoch.
@@ -66,6 +83,107 @@ pub fn default_runtime() -> Arc<dyn DesktopRuntime> {
 const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
 /// Location of the macOS AppleScript runner used for input synthesis.
 const OSASCRIPT: &str = "/usr/bin/osascript";
+
+/// JXA (JavaScript for Automation) helper that walks System Events' AX tree
+/// and returns the interactive elements as a JSON array.
+fn jxa_ax_tree_script() -> String {
+    r#"function run(argv) {
+  var appName = (argv.length && String(argv[0]).trim()) || "";
+  var se = Application("System Events");
+  var procs = se.applicationProcesses.whose({ name: appName })().length > 0 ? se.processes.whose({ name: appName })() : se.processes.whose({ frontmost: true })();
+  if (!procs.length) throw new Error("no such app: " + (appName || "frontmost"));
+  var proc = procs[0];
+  var interactive = {
+    AXButton: 1, AXTextField: 1, AXTextArea: 1, AXLink: 1, AXMenuItem: 1,
+    AXCheckBox: 1, AXRadioButton: 1, AXPopUpButton: 1, AXSlider: 1,
+    AXComboBox: 1, AXMenuBarItem: 1
+  };
+  var out = [];
+  function walk(el, path, depth) {
+    if (out.length >= 250 || depth > 18) return;
+    try {
+      var role = el.role();
+      if (interactive[role]) {
+        var p = el.position();
+        var s = el.size();
+        var title = "";
+        try { title = String(el.title() || ""); } catch (e) {}
+        if (!title) { try { title = String(el.description() || ""); } catch (e2) {} }
+        var value = "";
+        try { var v = el.value(); if (v !== null && v !== undefined) value = String(v); } catch (e3) {}
+        out.push({
+          role: String(role), title: title, value: value, app: proc.name(),
+          x: (p && p[0] !== undefined) ? p[0] : 0,
+          y: (p && p[1] !== undefined) ? p[1] : 0,
+          width: (s && s[0] !== undefined) ? s[0] : 0,
+          height: (s && s[1] !== undefined) ? s[1] : 0,
+          path: path
+        });
+      }
+      var kids = [];
+      try { kids = el.uiElements(); } catch (e4) {}
+      for (var i = 0; i < kids.length; i++) {
+        walk(kids[i], path + "/" + kids[i].role() + "[" + i + "]", depth + 1);
+      }
+    } catch (e5) {}
+  }
+  try { walk(proc, proc.name(), 0); } catch (e6) {}
+  return JSON.stringify(out);
+}"#
+    .to_string()
+}
+
+/// JXA helper that performs an AX background action (press / set value) on
+/// the matching element of `app` without touching the pointer.
+fn jxa_background_action_script() -> String {
+    r#"function run(argv) {
+  var kind = String(argv[0] || "");
+  var appName = String(argv[1] || "");
+  var title = String(argv[2] || "");
+  var role = argv.length > 3 ? String(argv[3] || "") : "";
+  var value = argv.length > 4 ? String(argv[4] || "") : "";
+  var se = Application("System Events");
+  var procs = appName ? se.processes.whose({ name: appName })() : se.processes.whose({ frontmost: true })();
+  if (!procs.length) throw new Error("no such app: " + (appName || "frontmost"));
+  var proc = procs[0];
+  var found = null;
+  function walk(el, depth) {
+    if (found || depth > 18) return;
+    try {
+      var elRole = el.role();
+      var t = "";
+      try { t = String(el.title() || ""); } catch (e) {}
+      if (!t) { try { t = String(el.description() || ""); } catch (e2) {} }
+      if (t === title && (!role || elRole === role)) { found = el; return; }
+      var kids = [];
+      try { kids = el.uiElements(); } catch (e3) {}
+      for (var i = 0; i < kids.length && !found; i++) { walk(kids[i], depth + 1); }
+    } catch (e4) {}
+  }
+  walk(proc, 0);
+  if (!found) throw new Error("no element titled " + title + " in " + proc.name());
+  if (kind === "press") {
+    found.actions.whose({ name: "AXPress" })[0].perform();
+  } else if (kind === "set_value") {
+    found.value = value;
+  } else {
+    throw new Error("unknown background action: " + kind);
+  }
+  return "ok";
+}"#
+    .to_string()
+}
+
+/// Parses a JXA output string into an AX element list; empty/blank output is
+/// an empty tree, malformed JSON is a typed runtime error.
+fn parse_ax_elements(stdout: &str) -> Result<Vec<AxElement>> {
+    let text = stdout.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<AxElement>>(text)
+        .map_err(|error| runtime_err(format!("failed to parse AX tree JSON: {error}")))
+}
 
 /// Native macOS desktop runtime reusing `screencapture` / AppleScript.
 ///
@@ -333,6 +451,63 @@ impl DesktopRuntime for MacOsRuntime {
             probed: false,
         }
     }
+
+    async fn ax_tree(&self, app: &str) -> Result<Vec<AxElement>> {
+        let output = tokio::process::Command::new(OSASCRIPT)
+            .arg("-l")
+            .arg("JavaScript")
+            .arg("-e")
+            .arg(jxa_ax_tree_script())
+            .arg(app)
+            .output()
+            .await
+            .map_err(|error| runtime_err(format!("failed to run JXA AX tree helper: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(runtime_err(osascript_error(&stderr)));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_ax_elements(&stdout)
+    }
+
+    async fn execute_background(&self, action: &BackgroundAction) -> Result<()> {
+        let args: Vec<String> = match action {
+            BackgroundAction::AxInspect { .. } => {
+                return Err(ComputerError::InvalidInput(
+                    "ax_inspect is not a mutating background action".into(),
+                ));
+            }
+            BackgroundAction::AxPress { app, title, role } => vec![
+                "press".to_string(),
+                app.clone(),
+                title.clone(),
+                role.clone().unwrap_or_default(),
+            ],
+            BackgroundAction::AxSetValue { app, title, value } => vec![
+                "set_value".to_string(),
+                app.clone(),
+                title.clone(),
+                String::new(),
+                value.clone(),
+            ],
+        };
+        let output = tokio::process::Command::new(OSASCRIPT)
+            .arg("-l")
+            .arg("JavaScript")
+            .arg("-e")
+            .arg(jxa_background_action_script())
+            .args(&args)
+            .output()
+            .await
+            .map_err(|error| {
+                runtime_err(format!("failed to run JXA background helper: {error}"))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(runtime_err(osascript_error(&stderr)));
+        }
+        Ok(())
+    }
 }
 
 /// Failure message for a `screencapture` call that exited non-zero.
@@ -406,6 +581,8 @@ pub struct FakeDesktopRuntime {
     cursor: Mutex<(i32, i32)>,
     frame_seq: Mutex<u64>,
     fail_observe: Mutex<Option<String>>,
+    ax_elements: Mutex<Vec<AxElement>>,
+    background_actions: Mutex<Vec<BackgroundAction>>,
 }
 
 impl FakeDesktopRuntime {
@@ -417,7 +594,26 @@ impl FakeDesktopRuntime {
             cursor: Mutex::new((0, 0)),
             frame_seq: Mutex::new(0),
             fail_observe: Mutex::new(None),
+            ax_elements: Mutex::new(Vec::new()),
+            background_actions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Seeds the AX elements returned by [`DesktopRuntime::ax_tree`].
+    pub fn with_ax_elements(self, elements: Vec<AxElement>) -> Self {
+        *self
+            .ax_elements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = elements;
+        self
+    }
+
+    /// Every background AX action executed so far, in order.
+    pub fn background_actions(&self) -> Vec<BackgroundAction> {
+        self.background_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Sets the cursor position returned by observations.
@@ -522,6 +718,26 @@ impl DesktopRuntime for FakeDesktopRuntime {
             accessibility: true,
             probed: true,
         }
+    }
+
+    async fn ax_tree(&self, app: &str) -> Result<Vec<AxElement>> {
+        let elements = self
+            .ax_elements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Ok(elements
+            .into_iter()
+            .filter(|el| app.is_empty() || el.app == app)
+            .collect())
+    }
+
+    async fn execute_background(&self, action: &BackgroundAction) -> Result<()> {
+        self.background_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(action.clone());
+        Ok(())
     }
 }
 

@@ -444,6 +444,46 @@ final class ZfServerProcess {
         return response.hasPrefix("HTTP/1.1 200") || response.hasPrefix("HTTP/1.0 200")
     }
 
+    /// Raw-socket HTTP POST on loopback — used by the double-Esc kill switch
+    /// so the emergency stop never depends on proxy settings or Foundation.
+    static func postRaw(port: Int, path: String) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = in_port_t(port).bigEndian
+
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connectRC == 0 else { return }
+
+        let body = "{}"
+        let request = "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        let bytes = Array(request.utf8)
+        _ = bytes.withUnsafeBytes { raw in
+            send(fd, raw.baseAddress, bytes.count, 0)
+        }
+        var buffer = [UInt8](repeating: 0, count: 256)
+        _ = recv(fd, &buffer, buffer.count, 0)
+    }
+
+    /// Engages the kill switch through `POST /computer/kill` on the bound port.
+    static func engageKillSwitch(port: Int) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            postRaw(port: port, path: "/computer/kill")
+        }
+    }
+
     func stop() {
         guard let process else { return }
         self.process = nil
@@ -475,6 +515,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var booted = false
     private var voice: NativeVoiceController?
 
+    // MARK: Double-Esc global kill switch
+
+    private var globalKeyMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var lastEscAt: Date?
+    private let doubleEscWindow: TimeInterval = 0.45
+
+    private func installDoubleEscMonitor() {
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleKeyDown(event)
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleKeyDown(event)
+            return event
+        }
+    }
+
+    private func handleKeyDown(_ event: NSEvent) {
+        // Virtual key code 53 is Escape on every macOS keyboard layout.
+        guard event.keyCode == 53 else { return }
+        let now = Date()
+        if let last = lastEscAt, now.timeIntervalSince(last) <= doubleEscWindow {
+            lastEscAt = nil
+            ZfServerProcess.engageKillSwitch(port: server.port)
+        } else {
+            lastEscAt = now
+        }
+    }
+
+    private func removeDoubleEscMonitor() {
+        if let monitor = globalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalKeyMonitor = nil
+        }
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+    }
+
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -491,6 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        installDoubleEscMonitor()
 
         guard let resources = Bundle.main.resourceURL else {
             showStartupFailure("Bundle resources directory is missing.")
@@ -519,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        removeDoubleEscMonitor()
         voice?.stop()
         server.stop()
     }

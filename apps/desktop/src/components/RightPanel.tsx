@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import {
   Camera,
   FileText,
@@ -9,11 +9,44 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { api, type ApprovalItem, type ArtifactInfo, type ComputerStatus, type WorkspaceDiff } from '../api';
+import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerStatus, type WorkspaceDiff } from '../api';
 
 export type RightTab = 'changes' | 'approvals' | 'artifacts' | 'desktop';
 
 const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
+
+type BadgeTone = 'ok' | 'warn' | 'busy' | 'idle';
+
+function badgeStyle(tone: BadgeTone): CSSProperties {
+  const tones: Record<BadgeTone, { color: string; border: string; bg: string }> = {
+    ok: { color: 'var(--diff-add-text)', border: 'var(--diff-add-text)', bg: 'transparent' },
+    warn: { color: 'var(--diff-del-text)', border: 'var(--diff-del-text)', bg: 'transparent' },
+    busy: { color: 'var(--text-primary)', border: 'var(--border-color)', bg: 'var(--surface-active)' },
+    idle: { color: 'var(--text-muted)', border: 'var(--border-color)', bg: 'transparent' },
+  };
+  const t = tones[tone];
+  return {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    padding: '2px 7px',
+    borderRadius: 999,
+    border: `1px solid ${t.border}`,
+    background: t.bg,
+    color: t.color,
+    fontSize: 11,
+    fontWeight: 600,
+    whiteSpace: 'nowrap',
+  };
+}
+
+/** Whether the UI is running inside the native macOS WKWebView shell, where
+ * the global double-Esc kill-switch monitor is installed. */
+function whichIsMacShell(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Macintosh|Mac OS X/i.test(ua) && !/Electron/i.test(ua);
+}
 
 interface Props {
   activeTab: RightTab;
@@ -540,6 +573,9 @@ function ArtifactsTab({ onUnreadArtifacts }: { onUnreadArtifacts?: () => void })
 
 function DesktopTab() {
   const [status, setStatus] = useState<ComputerStatus | null>(null);
+  const [caps, setCaps] = useState<ComputerCapabilities | null>(null);
+  const [config, setConfig] = useState<ComputerConfig | null>(null);
+  const [endpointDraft, setEndpointDraft] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -550,7 +586,22 @@ function DesktopTab() {
     setLoading(true);
     setError(null);
     try {
-      setStatus(await api.computerStatus());
+      const nextStatus = await api.computerStatus();
+      setStatus(nextStatus);
+      // Capabilities and config live on the Computer Use 2.0 kernel; a server
+      // without it answers 404, so failures here are non-fatal.
+      const [capsRes, configRes] = await Promise.allSettled([
+        api.computerCapabilities(),
+        api.computerConfig(),
+      ]);
+      if (capsRes.status === 'fulfilled') setCaps(capsRes.value);
+      else setCaps(null);
+      if (configRes.status === 'fulfilled') {
+        setConfig(configRes.value);
+        setEndpointDraft((draft) => (draft === '' ? configRes.value.vla_endpoint : draft));
+      } else {
+        setConfig(null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -600,8 +651,35 @@ function DesktopTab() {
     }
   };
 
+  const patchConfig = async (patch: Partial<ComputerConfig>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setComputerConfig(patch);
+      setConfig(updated);
+      await loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const killed = Boolean(status?.killed);
   const enabled = Boolean(status?.enabled);
+  const mode: ComputerMode = config?.mode ?? 'auto';
+  const dryRun = Boolean(config?.dry_run);
+  const permissions = caps?.permissions;
+  const allPermsOk = Boolean(permissions?.screen_recording && permissions?.accessibility);
+  const leaseHolder = caps?.lease_holder ?? null;
+  const killSwitchActive = whichIsMacShell();
+
+  const modeOptions: Array<{ value: ComputerMode; label: string }> = [
+    { value: 'auto', label: 'Auto' },
+    { value: 'traditional', label: 'Traditional' },
+    { value: 'local_vla', label: 'Local VLA' },
+    { value: 'remote_vla', label: 'Remote VLA' },
+  ];
 
   return (
     <>
@@ -645,7 +723,131 @@ function DesktopTab() {
             <span style={{ color: 'var(--text-primary)' }}>{status.platform}</span>
           </div>
         )}
+        {caps && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ color: 'var(--text-secondary)' }}>Effective</span>
+            <span style={{ color: 'var(--text-primary)' }}>{caps.effective_mode}</span>
+          </div>
+        )}
       </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        <span
+          className="zf-badge"
+          title={permissions ? `Screen: ${permissions.screen_recording ? 'ok' : 'missing'} · Accessibility: ${permissions.accessibility ? 'ok' : 'missing'}` : 'Permissions unavailable'}
+          style={badgeStyle(allPermsOk ? 'ok' : 'warn')}
+        >
+          <ShieldCheck size={12} />
+          {permissions ? (allPermsOk ? 'Permissions OK' : 'Permissions Missing') : 'Permissions …'}
+        </span>
+        <span
+          className="zf-badge"
+          title={leaseHolder ? `Lease held by ${leaseHolder}` : 'No active desktop lease'}
+          style={badgeStyle(leaseHolder ? 'busy' : 'idle')}
+        >
+          {leaseHolder ? 'Lease Active' : 'Lease Free'}
+        </span>
+        {killSwitchActive && (
+          <span className="zf-badge" title="Press Esc twice within 450ms anywhere to stop desktop control" style={badgeStyle('ok')}>
+            Double-Esc Kill Switch Active
+          </span>
+        )}
+      </div>
+
+      {config && (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: '9px 10px',
+            borderRadius: 10,
+            border: '1px solid var(--border-color)',
+            background: 'var(--surface-bg)',
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ color: 'var(--text-secondary)' }}>Mode</span>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+              {modeOptions.map((opt) => {
+                const active = mode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void patchConfig({ mode: opt.value })}
+                    style={{
+                      padding: '4px 8px',
+                      borderRadius: 7,
+                      border: '1px solid var(--border-color)',
+                      fontSize: 11.5,
+                      fontWeight: active ? 600 : 500,
+                      background: active ? 'var(--surface-active)' : undefined,
+                      color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ color: 'var(--text-secondary)' }}>Dry-Run Mode</span>
+            <input
+              type="checkbox"
+              checked={dryRun}
+              disabled={busy}
+              onChange={(e) => void patchConfig({ dry_run: e.target.checked })}
+            />
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ color: 'var(--text-secondary)' }}>Remote Consent</span>
+            <input
+              type="checkbox"
+              checked={Boolean(config.remote_screenshot_consent)}
+              disabled={busy}
+              onChange={(e) => void patchConfig({ remote_screenshot_consent: e.target.checked })}
+            />
+          </label>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ color: 'var(--text-secondary)' }}>VLA Endpoint</span>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                type="text"
+                value={endpointDraft}
+                placeholder="http://127.0.0.1:8765"
+                disabled={busy}
+                onChange={(e) => setEndpointDraft(e.target.value)}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  padding: '5px 8px',
+                  borderRadius: 7,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--canvas-bg)',
+                  color: 'var(--text-primary)',
+                  fontSize: 12,
+                }}
+              />
+              <button
+                type="button"
+                className="zf-btn"
+                disabled={busy || endpointDraft === config.vla_endpoint}
+                onClick={() => void patchConfig({ vla_endpoint: endpointDraft })}
+                style={{ padding: '5px 9px', fontSize: 12 }}
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {error && <div style={{ fontSize: 12, color: 'var(--diff-del-text)', padding: '0 4px' }}>{error}</div>}
       {captureNote && !error && <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '0 4px' }}>{captureNote}</div>}

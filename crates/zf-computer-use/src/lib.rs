@@ -31,9 +31,9 @@ pub use router::{
 pub use runtime::{DesktopRuntime, FakeDesktopRuntime, MacOsRuntime, default_runtime, now_ms};
 pub use session::{CURSOR_HISTORY_CAPACITY, CursorHistory, SessionCoordinator, SessionLease};
 pub use types::{
-    ActionChunk, ActionReceipt, BackendCapabilities, CapabilityReport, ComputerAction,
-    ComputerError, ComputerMode, CursorSample, FrameObservation, PermissionStatus, Result,
-    SessionId, VlaActionStep, VlaHealthReport, VlaStatus,
+    ActionChunk, ActionReceipt, AxElement, BackendCapabilities, BackgroundAction, CapabilityReport,
+    ComputerAction, ComputerError, ComputerMode, CursorSample, FrameObservation, PermissionStatus,
+    Result, SessionId, VlaActionStep, VlaHealthReport, VlaStatus, is_sensitive_action,
 };
 pub use vla::{
     DEFAULT_TIMEOUT_MS, HttpVlaProvider, KillSwitch, MAX_STEPS_PER_CHUNK, STEP_INTERVAL_MS,

@@ -116,6 +116,75 @@ pub enum ComputerAction {
     Wait { ms: u64 },
 }
 
+/// One interactive element of a macOS app's Accessibility (AX) UI tree.
+///
+/// Enumerated through `osascript -l JavaScript` against System Events'
+/// Accessibility hierarchy, so it works with Accessibility permission alone
+/// (no Screen Recording) and its `path` can be addressed for background
+/// execution without moving the user's pointer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxElement {
+    /// AX role, e.g. `AXButton`, `AXTextField`, `AXLink`, `AXMenuItem`.
+    pub role: String,
+    /// Accessible title (AXTitle / AXDescription).
+    #[serde(default)]
+    pub title: String,
+    /// Current value (text fields, sliders, …), empty when none.
+    #[serde(default)]
+    pub value: String,
+    /// Target application name.
+    #[serde(default)]
+    pub app: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Addressable path from the application element, e.g. `window[0]/button[2]`.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// A macOS Accessibility action executed directly against a target app's UI
+/// element — in the background, without moving or repurposing the user's real
+/// mouse cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackgroundAction {
+    /// Dump the interactive AX elements of `app` (frontmost app when empty).
+    AxInspect { app: String },
+    /// Activate the element `title` (optionally narrowed to `role`) in `app`
+    /// via AXPress.
+    AxPress {
+        app: String,
+        title: String,
+        #[serde(default)]
+        role: Option<String>,
+    },
+    /// Set the value of the element `title` in `app` via AXValue.
+    AxSetValue {
+        app: String,
+        title: String,
+        value: String,
+    },
+}
+
+impl BackgroundAction {
+    /// Dirty-fragment for the action's human-readable signature, or `None`
+    /// when it cannot trip the sensitive-action detector.
+    fn signature(&self) -> String {
+        match self {
+            BackgroundAction::AxInspect { app } => format!("ax_inspect {app}"),
+            BackgroundAction::AxPress { app, title, role } => format!(
+                "ax_press {app} {title} {}",
+                role.as_deref().unwrap_or_default()
+            ),
+            BackgroundAction::AxSetValue { app, title, value } => {
+                format!("ax_set_value {app} {title} {value}")
+            }
+        }
+    }
+}
+
 /// Outcome of one executed [`ComputerAction`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionReceipt {
@@ -289,6 +358,8 @@ pub struct CapabilityReport {
     pub vla_health: Option<VlaHealthReport>,
     /// Configured latency budget for VLA inference, in milliseconds.
     pub max_vla_rtt_ms: u64,
+    /// Whether actions are previewed instead of executed.
+    pub dry_run: bool,
 }
 
 impl CapabilityReport {
@@ -306,6 +377,7 @@ impl CapabilityReport {
             vla_endpoint: None,
             vla_health: None,
             max_vla_rtt_ms: 1500,
+            dry_run: false,
         }
     }
 }
@@ -348,6 +420,8 @@ pub enum ComputerError {
     StaleChunk(String),
     #[error("remote VLA requires explicit screenshot consent")]
     ConsentRequired,
+    #[error("sensitive action `{marker}` requires explicit confirmation (confirmed: true)")]
+    ConfirmationRequired { marker: String },
     #[error("invalid input: {0}")]
     InvalidInput(String),
 }
@@ -363,6 +437,7 @@ impl ComputerError {
             ComputerError::Vla(_) => "vla_error",
             ComputerError::StaleChunk(_) => "stale_chunk",
             ComputerError::ConsentRequired => "consent_required",
+            ComputerError::ConfirmationRequired { .. } => "confirmation_required",
             ComputerError::InvalidInput(_) => "invalid_input",
         }
     }
@@ -374,4 +449,74 @@ pub type Result<T> = std::result::Result<T, ComputerError>;
 /// Convenience constructor for a runtime error.
 pub fn runtime_err(message: impl Into<String>) -> ComputerError {
     ComputerError::Runtime(message.into())
+}
+
+/// Lowercase markers that flag a destructive or high-risk action. Matched as
+/// substrings, so `Delete Message`, `CHECKOUT now`, `rm -rf build` all trip.
+const SENSITIVE_MARKERS: &[&str] = &[
+    "delete",
+    "remove",
+    "erase",
+    "pay",
+    "purchase",
+    "checkout",
+    "send money",
+    "cmd+backspace",
+    "command+backspace",
+    "rm -rf",
+];
+
+/// Whether `haystack` contains a sensitive marker; returns the marker so
+/// callers can surface exactly what tripped the guard.
+fn first_sensitive_marker(haystack: &str) -> Option<&'static str> {
+    let lower = haystack.to_ascii_lowercase();
+    SENSITIVE_MARKERS
+        .iter()
+        .find(|marker| lower.contains(**marker))
+        .copied()
+}
+
+/// Dirty-fragment of a [`ComputerAction`] for the sensitive-action detector:
+/// key names joined by `+` (`[cmd, backspace]` → `cmd+backspace`) and typed
+/// text verbatim; pointer coordinates/waits carry no semantic target.
+fn computer_action_signature(action: &ComputerAction) -> String {
+    match action {
+        ComputerAction::TypeText { text } => text.clone(),
+        ComputerAction::KeyCombo { keys } => keys.join("+"),
+        ComputerAction::Move { .. }
+        | ComputerAction::Click { .. }
+        | ComputerAction::DoubleClick { .. }
+        | ComputerAction::RightClick { .. }
+        | ComputerAction::MouseDown { .. }
+        | ComputerAction::MouseUp { .. }
+        | ComputerAction::Drag { .. }
+        | ComputerAction::Scroll { .. }
+        | ComputerAction::Wait { .. } => String::new(),
+    }
+}
+
+/// Detects destructive or high-risk desktop actions: a free-form `intent`
+/// (e.g. a VLA task instruction or AX element title), a discrete action
+/// (typed text or key combo) and/or a background AX action. Returns the
+/// marker that tripped, so the caller can require explicit operator
+/// confirmation.
+pub fn is_sensitive_action(
+    intent: &str,
+    action: Option<&ComputerAction>,
+    background: Option<&BackgroundAction>,
+) -> Option<String> {
+    if let Some(marker) = first_sensitive_marker(intent) {
+        return Some(marker.to_string());
+    }
+    if let Some(action) = action
+        && let Some(marker) = first_sensitive_marker(&computer_action_signature(action))
+    {
+        return Some(marker.to_string());
+    }
+    if let Some(background) = background
+        && let Some(marker) = first_sensitive_marker(&background.signature())
+    {
+        return Some(marker.to_string());
+    }
+    None
 }
