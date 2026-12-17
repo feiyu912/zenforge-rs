@@ -9,12 +9,15 @@ import {
   WebSocketMux,
   type ApprovalItem,
   type HistoryEvent,
+  type ImageInput,
   type LiveRunState,
   type ModelConfig,
   type ParsedBotDraft,
   type RunSummary,
   type RuntimeConfig,
+  type SkillInfo,
   type ThemeId,
+  type TurnImageMeta,
   type WsMuxFrame,
 } from './api';
 import Sidebar, { type NavSection } from './components/Sidebar';
@@ -94,6 +97,9 @@ export function App() {
   const [rightWidth, setRightWidth] = useState(340);
   const [rightTab, setRightTab] = useState<RightTab>('changes');
   const [inspectedAgent, setInspectedAgent] = useState<InspectedAgent | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [detectedPreviewUrls, setDetectedPreviewUrls] = useState<string[]>([]);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [dragging, setDragging] = useState<'left' | 'right' | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
@@ -113,6 +119,21 @@ export function App() {
   const [botDraft, setBotDraft] = useState<ParsedBotDraft | null>(null);
   const [selectBotId, setSelectBotId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .skills()
+      .then((res) => {
+        if (!cancelled) setSkills(res.skills ?? []);
+      })
+      .catch(() => {
+        /* skills are optional */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
@@ -423,6 +444,13 @@ export function App() {
     setRightOpen(true);
   }, []);
 
+  const handleOpenPreview = useCallback((url: string) => {
+    setPreviewUrl(url);
+    setDetectedPreviewUrls((prev) => (prev.includes(url) ? prev : [url, ...prev].slice(0, 12)));
+    setRightTab('preview');
+    setRightOpen(true);
+  }, []);
+
   const handleSaveAsBot = useCallback(async () => {
     const runId = activeRunIdRef.current;
     if (!runId || savingAsBot) return;
@@ -442,9 +470,9 @@ export function App() {
   }, [savingAsBot]);
 
   const handleSubmit = useCallback(
-    async (prompt: string) => {
+    async (prompt: string, images?: ImageInput[], optimisticImages?: TurnImageMeta[]) => {
       const trimmed = prompt.trim();
-      if (!trimmed) return;
+      if (!trimmed && (!images || images.length === 0)) return;
       setSection('chat');
 
       const currentId = activeRunIdRef.current;
@@ -469,7 +497,7 @@ export function App() {
         if (currentId) {
           setHistory((prev) => {
             const nextTurns = prev?.turns
-              ? [...prev.turns, { user: trimmed, steps: [], answer: '' }]
+              ? [...prev.turns, { user: trimmed, steps: [], answer: '', images: optimisticImages }]
               : undefined;
             return {
               seq: prev?.seq ?? afterSeq ?? 0,
@@ -485,12 +513,12 @@ export function App() {
               context: prev?.context,
             };
           });
-          await api.continueRun(currentId, trimmed);
+          await api.continueRun(currentId, trimmed, images);
           setStreamingRunId(currentId);
           wsRef.current?.subscribeRun(currentId, afterSeq);
           void refreshRuns();
         } else {
-          const res = await api.createRun(trimmed);
+          const res = await api.createRun(trimmed, images);
           const newId = res.run_id;
           activeRunIdRef.current = newId;
           setActiveRunId(newId);
@@ -501,7 +529,7 @@ export function App() {
             turn_count: 1,
             workspace: activeWorkspace || null,
             messages: [{ role: 'user', content: trimmed }],
-            turns: [{ user: trimmed, steps: [], answer: '' }],
+            turns: [{ user: trimmed, steps: [], answer: '', images: optimisticImages }],
           });
           setLiveState({ ...emptyLiveState(newId), runId: newId, isStreaming: true, isThinking: true, tokensPerSec: null });
           setStreamingRunId(newId);
@@ -785,7 +813,9 @@ export function App() {
           liveState={liveState}
           lastTokensPerSec={lastTokensPerSec}
           isStreaming={isStreaming}
-          onSubmit={(prompt) => void handleSubmit(prompt)}
+          onSubmit={(prompt, images, optimisticImages) =>
+            void handleSubmit(prompt, images, optimisticImages)
+          }
           onStop={handleStop}
           onHistoryUpdated={handleHistoryUpdated}
           onNewConversation={handleNewConversation}
@@ -806,6 +836,8 @@ export function App() {
           onInspectDesktop={handleInspectDesktop}
           onSaveAsBot={() => void handleSaveAsBot()}
           savingAsBot={savingAsBot}
+          onOpenPreview={handleOpenPreview}
+          skills={skills}
         />
       )}
 
@@ -867,6 +899,9 @@ export function App() {
               onClose={() => setRightOpen(false)}
               activeRunId={activeRunId}
               inspectedAgent={inspectedAgent}
+              previewUrl={previewUrl}
+              onPreviewUrlChange={setPreviewUrl}
+              detectedPreviewUrls={detectedPreviewUrls}
             />
           </aside>
         </>

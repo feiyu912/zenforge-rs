@@ -25,10 +25,25 @@ export interface HistoryToolStep {
   preamble?: string | null;
 }
 
+export interface ImageInput {
+  artifact_id?: string;
+  data_base64?: string;
+  media_type?: string;
+  filename?: string;
+}
+
+export interface TurnImageMeta {
+  artifact_id?: string;
+  url?: string;
+  media_type?: string;
+  filename?: string;
+}
+
 export interface HistoryTurn {
   user: string;
   thinking?: string | null;
   steps: HistoryToolStep[];
+  images?: TurnImageMeta[];
   answer: string;
 }
 
@@ -605,7 +620,11 @@ const post = <T>(path: string, body: unknown = {}) => request<T>('POST', path, b
 export const api = {
   health: () => get<{ ok: boolean }>('/health'),
   runs: () => get<{ runs: RunSummary[] }>('/runs'),
-  createRun: (prompt: string) => post<{ run_id: string; content?: string; job_id?: string }>('/runs', { prompt }),
+  createRun: (prompt: string, images?: ImageInput[]) =>
+    post<{ run_id: string; content?: string; job_id?: string }>(
+      '/runs',
+      images && images.length > 0 ? { prompt, images } : { prompt },
+    ),
   runHistory: (id: string) => get<HistoryEvent>(`/runs/${encodeURIComponent(id)}/history`),
   runSubagents: (id: string) =>
     get<{ subagents: SubagentRunSummary[] }>(`/runs/${encodeURIComponent(id)}/subagents`),
@@ -615,8 +634,11 @@ export const api = {
     runId: string,
     body: { name?: string; schedule_spec?: string; create?: boolean } = { create: false },
   ) => post<SaveAsBotResponse>(`/runs/${encodeURIComponent(runId)}/save-as-bot`, body),
-  continueRun: (id: string, prompt: string) =>
-    post<{ run_id: string; content?: string }>(`/runs/${encodeURIComponent(id)}/messages`, { prompt }),
+  continueRun: (id: string, prompt: string, images?: ImageInput[]) =>
+    post<{ run_id: string; content?: string }>(
+      `/runs/${encodeURIComponent(id)}/messages`,
+      images && images.length > 0 ? { prompt, images } : { prompt },
+    ),
   cancelRun: (id: string) => post<{ ok: boolean }>(`/runs/${encodeURIComponent(id)}/cancel`),
   approvals: () => get<{ approvals: ApprovalItem[] }>('/approvals'),
   resolveApproval: (id: string, decision: 'approved' | 'approved_for_session' | 'denied' = 'approved') =>
@@ -645,10 +667,10 @@ export const api = {
     ),
   botThread: (id: string) =>
     get<BotThreadResponse>(`/bots/${encodeURIComponent(id)}/thread`),
-  sendBotMessage: (id: string, message: string) =>
+  sendBotMessage: (id: string, message: string, images?: ImageInput[]) =>
     post<{ accepted: boolean; run_id: string; activity_id: string }>(
       `/bots/${encodeURIComponent(id)}/message`,
-      { message },
+      images && images.length > 0 ? { message, images } : { message },
     ),
   markBotRead: (id: string) =>
     post<{ ok: boolean }>(`/bots/${encodeURIComponent(id)}/read`),
@@ -681,6 +703,18 @@ export const api = {
   }) => post<TeamInfo>('/teams/run', payload),
   artifacts: (runId?: string) =>
     get<{ artifacts: ArtifactInfo[] }>(runId ? `/artifacts?run_id=${encodeURIComponent(runId)}` : '/artifacts'),
+  uploadArtifact: (body: {
+    content_base64: string;
+    content_type: string;
+    filename?: string;
+    run_id?: string;
+  }) =>
+    post<ArtifactInfo>('/artifacts', {
+      content_base64: body.content_base64,
+      mime_type: body.content_type,
+      filename: body.filename ?? 'image',
+      ...(body.run_id ? { run_id: body.run_id } : {}),
+    }),
   computerStatus: () => get<ComputerStatus>('/computer/status'),
   computerScreenshot: () =>
     post<{ ok: boolean; artifact_id?: string; url?: string }>('/computer/screenshot'),

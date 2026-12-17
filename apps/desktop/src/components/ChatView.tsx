@@ -3,6 +3,7 @@ import {
   ArrowDown,
   Bot as BotIcon,
   Brain,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -20,9 +21,23 @@ import {
   Wrench,
   X,
   Zap,
+  Globe,
 } from 'lucide-react';
 import { Markdown } from './Markdown';
 import { VoiceButton } from './VoiceButton';
+import {
+  ImageAttachmentStrip,
+  ImageLightbox,
+  ImageThumbRow,
+  dragHasImages,
+  fileToImageAttachment,
+  imageFilesFromClipboard,
+  imageFilesFromDrop,
+  pendingToInput,
+  type PendingImage,
+} from './ImageAttachmentStrip';
+import { SlashCommandMenu, filterSlashItems, type SlashMenuItem } from './SlashCommandMenu';
+import { extractLocalPreviewUrls } from './PreviewPane';
 import { displayHandle, liveStatusLabel, liveStatusOf } from './botUtils';
 import {
   api,
@@ -33,10 +48,13 @@ import {
   type HistoryEvent,
   type HistoryToolStep,
   type HistoryTurn,
+  type ImageInput,
   type LiveRunState,
   type ModelConfig,
   type ModelProfile,
   type RunSummary,
+  type SkillInfo,
+  type TurnImageMeta,
   type WorkItem,
 } from '../api';
 
@@ -59,7 +77,7 @@ interface Props {
   liveState: LiveRunState;
   lastTokensPerSec?: number | null;
   isStreaming: boolean;
-  onSubmit: (prompt: string) => void;
+  onSubmit: (prompt: string, images?: ImageInput[], optimisticImages?: TurnImageMeta[]) => void;
   onStop: () => void;
   onHistoryUpdated?: (history: HistoryEvent) => void;
   onNewConversation: () => void;
@@ -84,20 +102,14 @@ interface Props {
   /** Called when the user asks to turn the active run into a bot routine. */
   onSaveAsBot?: () => void;
   savingAsBot?: boolean;
+  /** Opens the Right Panel's Preview tab at a detected local URL. */
+  onOpenPreview?: (url: string) => void;
+  /** Installed skills surfaced as `/<name>` slash commands. */
+  skills?: SkillInfo[];
 }
 
 const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const SANDBOX_MODES: SandboxMode[] = ['default', 'read-only', 'workspace-write', 'full-access'];
-
-const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
-  { cmd: '/new', desc: 'Start a new conversation' },
-  { cmd: '/compact', desc: 'Compress the context window' },
-  { cmd: '/web', desc: 'Enable web search for this prompt' },
-  { cmd: '/team', desc: 'Run with a multi-agent team' },
-  { cmd: '/desktop', desc: 'Use macOS computer-use tools' },
-  { cmd: '/settings', desc: 'Open settings' },
-  { cmd: '/clear', desc: 'Clear the input' },
-];
 
 const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
 
@@ -1000,15 +1012,18 @@ function ToolCard({
   item,
   onInspectAgent,
   onInspectDesktop,
+  onOpenPreview,
 }: {
   item: WorkItem;
   onInspectAgent?: (info: InspectAgentInfo) => void;
   onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const output = item.output ?? '';
   const hasDiff = isDiffText(output);
   const kind = toolCardKind(item.name);
+  const previewUrls = useMemo(() => extractLocalPreviewUrls(toolOutputText(item)), [item.name, item.args, item.output]);
   const desktop = isDesktopTool(item.name);
   const argsText = useMemo(() => {
     if (item.args === undefined || item.args === null) return '';
@@ -1095,8 +1110,61 @@ function ToolCard({
           )}
         </div>
       )}
+      {previewUrls.length > 0 && (
+        <div style={{ padding: '0 10px 8px' }}>
+          <PreviewPill urls={previewUrls} onOpenPreview={onOpenPreview} />
+        </div>
+      )}
     </div>
   );
+}
+
+/** Inline pill that opens a detected local dev-server URL in the right Preview tab. */
+function PreviewPill({
+  urls,
+  onOpenPreview,
+}: {
+  urls: string[];
+  onOpenPreview?: (url: string) => void;
+}) {
+  if (!onOpenPreview || urls.length === 0) return null;
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+      {urls.map((url) => (
+        <button
+          key={url}
+          type="button"
+          onClick={() => onOpenPreview(url)}
+          title={`Open preview: ${url}`}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '4px 10px',
+            borderRadius: 999,
+            border: '1px solid var(--border-color)',
+            background: 'var(--accent-soft)',
+            color: 'var(--accent)',
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          <Globe size={12} />
+          Preview {url.replace(/^https?:\/\//, '').replace(/\/$/, '')}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Text of a tool call's args+output that may mention a local server URL. */
+function toolOutputText(item: { name: string; args?: unknown; output?: string | null }): string {
+  const lower = item.name.toLowerCase();
+  const isShell =
+    lower.includes('shell') || lower.includes('bash') || lower.includes('exec') || lower.includes('command');
+  if (!isShell) return '';
+  return `${typeof item.args === 'string' ? item.args : JSON.stringify(item.args ?? '')} ${item.output ?? ''}`;
 }
 
 function toolCardKind(name: string): 'task' | 'team' | 'plain' {
@@ -1171,10 +1239,12 @@ function HistoryStepCard({
   step,
   onInspectAgent,
   onInspectDesktop,
+  onOpenPreview,
 }: {
   step: HistoryToolStep;
   onInspectAgent?: (info: InspectAgentInfo) => void;
   onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const output = step.output ?? '';
@@ -1182,6 +1252,10 @@ function HistoryStepCard({
   const kind = toolCardKind(step.name);
   const desktop = isDesktopTool(step.name);
   const status: NormalizedStatus = step.is_error ? 'error' : 'done';
+  const previewUrls = useMemo(
+    () => extractLocalPreviewUrls(toolOutputText({ name: step.name, args: step.args, output: step.output })),
+    [step.name, step.args, step.output],
+  );
   const argsText = useMemo(() => {
     if (step.args === undefined || step.args === null) return '';
     if (typeof step.args === 'string') return step.args;
@@ -1288,6 +1362,11 @@ function HistoryStepCard({
           )}
         </div>
       )}
+      {previewUrls.length > 0 && (
+        <div style={{ padding: '0 10px 8px' }}>
+          <PreviewPill urls={previewUrls} onOpenPreview={onOpenPreview} />
+        </div>
+      )}
     </div>
   );
 }
@@ -1296,12 +1375,15 @@ function StreamingBody({
   liveState,
   onInspectAgent,
   onInspectDesktop,
+  onOpenPreview,
 }: {
   liveState: LiveRunState;
   onInspectAgent?: (info: InspectAgentInfo) => void;
   onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
 }) {
   const liveText = liveState.streamingText;
+  const livePreviewUrls = useMemo(() => extractLocalPreviewUrls(liveText), [liveText]);
   return (
     <>
       {liveState.thinking && <ThinkingBlock text={liveState.thinking} active={liveState.isThinking} />}
@@ -1313,11 +1395,15 @@ function StreamingBody({
               item={item}
               onInspectAgent={onInspectAgent}
               onInspectDesktop={onInspectDesktop}
+              onOpenPreview={onOpenPreview}
             />
           ))}
         </div>
       )}
       {liveText && <Markdown content={liveText} />}
+      {livePreviewUrls.length > 0 && (
+        <PreviewPill urls={livePreviewUrls} onOpenPreview={onOpenPreview} />
+      )}
       {liveState.isThinking && !liveText && !liveState.thinking && (
         <div className="zf-thinking">
           <span className="zf-thinking-dot" />
@@ -1334,14 +1420,17 @@ function HistoryTurnBlock({
   streaming,
   onInspectAgent,
   onInspectDesktop,
+  onOpenPreview,
 }: {
   turn: HistoryTurn;
   liveState: LiveRunState;
   streaming: boolean;
   onInspectAgent?: (info: InspectAgentInfo) => void;
   onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
 }) {
   const steps = turn.steps ?? [];
+  const answerPreviewUrls = useMemo(() => extractLocalPreviewUrls(turn.answer ?? ''), [turn.answer]);
   const hasLive =
     streaming &&
     (liveState.isThinking ||
@@ -1371,6 +1460,7 @@ function HistoryTurnBlock({
                 step={step}
                 onInspectAgent={onInspectAgent}
                 onInspectDesktop={onInspectDesktop}
+                onOpenPreview={onOpenPreview}
               />
             ))}
           </div>
@@ -1380,9 +1470,13 @@ function HistoryTurnBlock({
             liveState={liveState}
             onInspectAgent={onInspectAgent}
             onInspectDesktop={onInspectDesktop}
+            onOpenPreview={onOpenPreview}
           />
         )}
         {turn.answer && <Markdown content={turn.answer} />}
+        {answerPreviewUrls.length > 0 && (
+          <PreviewPill urls={answerPreviewUrls} onOpenPreview={onOpenPreview} />
+        )}
       </div>
     </div>
   );
@@ -1418,13 +1512,16 @@ function Transcript({
   isStreaming,
   onInspectAgent,
   onInspectDesktop,
+  onOpenPreview,
 }: {
   history: HistoryEvent | null;
   liveState: LiveRunState;
   isStreaming: boolean;
   onInspectAgent?: (info: InspectAgentInfo) => void;
   onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
 }) {
+  const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
   const streaming = isStreaming || liveState.isStreaming;
   const errorText = liveState.error && !streaming ? liveState.error : null;
   const historyError = history?.error && !streaming ? history.error : null;
@@ -1468,6 +1565,14 @@ function Transcript({
                     overflowWrap: 'anywhere',
                   }}
                 >
+                  {turn.images && turn.images.length > 0 && (
+                    <ImageThumbRow
+                      images={turn.images
+                        .filter((img) => Boolean(img.url))
+                        .map((img) => ({ src: img.url as string, alt: img.filename }))}
+                      onOpen={(src, alt) => setLightbox({ src, alt })}
+                    />
+                  )}
                   {turn.user}
                 </div>
               </div>
@@ -1477,6 +1582,7 @@ function Transcript({
                 streaming={isActiveTurn}
                 onInspectAgent={onInspectAgent}
                 onInspectDesktop={onInspectDesktop}
+                onOpenPreview={onOpenPreview}
               />
               {isActiveTurn && errorText && (
                 <div style={{ fontSize: 12.5, color: 'var(--diff-del-text)' }}>{errorText}</div>
@@ -1493,23 +1599,33 @@ function Transcript({
                 liveState={liveState}
                 onInspectAgent={onInspectAgent}
                 onInspectDesktop={onInspectDesktop}
+                onOpenPreview={onOpenPreview}
               />
             </div>
           </div>
         )}
         {bannerError && <RunErrorBanner message={bannerError} />}
+        {lightbox && (
+          <ImageLightbox src={lightbox.src} alt={lightbox.alt} onClose={() => setLightbox(null)} />
+        )}
       </>
     );
   }
 
   return (
-    <LegacyTranscript
-      history={history}
-      liveState={liveState}
-      isStreaming={isStreaming}
-      onInspectAgent={onInspectAgent}
-      onInspectDesktop={onInspectDesktop}
-    />
+    <>
+      <LegacyTranscript
+        history={history}
+        liveState={liveState}
+        isStreaming={isStreaming}
+        onInspectAgent={onInspectAgent}
+        onInspectDesktop={onInspectDesktop}
+        onOpenPreview={onOpenPreview}
+      />
+      {lightbox && (
+        <ImageLightbox src={lightbox.src} alt={lightbox.alt} onClose={() => setLightbox(null)} />
+      )}
+    </>
   );
 }
 
@@ -1519,12 +1635,14 @@ function LegacyTranscript({
   isStreaming,
   onInspectAgent,
   onInspectDesktop,
+  onOpenPreview,
 }: {
   history: HistoryEvent | null;
   liveState: LiveRunState;
   isStreaming: boolean;
   onInspectAgent?: (info: InspectAgentInfo) => void;
   onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
 }) {
   const messages = history?.messages ?? [];
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -1585,6 +1703,7 @@ function LegacyTranscript({
                       item={item}
                       onInspectAgent={onInspectAgent}
                       onInspectDesktop={onInspectDesktop}
+                      onOpenPreview={onOpenPreview}
                     />
                   ))}
                 </div>
@@ -1611,6 +1730,7 @@ function LegacyTranscript({
                     item={item}
                     onInspectAgent={onInspectAgent}
                     onInspectDesktop={onInspectDesktop}
+                    onOpenPreview={onOpenPreview}
                   />
                 ))}
               </div>
@@ -1652,6 +1772,13 @@ function PillComposer({
   activeRunId,
   onCompacted,
   bots,
+  pendingImages,
+  onAddImages,
+  onRemoveImage,
+  onCompactNow,
+  onPickSlashCommand,
+  skills,
+  taRef,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -1671,24 +1798,34 @@ function PillComposer({
   activeRunId: string | null;
   onCompacted: (history: HistoryEvent | null) => void;
   bots: BotInfo[];
+  pendingImages: PendingImage[];
+  onAddImages: (files: File[]) => void;
+  onRemoveImage: (id: string) => void;
+  onCompactNow: () => void;
+  onPickSlashCommand: (item: SlashMenuItem, rest: string) => void;
+  skills: SkillInfo[];
+  taRef: React.RefObject<HTMLTextAreaElement | null>;
 }) {
-  const taRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const sandboxRef = useRef<HTMLDivElement>(null);
   const [modelOpen, setModelOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
   const [sandboxOpen, setSandboxOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionStart, setMentionStart] = useState(-1);
   const [mentionIndex, setMentionIndex] = useState(0);
 
-  const showSlash = slashOpen && value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
+  const showSlash = slashOpen && !slashDismissed && value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
   const slashQuery = showSlash ? value.slice(1).toLowerCase() : '';
-  const filteredCommands = showSlash
-    ? SLASH_COMMANDS.filter((c) => c.cmd.slice(1).startsWith(slashQuery))
-    : [];
+  const slashItems = useMemo(
+    () => (showSlash ? filterSlashItems(slashQuery, skills) : []),
+    [showSlash, slashQuery, skills],
+  );
 
   const matchingBots = useMemo(() => {
     if (mentionQuery === null) return [];
@@ -1804,26 +1941,27 @@ function PillComposer({
         return;
       }
     }
-    if (showSlash && filteredCommands.length > 0) {
+    if (showSlash && slashItems.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSlashIndex((i) => (i + 1) % filteredCommands.length);
+        setSlashIndex((i) => (i + 1) % slashItems.length);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSlashIndex((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
+        setSlashIndex((i) => (i - 1 + slashItems.length) % slashItems.length);
         return;
       }
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
         e.preventDefault();
-        const picked = filteredCommands[Math.min(slashIndex, filteredCommands.length - 1)];
-        onChange(`${picked.cmd} `);
-        setSlashOpen(false);
+        const picked = slashItems[Math.min(slashIndex, slashItems.length - 1)];
+        if (picked) onPickSlashCommand(picked, '');
+        setSlashDismissed(true);
         return;
       }
       if (e.key === 'Escape') {
-        setSlashOpen(false);
+        e.preventDefault();
+        setSlashDismissed(true);
         return;
       }
     }
@@ -1837,51 +1975,18 @@ function PillComposer({
     <div className="zf-composer-wrap">
       <div style={{ maxWidth: 820, margin: '0 auto' }}>
         <div style={{ position: 'relative' }}>
-          {showSlash && filteredCommands.length > 0 && (
-            <div
-              style={{
-                position: 'absolute',
-                zIndex: 50,
-                left: 12,
-                bottom: 'calc(100% + 8px)',
-                minWidth: 260,
-                background: 'var(--canvas-bg)',
-                border: '1px solid var(--border-color)',
-                borderRadius: 12,
-                boxShadow: 'var(--shadow-pop)',
-                padding: 6,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 2,
+          {showSlash && (
+            <SlashCommandMenu
+              items={slashItems}
+              activeIndex={Math.min(slashIndex, Math.max(0, slashItems.length - 1))}
+              onHover={setSlashIndex}
+              onPick={(item) => {
+                const rest = value.trim().startsWith(item.name) ? value.trim().slice(item.name.length).trim() : '';
+                onPickSlashCommand(item, rest);
+                setSlashDismissed(true);
               }}
-            >
-              {filteredCommands.map((c, i) => (
-                <button
-                  key={c.cmd}
-                  type="button"
-                  onMouseEnter={() => setSlashIndex(i)}
-                  onClick={() => {
-                    onChange(`${c.cmd} `);
-                    setSlashOpen(false);
-                    taRef.current?.focus();
-                  }}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 14,
-                    textAlign: 'left',
-                    padding: '6px 9px',
-                    borderRadius: 8,
-                    background: i === slashIndex ? 'var(--surface-active)' : undefined,
-                    fontSize: 12.5,
-                  }}
-                >
-                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{c.cmd}</span>
-                  <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{c.desc}</span>
-                </button>
-              ))}
-            </div>
+              emptyHint={`No commands matching "${value}"`}
+            />
           )}
 
           {showMention && (
@@ -1961,15 +2066,58 @@ function PillComposer({
             </div>
           )}
 
-          <div className="zf-composer" style={{ flexDirection: 'column', alignItems: 'stretch', borderRadius: 22, padding: '10px 12px 8px' }}>
+          <div
+            className="zf-composer"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              borderRadius: 22,
+              padding: '10px 12px 8px',
+              outline: dragOver ? '2px dashed var(--accent)' : undefined,
+              outlineOffset: dragOver ? 2 : undefined,
+              transition: 'outline-color 120ms ease',
+            }}
+            onDragOver={(e) => {
+              if (!dragHasImages(e)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setDragOver(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              setDragOver(false);
+            }}
+            onDrop={(e) => {
+              if (!dragHasImages(e)) return;
+              e.preventDefault();
+              setDragOver(false);
+              const files = imageFilesFromDrop(e.dataTransfer);
+              if (files.length > 0) onAddImages(files);
+            }}
+          >
+            {dragOver && (
+              <div
+                style={{
+                  padding: '4px 4px 8px',
+                  fontSize: 12,
+                  fontWeight: 550,
+                  color: 'var(--accent)',
+                  textAlign: 'center',
+                }}
+              >
+                Drop images to attach
+              </div>
+            )}
+            <ImageAttachmentStrip images={pendingImages} onRemove={onRemoveImage} />
             <textarea
               ref={taRef}
               value={value}
               rows={1}
-              placeholder="Ask ZenForge to build, code, or explain anything…"
+              placeholder="Ask ZenForge to build, code, or explain anything… (/ for commands)"
               onChange={(e) => {
                 const next = e.target.value;
                 onChange(next);
+                setSlashDismissed(false);
                 if (next.startsWith('/') && !next.includes(' ')) {
                   setSlashOpen(true);
                   setSlashIndex(0);
@@ -1977,6 +2125,13 @@ function PillComposer({
                   setSlashOpen(false);
                 }
                 syncMention(next, e.target.selectionStart ?? next.length);
+              }}
+              onPaste={(e) => {
+                const files = imageFilesFromClipboard(e.clipboardData);
+                if (files.length > 0) {
+                  e.preventDefault();
+                  onAddImages(files);
+                }
               }}
               onKeyDown={handleKeyDown}
             />
@@ -2337,6 +2492,28 @@ function PillComposer({
 
               <div style={{ flex: 1 }} />
 
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/*"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  if (files.length > 0) onAddImages(files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                className="zf-icon-btn"
+                onClick={() => fileRef.current?.click()}
+                title="Attach image"
+                aria-label="Attach image"
+              >
+                <Camera size={15} />
+              </button>
+
               <VoiceButton
                 onPartial={(text) => {
                   const clean = text.trim();
@@ -2359,7 +2536,7 @@ function PillComposer({
                   type="button"
                   className="zf-send-btn"
                   onClick={onSubmit}
-                  disabled={!value.trim()}
+                  disabled={!value.trim() && pendingImages.length === 0}
                   title="Send"
                   aria-label="Send"
                 >
@@ -2432,9 +2609,14 @@ export function ChatView(props: Props) {
     onInspectDesktop,
     onSaveAsBot,
     savingAsBot,
+    onOpenPreview,
+    skills,
   } = props;
+  const effectiveRunId = activeRunId;
 
   const [input, setInput] = useState('');
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
@@ -2516,11 +2698,65 @@ export function ChatView(props: Props) {
     if (nextHistory) onHistoryUpdated?.(nextHistory);
   };
 
-  const submit = () => {
-    const raw = input.trim();
-    if (!raw || isStreaming) return;
+  const compactNow = () => {
+    setInput('');
+    if (!effectiveRunId) return;
+    void api
+      .compactRun(effectiveRunId)
+      .then(async (result) => {
+        if (!result.compacted) return;
+        const nextHistory = await api.runHistory(effectiveRunId).catch(() => null);
+        if (nextHistory) onHistoryUpdated?.(nextHistory);
+      })
+      .catch(() => {});
+  };
+
+  const addImageFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    void Promise.all(files.map((f) => fileToImageAttachment(f).catch(() => null))).then((loaded) => {
+      const good = loaded.filter((x): x is PendingImage => Boolean(x));
+      if (good.length === 0) return;
+      setPendingImages((prev) => [...prev, ...good]);
+      window.requestAnimationFrame(() => inputRef.current?.focus());
+    });
+  };
+
+  const removePendingImage = (id: string) => {
+    setPendingImages((prev) => prev.filter((img) => img.id !== id));
+  };
+
+  const clearPendingImages = () => setPendingImages([]);
+
+  /** Handles picking an entry from the slash palette. Immediate commands act
+   * now; prompt-mode commands fill the composer and focus it. */
+  const pickSlashCommand = (item: SlashMenuItem, rest: string) => {
+    if (item.immediate) {
+      setInput('');
+      if (item.name === '/compact') compactNow();
+      else if (item.name === '/save-bot' && onSaveAsBot && canSaveAsBot) onSaveAsBot();
+      return;
+    }
+    const argText = rest.trim();
+    if (argText) {
+      // User already typed arguments: submit immediately with the command.
+      submit(`${item.name} ${argText}`, true);
+      return;
+    }
+    setInput(`${item.name} `);
+    window.requestAnimationFrame(() => {
+      const ta = inputRef.current;
+      ta?.focus();
+      const end = ta?.value.length ?? 0;
+      ta?.setSelectionRange(end, end);
+    });
+  };
+
+  const submit = (overrideRaw?: string, forceSubmit = false) => {
+    const raw = (overrideRaw ?? input).trim();
+    const hasImages = pendingImages.length > 0;
+    if ((!raw && !hasImages) || isStreaming) return;
     let prompt = raw;
-    if (raw.startsWith('/')) {
+    if (raw.startsWith('/') && !forceSubmit) {
       const [cmd, ...rest] = raw.split(/\s+/);
       const args = rest.join(' ').trim();
       switch (cmd) {
@@ -2529,17 +2765,11 @@ export function ChatView(props: Props) {
           setInput('');
           return;
         case '/compact':
+          compactNow();
+          return;
+        case '/save-bot':
           setInput('');
-          if (activeRunId) {
-            void api
-              .compactRun(activeRunId)
-              .then(async (result) => {
-                if (!result.compacted) return;
-                const nextHistory = await api.runHistory(activeRunId).catch(() => null);
-                if (nextHistory) onHistoryUpdated?.(nextHistory);
-              })
-              .catch(() => {});
-          }
+          if (onSaveAsBot && canSaveAsBot) onSaveAsBot();
           return;
         case '/settings':
           onOpenSettings();
@@ -2558,17 +2788,27 @@ export function ChatView(props: Props) {
           break;
       }
     }
+    if (!prompt && hasImages) prompt = 'Please inspect the attached image(s).';
+    const images = pendingToInput(pendingImages);
+    const optimisticImages: TurnImageMeta[] | undefined = hasImages
+      ? pendingImages.map((img) => ({
+          url: img.previewUrl,
+          media_type: img.media_type,
+          filename: img.filename,
+        }))
+      : undefined;
     stickToBottomRef.current = true;
     setShowJumpBottom(false);
-    onSubmit(prompt);
+    onSubmit(prompt, images.length > 0 ? images : undefined, optimisticImages);
     setInput('');
+    clearPendingImages();
   };
 
   const composer = (
     <PillComposer
       value={input}
       onChange={setInput}
-      onSubmit={submit}
+      onSubmit={() => submit()}
       onStop={onStop}
       isStreaming={isStreaming}
       modelConfig={modelConfig}
@@ -2581,9 +2821,16 @@ export function ChatView(props: Props) {
       liveState={liveState}
       lastTokensPerSec={lastTokensPerSec}
       context={history?.context ?? null}
-      activeRunId={activeRunId}
+      activeRunId={effectiveRunId}
       onCompacted={handleCompacted}
       bots={bots}
+      pendingImages={pendingImages}
+      onAddImages={addImageFiles}
+      onRemoveImage={removePendingImage}
+      onCompactNow={compactNow}
+      onPickSlashCommand={pickSlashCommand}
+      skills={skills ?? []}
+      taRef={inputRef}
     />
   );
 
@@ -2832,6 +3079,7 @@ export function ChatView(props: Props) {
             isStreaming={isStreaming}
             onInspectAgent={onInspectAgent}
             onInspectDesktop={onInspectDesktop}
+            onOpenPreview={onOpenPreview}
           />
           <div className="zf-chat-sentinel" aria-hidden />
         </div>
