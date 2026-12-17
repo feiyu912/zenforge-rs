@@ -47,6 +47,7 @@ use zf_wire::StreamCursor;
 pub mod artifacts;
 pub mod auth;
 pub mod bots;
+pub mod bots_natural;
 pub mod computer_use;
 pub mod cycling_model;
 pub mod mcp_api;
