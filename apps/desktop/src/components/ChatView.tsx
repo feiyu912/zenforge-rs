@@ -43,6 +43,7 @@ interface Props {
   history: HistoryEvent | null;
   historyLoading?: boolean;
   liveState: LiveRunState;
+  lastTokensPerSec?: number | null;
   isStreaming: boolean;
   onSubmit: (prompt: string) => void;
   onStop: () => void;
@@ -93,9 +94,14 @@ function basename(path?: string | null): string {
   return parts[parts.length - 1] ?? path;
 }
 
-/** Compact token count: `18.2k`, `4.5k`, `950`. */
+/** Compact token count: `1M`, `2M`, `18.2k`, `4.5k`, `950`. */
 function formatTokens(tokens: number): string {
   if (!Number.isFinite(tokens)) return '0';
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    const text = m >= 100 ? m.toFixed(0) : m.toFixed(1);
+    return `${text.replace(/\.0$/, '')}M`;
+  }
   if (tokens >= 1000) {
     const k = tokens / 1000;
     const text = k >= 100 ? k.toFixed(0) : k.toFixed(1);
@@ -104,12 +110,29 @@ function formatTokens(tokens: number): string {
   return Math.round(tokens).toLocaleString();
 }
 
-/** Whole-percent label `<1%`, `1%`, `26%`. */
-function formatPercent(part: number, total: number): string {
-  if (total <= 0 || part <= 0) return '<1%';
-  const pct = (part / total) * 100;
+/** Context-window share of a single bucket: `0%`, `<1%`, `1%`, `26%`. */
+function formatPercent(part: number, limit: number): string {
+  if (!Number.isFinite(part) || part <= 0) return '0%';
+  if (!Number.isFinite(limit) || limit <= 0) return '<1%';
+  const pct = (part / limit) * 100;
   if (pct < 1) return '<1%';
   return `${Math.round(pct)}%`;
+}
+
+/** Context-window percentage used by the pill & popover header. */
+function contextPercent(used: number, limit: number): string {
+  if (!Number.isFinite(used) || used <= 0) return '0%';
+  if (!Number.isFinite(limit) || limit <= 0) return '<1%';
+  const pct = (used / limit) * 100;
+  if (pct < 1) return '<1%';
+  return `${Math.min(100, Math.round(pct))}%`;
+}
+
+/** Width of a horizontal context bar segment as a share of the full window. */
+function contextBarWidth(tokens: number, limit: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0%';
+  if (!Number.isFinite(limit) || limit <= 0) return '0%';
+  return `${Math.min(100, Math.max(0, (tokens / limit) * 100))}%`;
 }
 
 const CONTEXT_SEGMENTS: Array<{
@@ -152,16 +175,10 @@ function ContextWindowPill({
     return () => window.clearTimeout(timer);
   }, [status]);
 
-  const used = context.used_tokens;
-  const limit = context.limit_tokens || 1;
-  const percent = Math.min(100, Math.round(context.percent));
-  const totalParts = Math.max(
-    1,
-    context.system_prompt_tokens +
-      context.system_tools_tokens +
-      context.skills_tokens +
-      context.messages_tokens,
-  );
+  const used = Math.max(0, context.used_tokens || 0);
+  const limit = context.limit_tokens > 0 ? context.limit_tokens : 1;
+  const pillPercent = contextPercent(used, limit);
+  const usedWidth = contextBarWidth(used, limit);
 
   const rows: Array<{ label: string; tokens: number; color: string }> = [
     { label: 'System prompt', tokens: context.system_prompt_tokens, color: CONTEXT_SEGMENTS[0].color },
@@ -225,13 +242,13 @@ function ContextWindowPill({
         >
           <span
             style={{
-              width: `${Math.min(100, Math.max(0, percent))}%`,
+              width: usedWidth,
               background: 'var(--accent)',
               borderRadius: 999,
             }}
           />
         </span>
-        <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{percent}%</span>
+        <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{pillPercent}</span>
       </button>
 
       {open && (
@@ -256,7 +273,7 @@ function ContextWindowPill({
         >
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
             <span style={{ fontSize: 13, fontWeight: 650, color: 'var(--text-primary)' }}>Context window</span>
-            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>{percent}%</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>{pillPercent}</span>
           </div>
           <div style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--text-muted)' }}>
             Shows how much context this task uses; compression summarizes earlier messages.
@@ -280,7 +297,7 @@ function ContextWindowPill({
                 <span
                   key={segment.key}
                   style={{
-                    width: `${(value / totalParts) * 100}%`,
+                    width: contextBarWidth(value, limit),
                     background: segment.color,
                   }}
                 />
@@ -315,8 +332,18 @@ function ContextWindowPill({
                     {row.label}
                   </span>
                 </span>
-                <span style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
-                  {formatPercent(row.tokens, totalParts)}
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'baseline',
+                    gap: 5,
+                    color: 'var(--text-secondary)',
+                    fontVariantNumeric: 'tabular-nums',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <span>{formatPercent(row.tokens, limit)}</span>
+                  <span style={{ color: 'var(--text-muted)' }}>({formatTokens(row.tokens)})</span>
                 </span>
               </div>
             ))}
@@ -360,7 +387,13 @@ function ContextWindowPill({
   );
 }
 
-function SpeedBadge({ liveState }: { liveState: LiveRunState }) {
+function SpeedBadge({
+  liveState,
+  lastTokensPerSec,
+}: {
+  liveState: LiveRunState;
+  lastTokensPerSec?: number | null;
+}) {
   // Tick while streaming so the badge advances even between delta chunks.
   const [, setTick] = useState(0);
   const streaming = liveState.isStreaming || liveState.isThinking;
@@ -370,12 +403,25 @@ function SpeedBadge({ liveState }: { liveState: LiveRunState }) {
     return () => window.clearInterval(timer);
   }, [streaming]);
 
-  const speed = liveTokensPerSec(liveState);
-  if (speed == null || !Number.isFinite(speed) || speed <= 0) return null;
+  const liveSpeed = liveTokensPerSec(liveState);
+  const validLive = liveSpeed != null && Number.isFinite(liveSpeed) && liveSpeed > 0 ? liveSpeed : null;
+  const validState =
+    liveState.tokensPerSec != null &&
+    Number.isFinite(liveState.tokensPerSec) &&
+    liveState.tokensPerSec > 0
+      ? liveState.tokensPerSec
+      : null;
+  const validLast =
+    lastTokensPerSec != null && Number.isFinite(lastTokensPerSec) && lastTokensPerSec > 0
+      ? lastTokensPerSec
+      : null;
+  const speed = validLive ?? validState ?? validLast;
+  if (speed == null) return null;
   const label = speed >= 100 ? speed.toFixed(0) : speed.toFixed(1);
+  const fromLive = validLive != null || validState != null;
   return (
     <span
-      title="Output speed"
+      title={fromLive ? 'Output speed' : 'Output speed (last turn)'}
       style={{
         display: 'inline-flex',
         alignItems: 'center',
@@ -913,6 +959,7 @@ function PillComposer({
   activeWorkspace,
   gitBranch,
   liveState,
+  lastTokensPerSec,
   context,
   activeRunId,
   onCompacted,
@@ -930,6 +977,7 @@ function PillComposer({
   activeWorkspace: string;
   gitBranch?: string | null;
   liveState: LiveRunState;
+  lastTokensPerSec?: number | null;
   context: ContextBreakdown | null;
   activeRunId: string | null;
   onCompacted: (history: HistoryEvent | null) => void;
@@ -1335,7 +1383,7 @@ function PillComposer({
                 </div>
               </div>
 
-              <SpeedBadge liveState={liveState} />
+              <SpeedBadge liveState={liveState} lastTokensPerSec={lastTokensPerSec} />
 
               <ContextWindowPill
                 context={
@@ -1527,6 +1575,7 @@ export function ChatView(props: Props) {
     history,
     historyLoading,
     liveState,
+    lastTokensPerSec,
     isStreaming,
     onSubmit,
     onStop,
@@ -1625,6 +1674,7 @@ export function ChatView(props: Props) {
       activeWorkspace={activeWorkspace}
       gitBranch={gitBranch}
       liveState={liveState}
+      lastTokensPerSec={lastTokensPerSec}
       context={history?.context ?? null}
       activeRunId={activeRunId}
       onCompacted={handleCompacted}
