@@ -2,3 +2,5 @@
 .zenforge-rs/
 .DS_Store
 .idea/
+
+/dist/
