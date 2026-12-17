@@ -74,6 +74,11 @@ export function Sidebar({
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  const toggleGroup = (name: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [name]: !prev[name] }));
+  };
 
   const [wsOpen, setWsOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -409,25 +414,46 @@ export function Sidebar({
                 {query ? 'No matching conversations' : 'No conversations yet'}
               </div>
             )}
-            {grouped.map(([workspaceName, items]) => (
+            {grouped.map(([workspaceName, items]) => {
+              const isCollapsed = !!collapsedGroups[workspaceName];
+              return (
               <div key={workspaceName} style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 8 }}>
-                <div
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(workspaceName)}
+                  aria-expanded={!isCollapsed}
+                  title={isCollapsed ? `Expand ${workspaceName}` : `Collapse ${workspaceName}`}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
                     gap: 6,
-                    padding: '6px 8px 3px',
+                    width: '100%',
+                    textAlign: 'left',
+                    padding: '6px 8px 4px',
+                    borderRadius: 7,
                     fontSize: 11,
                     fontWeight: 600,
                     letterSpacing: '0.04em',
                     textTransform: 'uppercase',
                     color: 'var(--text-muted)',
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'var(--surface-hover)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = '';
                   }}
                 >
+                  {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                   <Folder size={12} />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{workspaceName}</span>
-                </div>
-                {items.map((run) => {
+                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {workspaceName}
+                  </span>
+                  <span style={{ fontSize: 10.5, opacity: 0.75, flexShrink: 0 }}>{items.length}</span>
+                </button>
+                {!isCollapsed && items.map((run) => {
                   const active = run.run_id === activeRunId;
                   const live = run.run_id === streamingRunId;
                   return (
@@ -463,7 +489,8 @@ export function Sidebar({
                   );
                 })}
               </div>
-            ))}
+              );
+            })}
           </div>
         </aside>
       )}
