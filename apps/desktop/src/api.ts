@@ -244,6 +244,42 @@ export interface WebConfig {
   exa_api_key?: string;
   tavily_api_key?: string;
   brave_api_key?: string;
+  firecrawl_url?: string;
+  exa_api_key_set?: boolean;
+  tavily_api_key_set?: boolean;
+  brave_api_key_set?: boolean;
+}
+
+export interface WebTestSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export interface WebTestResponse {
+  ok: boolean;
+  elapsed_ms: number;
+  provider: string;
+  count: number;
+  results: WebTestSearchResult[];
+  extractor: string;
+  title: string;
+  chars: number;
+  preview_markdown: string;
+  error?: string;
+}
+
+export interface WebTestRequest {
+  kind: 'search' | 'fetch';
+  query?: string;
+  url?: string;
+  searxng_url?: string;
+  jina_fallback?: boolean;
+  rrf_merge?: boolean;
+  exa_api_key?: string;
+  tavily_api_key?: string;
+  brave_api_key?: string;
+  firecrawl_url?: string;
 }
 
 export type MemoryPolicy = 'explicit_only' | 'auto' | 'off';
@@ -475,6 +511,7 @@ export const api = {
     post<ModelProbeResponse>('/config/model/test', probe),
   getWebConfig: () => get<WebConfig>('/config/web'),
   setWebConfig: (cfg: WebConfig) => post<WebConfig>('/config/web', cfg),
+  testWeb: (req: WebTestRequest) => post<WebTestResponse>('/config/web/test', req),
   getRuntimeConfig: () => get<RuntimeConfig>('/config/runtime'),
   setRuntimeConfig: (cfg: RuntimeConfig) => post<RuntimeConfig>('/config/runtime', cfg),
   browseWorkspaces: (path?: string) =>

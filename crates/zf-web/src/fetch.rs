@@ -1,5 +1,6 @@
 //! Safe web fetcher: L1 local HTTP + HTML→Markdown conversion, strict SSRF
-//! protection, and an optional L2 Jina Reader fallback for JS-shell pages.
+//! protection, and an optional L2 Jina Reader / Firecrawl fallback for JS-shell
+//! pages.
 //!
 //! The security model is fail-closed:
 //!
@@ -15,9 +16,10 @@
 //!   re-validated (scheme, credentials, non-public/hostile target) and
 //!   re-resolved/re-pinned before it is followed, and loopback / private /
 //!   link-local / `169.254.169.254` targets are rejected at every hop.
-//! * The L2 Jina Reader fallback (`https://r.jina.ai/<url>`) is only used when
-//!   the L1 body is a short JS shell; a 401/403 from either L1 or L2 is
-//!   surfaced as a refusal and never bypassed.
+//! * The L2 fallback (Jina Reader `https://r.jina.ai/<url>` and an optional
+//!   local Firecrawl `/v1/scrape` endpoint) is only used when the L1 body is a
+//!   short JS shell or when explicitly requested for a page; a 401/403 from
+//!   either L1 or L2 is surfaced as a refusal and never bypassed.
 //! * Every returned document is wrapped in
 //!   `<external_web_document url="..." untrusted="true">...</external_web_document>`
 //!   to mark it as untrusted data for prompt-injection defense.
@@ -46,6 +48,10 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const L2_MIN_CHARS: usize = 200;
 /// Prefix of the Jina Reader fallback endpoint.
 pub const JINA_READER_PREFIX: &str = "https://r.jina.ai/";
+/// Default local Firecrawl endpoint (Firecrawl Local / self-hosted).
+pub const FIRECRAWL_DEFAULT_URL: &str = "http://127.0.0.1:3002";
+/// Minimum length (chars) of an L2-extracted body worth returning over L1.
+pub const L2_MIN_OUTPUT_CHARS: usize = 40;
 
 const ACCEPT_HEADER: &str = "text/html,application/xhtml+xml,text/*;q=0.9,application/json;q=0.8";
 const USER_AGENT: &str = "zenforge/0.1 (+https://github.com/feiyu912/zenforge)";
@@ -422,9 +428,55 @@ pub fn extract_title(html: &str) -> String {
 }
 
 /// Converts HTML to clean Markdown, keeping headings, code blocks, lists and
-/// links while stripping `script`/`style`/`nav`/`footer`/`header`/`noscript`
-/// and other non-content sections.
+/// links while stripping `script`/`style`/`nav`/`header`/`footer`/`aside`/
+/// `noscript`/`template`/`svg`/`head` and other non-content sections.
+///
+/// Readability-first: when `<article>` or `<main>` is present, only that
+/// container is converted so surrounding navigation/discussion chrome never
+/// leaks into the extracted document.
 pub fn html_to_markdown(html: &str) -> String {
+    if let Some((content, _tag_end)) = find_main_container(html) {
+        return html_to_markdown_raw(content);
+    }
+    html_to_markdown_raw(html)
+}
+
+/// Finds the first `<article>`/`<main>` container and returns its inner range
+/// `(content, end_offset)` within `html`, or `None` when neither tag is used.
+fn find_main_container(html: &str) -> Option<(&str, usize)> {
+    let lower = html.to_ascii_lowercase();
+    let mut best: Option<(usize, &'static str)> = None;
+    for tag in ["article", "main"] {
+        if let Some(pos) = find_open_tag(&lower, tag)
+            && best.is_none_or(|(best_pos, _)| pos < best_pos)
+        {
+            best = Some((pos, tag));
+        }
+    }
+    let (pos, tag) = best?;
+    let open_end = lower[pos..].find('>')? + pos;
+    let inner_start = open_end + 1;
+    let close_rel = lower[inner_start..].find(&format!("</{tag}"))?;
+    let close_start = inner_start + close_rel;
+    Some((&html[inner_start..close_start], close_start))
+}
+
+/// Finds the position of the opening `<tag` whose next character is `>` or
+/// ASCII whitespace (so `<main>` does not match `<maintain>`).
+fn find_open_tag(lower: &str, tag: &str) -> Option<usize> {
+    let needle = format!("<{tag}");
+    let mut from = 0;
+    loop {
+        let pos = lower[from..].find(&needle)? + from;
+        let after = lower[pos + needle.len()..].chars().next();
+        if after.is_none_or(|ch| ch == '>' || ch.is_whitespace() || ch == '/') {
+            return Some(pos);
+        }
+        from = pos + needle.len();
+    }
+}
+
+fn html_to_markdown_raw(html: &str) -> String {
     let mut out = MarkdownBuilder::default();
     let mut source = html;
     while !source.is_empty() {
@@ -467,7 +519,16 @@ pub fn html_to_markdown(html: &str) -> String {
 fn is_dropped_tag(name: &str) -> bool {
     matches!(
         name,
-        "script" | "style" | "nav" | "footer" | "header" | "noscript" | "template" | "svg" | "head"
+        "script"
+            | "style"
+            | "nav"
+            | "footer"
+            | "header"
+            | "aside"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "head"
     )
 }
 
@@ -528,16 +589,31 @@ impl MarkdownBuilder {
             self.out.push_str(&decoded);
             return;
         }
-        let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
-            self.out.push(' ');
-            return;
-        }
         if self.pending_link.is_some() {
+            let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
             self.link_text.push_str(&collapsed);
             return;
         }
+        // Collapse internal whitespace while keeping a single boundary space
+        // so text split across inline tags (`<strong>`, `<em>`, `<span>`)
+        // does not glue words together.
+        let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !self.out.is_empty() && !self.out.ends_with(' ') {
+                self.out.push(' ');
+            }
+            return;
+        }
+        let leading = decoded.chars().next().is_some_and(char::is_whitespace);
+        let trailing = decoded.chars().last().is_some_and(char::is_whitespace);
+        if leading && !self.out.is_empty() && !self.out.ends_with(' ') && !self.out.ends_with('\n')
+        {
+            self.out.push(' ');
+        }
         self.out.push_str(&collapsed);
+        if trailing && !self.out.ends_with(' ') && !self.out.ends_with('\n') {
+            self.out.push(' ');
+        }
     }
 
     fn handle_tag(&mut self, name: &str, attrs: &str, closing: bool) {
@@ -584,6 +660,10 @@ impl MarkdownBuilder {
             }
             "code" if !self.in_pre && !closing => self.out.push('`'),
             "code" if !self.in_pre => self.out.push('`'),
+            "strong" | "b" if !closing && !self.in_pre => self.out.push_str("**"),
+            "strong" | "b" if !self.in_pre => self.out.push_str("**"),
+            "em" | "i" if !closing && !self.in_pre => self.out.push('*'),
+            "em" | "i" if !self.in_pre => self.out.push('*'),
             "a" if !closing => {
                 self.pending_link = Some(attr_value(attrs, "href").unwrap_or("").to_string());
                 self.link_text.clear();
@@ -795,11 +875,132 @@ impl FetchProvider for JinaReaderFetcher {
     }
 }
 
+/// Optional L2 Firecrawl extractor (`POST <firecrawl_url>/v1/scrape`).
+///
+/// Firecrawl Local is expected on loopback (default `http://127.0.0.1:3002`),
+/// so unlike Jina this endpoint is *not* public-IP gated: only http/https is
+/// enforced and redirects are never followed. Any failure here is non-fatal —
+/// the caller falls back to the L1 native Rust extraction.
+pub struct FirecrawlFetcher {
+    endpoint: String,
+}
+
+impl FirecrawlFetcher {
+    /// Builds a fetcher from a base URL such as `http://127.0.0.1:3002`.
+    pub fn new(base_url: &str) -> Result<Self> {
+        let base = base_url.trim().trim_end_matches('/');
+        let parsed = reqwest::Url::parse(base)
+            .map_err(|_| ZfError::Tool(format!("WEB_PROVIDER_ERROR: invalid URL: {base}")))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(ZfError::Tool(format!(
+                "WEB_PROVIDER_ERROR: firecrawl_url must use http or https: {base}"
+            )));
+        }
+        let endpoint = if base.ends_with("/v1/scrape") {
+            base.to_string()
+        } else {
+            format!("{base}/v1/scrape")
+        };
+        Ok(Self { endpoint })
+    }
+}
+
+/// Parsed payload of a Firecrawl `/v1/scrape` JSON response.
+struct FirecrawlResult {
+    markdown: String,
+    title: String,
+}
+
+fn parse_firecrawl(body: &str) -> Option<FirecrawlResult> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let data = value.get("data")?;
+    let markdown = data
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())?
+        .to_string();
+    let title = data
+        .get("metadata")
+        .and_then(|m| m.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(FirecrawlResult { markdown, title })
+}
+
+#[async_trait::async_trait]
+impl FetchProvider for FirecrawlFetcher {
+    fn name(&self) -> &str {
+        "firecrawl"
+    }
+
+    async fn fetch(&self, url: &str) -> Result<FetchedPage> {
+        let client = reqwest::Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|err| ZfError::Tool(format!("WEB_PROVIDER_ERROR: build client: {err}")))?;
+        let payload = serde_json::json!({
+            "url": url,
+            "formats": ["markdown"],
+            "onlyMainContent": true,
+        });
+        let response = client
+            .post(&self.endpoint)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                ZfError::Tool(format!(
+                    "WEB_PROVIDER_ERROR: firecrawl request failed: {err}"
+                ))
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ZfError::Tool(format!(
+                "WEB_ACCESS_DENIED: L2 firecrawl HTTP {} (not bypassed)",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(ZfError::Tool(format!(
+                "WEB_PROVIDER_ERROR: L2 firecrawl HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let text = response.text().await.map_err(|err| {
+            ZfError::Tool(format!("WEB_PROVIDER_ERROR: read L2 firecrawl body: {err}"))
+        })?;
+        let parsed = parse_firecrawl(&text).ok_or_else(|| {
+            ZfError::Tool("WEB_PROVIDER_ERROR: L2 firecrawl returned no `data.markdown`".into())
+        })?;
+        let markdown: String = parsed.markdown.chars().take(MAX_BODY_CHARS).collect();
+        let retrieved_at = utc_rfc3339_now();
+        let hash = content_hash(&markdown);
+        Ok(FetchedPage {
+            url: url.to_string(),
+            status: status.as_u16(),
+            markdown,
+            title: parsed.title,
+            via_fallback: true,
+            retrieved_at,
+            content_hash: hash,
+        })
+    }
+}
+
 /// Options controlling the L1/L2 fetch pipeline.
 #[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
     /// Whether a short L1 body may be upgraded through Jina Reader.
     pub jina_fallback: bool,
+    /// Optional L2 Firecrawl extractor base URL (e.g. `http://127.0.0.1:3002`).
+    pub firecrawl_url: Option<String>,
+    /// When set, run the configured L2 extractor before L1 and fall back to
+    /// native Rust extraction if it is unconfigured or unavailable.
+    pub prefer_l2: bool,
 }
 
 /// Fetches `url` via L1, converting HTML to Markdown and applying the
@@ -809,6 +1010,24 @@ pub async fn fetch_page(url: &str, options: &FetchOptions) -> Result<FetchedPage
     // resolves and pins the host before connecting (including for the L2
     // path, which would otherwise forward arbitrary URLs to Jina).
     validate_url(url)?;
+
+    let firecrawl_url = options
+        .firecrawl_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+
+    // Preferred L2-first path: ask the configured L2 extractor first, treating
+    // every failure as a soft miss and falling back to L1 below.
+    if options.prefer_l2
+        && let Some(base) = firecrawl_url
+        && let Ok(firecrawl) = FirecrawlFetcher::new(base)
+        && let Ok(page) = firecrawl.fetch(url).await
+        && page.markdown.trim().chars().count() >= L2_MIN_OUTPUT_CHARS
+    {
+        return Ok(page);
+    }
+
     let raw = fetch_raw(url).await?;
     let Some(kind) = classify_content_type(&raw.content_type) else {
         return Err(ZfError::Tool(format!(
@@ -826,18 +1045,48 @@ pub async fn fetch_page(url: &str, options: &FetchOptions) -> Result<FetchedPage
     };
 
     let is_short_shell = markdown.trim().chars().count() < L2_MIN_CHARS;
-    if options.jina_fallback && is_short_shell {
-        let jina = JinaReaderFetcher::new().await?;
-        return match jina.fetch(url).await {
-            Ok(mut page) => {
-                if page.title.is_empty() {
-                    page.title = title;
+    if is_short_shell {
+        // L2 chain: Firecrawl first when configured, then Jina Reader when
+        // enabled. Any failure falls back to the L1 result (never fails the
+        // fetch just because an optional L2 extractor is unavailable), EXCEPT
+        // an explicit access denial from a L2 provider, which stays a refusal.
+        let mut l2_denial: Option<ZfError> = None;
+        if let Some(base) = firecrawl_url
+            && let Ok(firecrawl) = FirecrawlFetcher::new(base)
+        {
+            match firecrawl.fetch(url).await {
+                Ok(mut page) => {
+                    if page.title.is_empty() {
+                        page.title = title.clone();
+                    }
+                    return Ok(page);
                 }
-                Ok(page)
+                Err(err) => {
+                    if err.to_string().contains("WEB_ACCESS_DENIED") {
+                        l2_denial = Some(err);
+                    }
+                }
             }
-            // Fail-closed: an access denial from L2 is surfaced directly.
-            Err(err) => Err(err),
-        };
+        }
+        if options.jina_fallback {
+            let jina = JinaReaderFetcher::new().await?;
+            match jina.fetch(url).await {
+                Ok(mut page) => {
+                    if page.title.is_empty() {
+                        page.title = title.clone();
+                    }
+                    return Ok(page);
+                }
+                Err(err) => {
+                    if err.to_string().contains("WEB_ACCESS_DENIED") {
+                        l2_denial = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = l2_denial {
+            return Err(err);
+        }
     }
 
     let retrieved_at = utc_rfc3339_now();
@@ -953,6 +1202,73 @@ mod tests {
         assert!(fetch_raw("http://127.0.0.1:1/").await.is_err());
         let err = fetch_raw("http://169.254.169.254/").await.unwrap_err();
         assert!(err.to_string().contains("WEB_BLOCKED_URL"), "{err}");
+    }
+
+    #[test]
+    fn html_to_markdown_prioritizes_article_and_strips_chrome() {
+        let html = r#"<!doctype html><html><head><title>Doc</title><style>body{}</style></head>
+        <body>
+          <header><nav><a href="/x">Site Nav</a></nav></header>
+          <aside>Sidebar ad</aside>
+          <main>
+            <article>
+              <h1>Article Title</h1>
+              <p>First paragraph with <strong>bold</strong> text.</p>
+              <ul><li>alpha</li><li>beta</li></ul>
+              <pre><code>let x = 1;</code></pre>
+              <footer>Article footer</footer>
+              <script>var tracking = 1;</script>
+            </article>
+          </main>
+          <footer>Global footer</footer>
+        </body></html>"#;
+        let md = html_to_markdown(html);
+        // Article content is preserved with clean Markdown structure.
+        assert!(md.contains("# Article Title"), "{md}");
+        assert!(md.contains("First paragraph with **bold** text."), "{md}");
+        assert!(md.contains("- alpha"), "{md}");
+        assert!(md.contains("- beta"), "{md}");
+        assert!(md.contains("```"), "{md}");
+        assert!(md.contains("let x = 1;"), "{md}");
+        // Chrome and scripts are stripped.
+        for noise in [
+            "Site Nav",
+            "Sidebar ad",
+            "Article footer",
+            "Global footer",
+            "tracking",
+            "body{}",
+        ] {
+            assert!(!md.contains(noise), "leaked {noise}: {md}");
+        }
+        // `<main>` also works as a container fallback.
+        let main_only =
+            r#"<body><nav>Home</nav><main><h2>Mainly</h2><p>Body copy.</p></main></body>"#;
+        let md_main = html_to_markdown(main_only);
+        assert!(md_main.contains("## Mainly"), "{md_main}");
+        assert!(md_main.contains("Body copy."), "{md_main}");
+        assert!(!md_main.contains("Home"), "{md_main}");
+    }
+
+    #[test]
+    fn parse_firecrawl_reads_markdown_and_title() {
+        let body = serde_json::json!({
+            "success": true,
+            "data": {
+                "markdown": "# Hello\n\nWorld",
+                "metadata": { "title": "Hello Page" }
+            }
+        })
+        .to_string();
+        let parsed = parse_firecrawl(&body).unwrap();
+        assert_eq!(parsed.markdown, "# Hello\n\nWorld");
+        assert_eq!(parsed.title, "Hello Page");
+        // Missing markdown → None, so the pipeline falls back to L1.
+        assert!(parse_firecrawl(r#"{"data":{}}"#).is_none());
+        // Endpoint normalization appends `/v1/scrape` once.
+        let fetcher = FirecrawlFetcher::new("http://127.0.0.1:3002/").unwrap();
+        assert_eq!(fetcher.endpoint, "http://127.0.0.1:3002/v1/scrape");
+        assert!(FirecrawlFetcher::new("ftp://nope").is_err());
     }
 
     #[test]
