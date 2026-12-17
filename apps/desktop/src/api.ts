@@ -171,6 +171,7 @@ export interface ModelProfile {
   model: string;
   api_key_set?: boolean;
   active?: boolean;
+  context_window?: number;
 }
 
 export interface ModelConfigDocument {
@@ -182,6 +183,7 @@ export interface ModelConfigDocument {
   reasoning_effort: string;
   supported_efforts: string[];
   profiles: ModelProfile[];
+  context_window?: number;
 }
 
 export type ModelConfig = ModelConfigDocument;
@@ -193,12 +195,14 @@ export interface ModelProfileInput {
   base_url: string;
   model: string;
   api_key?: string;
+  context_window?: number;
 }
 
 export interface ModelConfigUpdate {
   profiles?: ModelProfileInput[];
   active_profile?: string;
   reasoning_effort?: string;
+  context_window?: number;
 }
 
 export interface ModelProbeRequest {

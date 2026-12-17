@@ -1624,7 +1624,7 @@ async fn get_run_history_includes_context_breakdown() {
     let context = history
         .get("context")
         .expect("history must carry a context breakdown");
-    assert_eq!(context["limit_tokens"], 128_000);
+    assert_eq!(context["limit_tokens"], 1_000_000);
     let prompt = context["system_prompt_tokens"].as_u64().unwrap();
     assert!(
         prompt > 0,
@@ -1643,7 +1643,7 @@ async fn get_run_history_includes_context_breakdown() {
         "used_tokens must sum: {context}"
     );
     let percent = context["percent"].as_f64().unwrap();
-    let expected = (used as f64 / 128_000.0 * 100.0_f64).min(100.0);
+    let expected = (used as f64 / 1_000_000.0 * 100.0_f64).min(100.0);
     assert!((percent - expected).abs() < 1e-6, "{percent} vs {expected}");
 
     // The Anthropic provider advertises a 200k window.
@@ -1657,6 +1657,7 @@ async fn get_run_history_includes_context_breakdown() {
         base_url: "https://api.anthropic.com".into(),
         model: "claude-test".into(),
         api_key: "sk-ant".into(),
+        context_window: 200_000,
     });
     let anthropic_manager =
         ModelConfigManager::from_stored(Arc::clone(&swappable), stored, dir.path());
@@ -2319,6 +2320,68 @@ async fn config_model_rejects_unknown_active_profile_switch() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn config_model_context_window_defaults_and_persists_per_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _swappable) = swappable_state(dir.path());
+    let app = build_router(state);
+
+    // A fresh document defaults every profile to the 1M window.
+    let response = app
+        .clone()
+        .oneshot(get_request("/config/model"))
+        .await
+        .unwrap();
+    let value = response_json(response).await;
+    assert_eq!(value["context_window"], 1_000_000);
+    assert_eq!(value["profiles"][0]["context_window"], 1_000_000);
+
+    // Saving profiles persists a custom `context_window` per profile.
+    let response = app
+        .oneshot(profile_request(serde_json::json!({
+            "profiles": [
+                {
+                    "id": "p-small",
+                    "provider": "openai",
+                    "base_url": "http://example.invalid/v1",
+                    "model": "gpt-small",
+                    "api_key": "sk-small",
+                    "context_window": 200_000,
+                },
+                {
+                    "id": "p-big",
+                    "provider": "openai",
+                    "base_url": "http://example.invalid/v1",
+                    "model": "gpt-big",
+                    "api_key": "sk-big",
+                    "context_window": 1_000_000,
+                }
+            ],
+            "active_profile": "p-small",
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    assert_eq!(value["context_window"], 200_000);
+    assert_eq!(value["profiles"][0]["context_window"], 200_000);
+    assert_eq!(value["profiles"][1]["context_window"], 1_000_000);
+
+    let loaded = ModelConfigManager::load(dir.path()).unwrap().unwrap();
+    let small = loaded
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "p-small")
+        .unwrap();
+    assert_eq!(small.config.context_window, 200_000);
+    let big = loaded
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "p-big")
+        .unwrap();
+    assert_eq!(big.config.context_window, 1_000_000);
 }
 
 #[tokio::test]
