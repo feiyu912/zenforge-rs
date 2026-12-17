@@ -338,6 +338,7 @@ export function App() {
               messages: [...(prev?.messages ?? []), { role: 'user', content: trimmed }],
               turns: nextTurns,
               usage: prev?.usage,
+              context: prev?.context,
             };
           });
           await api.continueRun(currentId, trimmed);
@@ -381,6 +382,13 @@ export function App() {
 
   const handleClear = useCallback(() => {
     setLiveState((prev) => ({ ...prev, error: null }));
+  }, []);
+
+  const handleHistoryUpdated = useCallback((nextHistory: HistoryEvent) => {
+    setHistory(nextHistory);
+    if (typeof nextHistory.last_seq === 'number') {
+      lastSeqRef.current = nextHistory.last_seq;
+    }
   }, []);
 
   const handleResolveApproval = useCallback(
@@ -496,6 +504,7 @@ export function App() {
           isStreaming={isStreaming}
           onSubmit={(prompt) => void handleSubmit(prompt)}
           onStop={handleStop}
+          onHistoryUpdated={handleHistoryUpdated}
           onNewConversation={handleNewConversation}
           onOpenSettings={() => openSettings('appearance')}
           onManageModels={() => openSettings('models')}

@@ -7,17 +7,22 @@ import {
   Folder,
   GitBranch,
   Loader2,
+  Minimize2,
   PanelRight,
   Send,
   Square,
   Terminal,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { Markdown } from './Markdown';
 import {
+  api,
   effortLabel,
+  liveTokensPerSec,
   modelProfileLabel,
+  type ContextBreakdown,
   type HistoryEvent,
   type HistoryToolStep,
   type HistoryTurn,
@@ -39,6 +44,7 @@ interface Props {
   isStreaming: boolean;
   onSubmit: (prompt: string) => void;
   onStop: () => void;
+  onHistoryUpdated?: (history: HistoryEvent) => void;
   onNewConversation: () => void;
   onOpenSettings: () => void;
   onManageModels?: () => void;
@@ -59,6 +65,7 @@ const SANDBOX_MODES: SandboxMode[] = ['default', 'read-only', 'workspace-write',
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
   { cmd: '/new', desc: 'Start a new conversation' },
+  { cmd: '/compact', desc: 'Compress the context window' },
   { cmd: '/web', desc: 'Enable web search for this prompt' },
   { cmd: '/team', desc: 'Run with a multi-agent team' },
   { cmd: '/desktop', desc: 'Use macOS computer-use tools' },
@@ -80,6 +87,310 @@ function basename(path?: string | null): string {
   const cleaned = path.replace(/[\\/]+$/, '');
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+/** Compact token count: `18.2k`, `4.5k`, `950`. */
+function formatTokens(tokens: number): string {
+  if (!Number.isFinite(tokens)) return '0';
+  if (tokens >= 1000) {
+    const k = tokens / 1000;
+    const text = k >= 100 ? k.toFixed(0) : k.toFixed(1);
+    return `${text.replace(/\.0$/, '')}k`;
+  }
+  return Math.round(tokens).toLocaleString();
+}
+
+/** Whole-percent label `<1%`, `1%`, `26%`. */
+function formatPercent(part: number, total: number): string {
+  if (total <= 0 || part <= 0) return '<1%';
+  const pct = (part / total) * 100;
+  if (pct < 1) return '<1%';
+  return `${Math.round(pct)}%`;
+}
+
+const CONTEXT_SEGMENTS: Array<{
+  key: keyof Pick<ContextBreakdown, 'system_prompt_tokens' | 'system_tools_tokens' | 'skills_tokens' | 'messages_tokens'>;
+  color: string;
+}> = [
+  // Dark dot = system prompt, deep green = system tools, sage = skills, light gray = messages.
+  { key: 'system_prompt_tokens', color: '#2b2f2a' },
+  { key: 'system_tools_tokens', color: '#2d6a4f' },
+  { key: 'skills_tokens', color: '#7fa88b' },
+  { key: 'messages_tokens', color: '#c7ccc2' },
+];
+
+function ContextWindowPill({
+  context,
+  activeRunId,
+  onCompacted,
+}: {
+  context: ContextBreakdown;
+  activeRunId: string | null;
+  onCompacted: (history: HistoryEvent | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (ev: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  const used = context.used_tokens;
+  const limit = context.limit_tokens || 1;
+  const percent = Math.min(100, Math.round(context.percent));
+  const totalParts = Math.max(
+    1,
+    context.system_prompt_tokens +
+      context.system_tools_tokens +
+      context.skills_tokens +
+      context.messages_tokens,
+  );
+
+  const rows: Array<{ label: string; tokens: number; color: string }> = [
+    { label: 'System prompt', tokens: context.system_prompt_tokens, color: CONTEXT_SEGMENTS[0].color },
+    { label: 'System tools', tokens: context.system_tools_tokens, color: CONTEXT_SEGMENTS[1].color },
+    { label: `Skills (${context.skills_count})`, tokens: context.skills_tokens, color: CONTEXT_SEGMENTS[2].color },
+    { label: 'Messages', tokens: context.messages_tokens, color: CONTEXT_SEGMENTS[3].color },
+  ];
+
+  const compress = async () => {
+    if (!activeRunId || compacting) return;
+    setCompacting(true);
+    setStatus(null);
+    try {
+      const result = await api.compactRun(activeRunId);
+      if (result.compacted) {
+        setStatus(
+          `Compressed ${formatTokens(result.before_tokens)} → ${formatTokens(result.after_tokens)} tok`,
+        );
+        const nextHistory = await api.runHistory(activeRunId).catch(() => null);
+        onCompacted(nextHistory);
+      } else {
+        setStatus(result.message ?? 'Context is already compact.');
+      }
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'Compression failed');
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  return (
+    <div ref={wrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title="Context window"
+        aria-label="Context window"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '4px 8px 4px 9px',
+          borderRadius: 999,
+          border: '1px solid var(--border-color)',
+          background: 'var(--surface-bg)',
+          fontSize: 12,
+          color: 'var(--text-secondary)',
+          cursor: 'pointer',
+        }}
+      >
+        <span
+          aria-hidden
+          style={{
+            display: 'inline-flex',
+            width: 42,
+            height: 5,
+            borderRadius: 999,
+            overflow: 'hidden',
+            background: 'var(--border-color)',
+          }}
+        >
+          <span
+            style={{
+              width: `${Math.min(100, Math.max(0, percent))}%`,
+              background: 'var(--accent)',
+              borderRadius: 999,
+            }}
+          />
+        </span>
+        <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{percent}%</span>
+      </button>
+
+      {open && (
+        <div
+          role="dialog"
+          aria-label="Context window"
+          style={{
+            position: 'absolute',
+            zIndex: 70,
+            left: 0,
+            bottom: 'calc(100% + 8px)',
+            width: 300,
+            padding: 14,
+            borderRadius: 14,
+            border: '1px solid var(--border-color)',
+            background: 'var(--canvas-bg)',
+            boxShadow: 'var(--shadow-pop)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
+            <span style={{ fontSize: 13, fontWeight: 650, color: 'var(--text-primary)' }}>Context window</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>{percent}%</span>
+          </div>
+          <div style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--text-muted)' }}>
+            Shows how much context this task uses; compression summarizes earlier messages.
+          </div>
+
+          <div
+            aria-hidden
+            style={{
+              display: 'flex',
+              width: '100%',
+              height: 8,
+              borderRadius: 999,
+              overflow: 'hidden',
+              background: 'var(--surface-bg)',
+            }}
+          >
+            {CONTEXT_SEGMENTS.map((segment) => {
+              const value = context[segment.key];
+              if (value <= 0) return null;
+              return (
+                <span
+                  key={segment.key}
+                  style={{
+                    width: `${(value / totalParts) * 100}%`,
+                    background: segment.color,
+                  }}
+                />
+              );
+            })}
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+            {rows.map((row) => (
+              <div
+                key={row.label}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: '50%',
+                      background: row.color,
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {row.label}
+                  </span>
+                </span>
+                <span style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                  {formatPercent(row.tokens, totalParts)}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            {formatTokens(used)} / {formatTokens(limit)} tokens used
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void compress()}
+            disabled={!activeRunId || compacting}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 7,
+              width: '100%',
+              padding: '7px 10px',
+              borderRadius: 10,
+              border: 'none',
+              background: 'var(--accent)',
+              color: 'var(--accent-contrast)',
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: !activeRunId || compacting ? 'default' : 'pointer',
+              opacity: !activeRunId || compacting ? 0.55 : 1,
+            }}
+          >
+            {compacting ? <Loader2 size={13} style={spinStyle} /> : <Minimize2 size={13} />}
+            {compacting ? 'Compressing…' : 'Compress context'}
+          </button>
+
+          {status && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', textAlign: 'center' }}>{status}</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SpeedBadge({ liveState }: { liveState: LiveRunState }) {
+  // Tick while streaming so the badge advances even between delta chunks.
+  const [, setTick] = useState(0);
+  const streaming = liveState.isStreaming || liveState.isThinking;
+  useEffect(() => {
+    if (!streaming) return;
+    const timer = window.setInterval(() => setTick((n) => n + 1), 500);
+    return () => window.clearInterval(timer);
+  }, [streaming]);
+
+  const speed = liveTokensPerSec(liveState);
+  if (speed == null || !Number.isFinite(speed) || speed <= 0) return null;
+  const label = speed >= 100 ? speed.toFixed(0) : speed.toFixed(1);
+  return (
+    <span
+      title="Output speed"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 5,
+        padding: '4px 9px',
+        borderRadius: 999,
+        border: '1px solid var(--border-color)',
+        background: 'var(--surface-bg)',
+        fontSize: 12,
+        color: 'var(--text-secondary)',
+        fontVariantNumeric: 'tabular-nums',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      <Zap size={12} color="var(--accent)" />
+      <span style={{ fontWeight: 600 }}>{label}</span>
+      <span style={{ color: 'var(--text-muted)' }}>tok/s</span>
+    </span>
+  );
 }
 
 function isDiffText(text: string): boolean {
@@ -598,7 +909,9 @@ function PillComposer({
   activeWorkspace,
   gitBranch,
   liveState,
-  tokenTotal,
+  context,
+  activeRunId,
+  onCompacted,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -613,7 +926,9 @@ function PillComposer({
   activeWorkspace: string;
   gitBranch?: string | null;
   liveState: LiveRunState;
-  tokenTotal: number;
+  context: ContextBreakdown | null;
+  activeRunId: string | null;
+  onCompacted: (history: HistoryEvent | null) => void;
 }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -1003,21 +1318,31 @@ function PillComposer({
                 )}
               </div>
 
-              <span
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  padding: '4px 9px',
-                  borderRadius: 999,
-                  border: '1px solid var(--border-color)',
-                  background: 'var(--surface-bg)',
-                  fontSize: 12,
-                  color: 'var(--text-muted)',
-                }}
-                title="Live token usage"
-              >
-                {tokenTotal.toLocaleString()} tokens
-              </span>
+              <SpeedBadge liveState={liveState} />
+
+              {context ? (
+                <ContextWindowPill
+                  context={context}
+                  activeRunId={activeRunId}
+                  onCompacted={onCompacted}
+                />
+              ) : (
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    fontSize: 12,
+                    color: 'var(--text-muted)',
+                  }}
+                  title="Live token usage"
+                >
+                  {liveState.totalTokens.toLocaleString()} tokens
+                </span>
+              )}
 
               <select
                 value={sandboxMode}
@@ -1106,6 +1431,7 @@ export function ChatView(props: Props) {
     isStreaming,
     onSubmit,
     onStop,
+    onHistoryUpdated,
     onNewConversation,
     onOpenSettings,
     onManageModels,
@@ -1134,6 +1460,10 @@ export function ChatView(props: Props) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [history, liveState.streamingText, liveState.thinking, liveState.workItems.length, activeRunId]);
 
+  const handleCompacted = (nextHistory: HistoryEvent | null) => {
+    if (nextHistory) onHistoryUpdated?.(nextHistory);
+  };
+
   const submit = () => {
     const raw = input.trim();
     if (!raw || isStreaming) return;
@@ -1145,6 +1475,19 @@ export function ChatView(props: Props) {
         case '/new':
           onNewConversation();
           setInput('');
+          return;
+        case '/compact':
+          setInput('');
+          if (activeRunId) {
+            void api
+              .compactRun(activeRunId)
+              .then(async (result) => {
+                if (!result.compacted) return;
+                const nextHistory = await api.runHistory(activeRunId).catch(() => null);
+                if (nextHistory) onHistoryUpdated?.(nextHistory);
+              })
+              .catch(() => {});
+          }
           return;
         case '/settings':
           onOpenSettings();
@@ -1182,7 +1525,9 @@ export function ChatView(props: Props) {
       activeWorkspace={activeWorkspace}
       gitBranch={gitBranch}
       liveState={liveState}
-      tokenTotal={liveState.totalTokens || history?.usage?.total_tokens || 0}
+      context={history?.context ?? null}
+      activeRunId={activeRunId}
+      onCompacted={handleCompacted}
     />
   );
 

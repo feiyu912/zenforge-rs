@@ -15,6 +15,7 @@ zf-model = { path = "../zf-model" }
 zf-tools = { path = "../zf-tools" }
 zf-web = { path = "../zf-web" }
 zf-runtime = { path = "../zf-runtime" }
+zf-compaction.workspace = true
 zf-approval = { path = "../zf-approval" }
 zf-policy = { path = "../zf-policy" }
 zf-sandbox = { path = "../zf-sandbox" }

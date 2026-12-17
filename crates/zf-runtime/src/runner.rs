@@ -126,6 +126,16 @@ impl Runner {
         &self.config.workspace_root
     }
 
+    /// The model client this runner drives.
+    pub fn model(&self) -> Arc<dyn ModelClient> {
+        Arc::clone(&self.model)
+    }
+
+    /// The registry's tools as protocol definitions for the model.
+    pub fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.tools.specs()
+    }
+
     /// Installs hard per-run limits.
     ///
     /// A run that exceeds any configured limit in `budget` is aborted with
@@ -862,20 +872,6 @@ impl Runner {
         self.checkpoint(run_id, cancelled_seq, CheckpointState::Failed, messages)
             .await?;
         Err(ZfError::Run("cancelled".to_string()))
-    }
-
-    /// The registry's tools as protocol definitions for the model.
-    fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .names()
-            .into_iter()
-            .filter_map(|name| self.tools.get(name))
-            .map(|tool| ToolSpec {
-                name: tool.name().to_string(),
-                description: tool.description().to_string(),
-                parameters: tool.parameters_schema(),
-            })
-            .collect()
     }
 
     /// Executes every call of one assistant turn, appending its results.

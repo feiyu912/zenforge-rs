@@ -162,7 +162,7 @@ impl SkillRoots {
         }
     }
 
-    fn skills_dir(&self) -> PathBuf {
+    pub(crate) fn skills_dir(&self) -> PathBuf {
         self.data_dir.join("skills")
     }
 }
@@ -170,7 +170,7 @@ impl SkillRoots {
 impl AppState {
     /// Roots for skill storage: the data dir and, when configured, the live
     /// workspace root.
-    fn skill_roots(&self) -> SkillRoots {
+    pub(crate) fn skill_roots(&self) -> SkillRoots {
         SkillRoots::new(
             self.data_dir.clone(),
             self.current_workspace().map(PathBuf::from),
@@ -208,7 +208,7 @@ pub fn validate_skill_name(name: &str) -> Result<String, String> {
 /// Scans `<root>/<dir>/SKILL.md` one level deep, reading frontmatter via
 /// `zf-skills` and falling back to the first non-empty line when a file has
 /// no valid frontmatter. Unreadable or broken documents are skipped.
-fn scan_skill_root(root: &Path, source: &'static str) -> Vec<SkillEntry> {
+pub(crate) fn scan_skill_root(root: &Path, source: &'static str) -> Vec<SkillEntry> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };

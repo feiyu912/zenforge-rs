@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -17,10 +18,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use zf_compaction::{Estimator, HeuristicEstimator, SUMMARY_PREFIX};
 use zf_core::{Event, EventRecord, Message, Role, RunId};
+use zf_model::{CompletionRequest, ModelClient};
 use zf_store::{Checkpoint, CheckpointState};
 
-use crate::{AppState, RunStatus};
+use crate::skills_api::scan_skill_root;
+use crate::{AppState, ProviderKind, RunStatus};
 
 /// File name of the `run_id -> workspace_root` bindings inside the data dir.
 pub const SESSION_META_FILE: &str = "session-meta.json";
@@ -365,15 +369,7 @@ struct EventInsights {
 /// by turn boundaries (`RunStarted`/`RunResumed` opens a turn). Usage is the
 /// sum of every `ModelResponse`'s provider usage.
 async fn event_insights(state: &AppState, run_id: &str) -> EventInsights {
-    let path = state.event_log.events_path(&RunId(run_id.to_string()));
-    let Ok(text) = tokio::fs::read_to_string(&path).await else {
-        return EventInsights::default();
-    };
-    let records: Vec<EventRecord> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let records = load_event_records(state, run_id).await;
     insights_from_records(&records)
 }
 
@@ -429,6 +425,383 @@ fn merge_insights(turns: &mut [HistoryTurn], insights: &EventInsights) {
 pub(crate) fn insights_for_tests(records: &[EventRecord]) -> (Vec<String>, HistoryUsage) {
     let insights = insights_from_records(records);
     (insights.thinking, insights.usage)
+}
+
+/// One slot of the model's context window, serialized as the `"context"`
+/// object on `GET /runs/{run_id}/history` and `POST /runs/{run_id}/compact`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ContextBreakdown {
+    pub limit_tokens: u64,
+    pub system_prompt_tokens: u64,
+    pub system_tools_tokens: u64,
+    pub skills_tokens: u64,
+    pub skills_count: usize,
+    pub messages_tokens: u64,
+    pub used_tokens: u64,
+    pub percent: f64,
+}
+
+/// Default context window for OpenAI-compatible providers.
+const DEFAULT_CONTEXT_LIMIT: u64 = 128_000;
+/// Anthropic models ship a 200k token window.
+const ANTHROPIC_CONTEXT_LIMIT: u64 = 200_000;
+/// Fallback system-prompt estimate when a checkpoint carries no system message.
+const DEFAULT_SYSTEM_PROMPT_TOKENS: u64 = 350;
+/// Fallback tool-definition estimate when no registry specs are available.
+const DEFAULT_TOOL_SPECS_TOKENS: u64 = 1200;
+/// Model-summarized messages must finish within this many seconds; the
+/// deterministic extractive fallback takes over otherwise.
+const COMPACT_MODEL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest summary preview echoed back for the inline status line.
+const SUMMARY_PREVIEW_CHARS: usize = 240;
+
+/// The context window of the active model profile.
+fn context_limit(state: &AppState) -> u64 {
+    match state
+        .model_config
+        .as_ref()
+        .map(|manager| manager.snapshot().provider)
+    {
+        Some(ProviderKind::Anthropic) => ANTHROPIC_CONTEXT_LIMIT,
+        _ => DEFAULT_CONTEXT_LIMIT,
+    }
+}
+
+/// Heuristic estimated tokens for `text` (4 chars per token).
+fn estimate_tokens(text: &str) -> u64 {
+    HeuristicEstimator::new().estimate_text(text)
+}
+
+/// Estimated tokens of the runner's registered tool definitions; the fixed
+/// default stands in when no specs are available.
+fn tool_specs_tokens(state: &AppState) -> u64 {
+    let specs = state.runner.tool_specs();
+    if specs.is_empty() {
+        DEFAULT_TOOL_SPECS_TOKENS
+    } else {
+        HeuristicEstimator::new().estimate_tools(&specs)
+    }
+}
+
+/// Installed skills visible to this server: `(count, estimated tokens)`.
+fn installed_skills(state: &AppState) -> (usize, u64) {
+    let roots = state.skill_roots();
+    let mut skills = scan_skill_root(&roots.skills_dir(), "user");
+    if let Some(workspace) = &roots.workspace_root {
+        let workspace_root = workspace.join(".agents").join("skills");
+        let names: Vec<String> = skills.iter().map(|skill| skill.name.clone()).collect();
+        for skill in scan_skill_root(&workspace_root, "workspace") {
+            if !names.contains(&skill.name) {
+                skills.push(skill);
+            }
+        }
+    }
+    let tokens = skills
+        .iter()
+        .map(|skill| estimate_tokens(&skill.name) + estimate_tokens(&skill.description) + 4)
+        .sum();
+    (skills.len(), tokens)
+}
+
+/// Breakdown of the model context window for one checkpoint. `persisted_input`
+/// is the latest provider-reported `usage.input_tokens` (0 when unknown): when
+/// it exceeds the heuristic message estimate, the difference is attributed to
+/// `messages_tokens` so `used_tokens` reflects real model usage.
+fn context_breakdown(
+    state: &AppState,
+    checkpoint: &Checkpoint,
+    persisted_input: u64,
+) -> ContextBreakdown {
+    let limit_tokens = context_limit(state);
+
+    let system_text: String = checkpoint
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::System)
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let system_prompt_tokens = if system_text.trim().is_empty() {
+        DEFAULT_SYSTEM_PROMPT_TOKENS
+    } else {
+        estimate_tokens(&system_text)
+    };
+
+    let system_tools_tokens = tool_specs_tokens(state);
+    let (skills_count, skills_tokens) = installed_skills(state);
+
+    let estimator = HeuristicEstimator::new();
+    let non_system: Vec<Message> = checkpoint
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .cloned()
+        .collect();
+    let heuristic_messages = estimator.estimate_messages(&non_system);
+    let fixed_parts = system_prompt_tokens + system_tools_tokens + skills_tokens;
+    // Scale messages_tokens so used_tokens reflects the real model usage when
+    // the persisted `usage.input_tokens` exceeds the heuristic total.
+    let messages_tokens = if persisted_input > fixed_parts.saturating_add(heuristic_messages) {
+        persisted_input.saturating_sub(fixed_parts)
+    } else {
+        heuristic_messages
+    };
+
+    let used_tokens = fixed_parts + messages_tokens;
+    let percent = if limit_tokens == 0 {
+        0.0
+    } else {
+        ((used_tokens as f64 / limit_tokens as f64) * 100.0).min(100.0)
+    };
+    ContextBreakdown {
+        limit_tokens,
+        system_prompt_tokens,
+        system_tools_tokens,
+        skills_tokens,
+        skills_count,
+        messages_tokens,
+        used_tokens,
+        percent,
+    }
+}
+
+/// `usage.input_tokens` of the most recent `ModelResponse` in `records`.
+fn latest_input_tokens(records: &[EventRecord]) -> u64 {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event {
+            Event::ModelResponse {
+                usage: Some(usage), ..
+            } => Some(usage.input_tokens),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// Reads `events.jsonl` for `run_id` into raw records, tolerating a missing
+/// or malformed log.
+async fn load_event_records(state: &AppState, run_id: &str) -> Vec<EventRecord> {
+    let path = state.event_log.events_path(&RunId(run_id.to_string()));
+    let Ok(text) = tokio::fs::read_to_string(&path).await else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Builds a clean deterministic extractive summary from the shadowed messages,
+/// used when the active model is `fake` or its call fails/times out. Returns
+/// `None` when the shadowed range carries no text at all.
+fn extractive_summary(shadowed: &[Message]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for message in shadowed {
+        let content = message
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if content.is_empty() {
+            continue;
+        }
+        let label = match message.role {
+            Role::System => "S",
+            Role::User => "U",
+            Role::Assistant => "A",
+            Role::Tool => "T",
+        };
+        let mut snippet: String = content.chars().take(160).collect();
+        if content.chars().count() > 160 {
+            snippet.push('…');
+        }
+        lines.push(format!("- {label}: {snippet}"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut summary = String::from("Earlier messages:\n");
+    for line in lines.iter().take(24) {
+        summary.push_str(line);
+        summary.push('\n');
+    }
+    Some(summary.trim_end().to_string())
+}
+
+/// Asks the active model to summarize `transcript`, falling back to the
+/// deterministic extractive summary when the model is `fake`, fails, or
+/// exceeds [`COMPACT_MODEL_TIMEOUT`].
+async fn summarize_shadowed(
+    state: &AppState,
+    transcript: String,
+    shadowed: &[Message],
+) -> Option<String> {
+    let is_fake = state
+        .model_config
+        .as_ref()
+        .map(|manager| manager.snapshot().provider == ProviderKind::Fake)
+        .unwrap_or(true);
+    if !is_fake && !transcript.trim().is_empty() {
+        let client: Arc<dyn ModelClient> = state.model_config.as_ref().map_or_else(
+            || state.runner.model(),
+            |manager| manager.client() as Arc<dyn ModelClient>,
+        );
+        let request = CompletionRequest::new(vec![
+            Message::system(zf_compaction::SUMMARIZE_PROMPT),
+            Message::user(transcript),
+        ]);
+        if let Ok(Ok(response)) =
+            tokio::time::timeout(COMPACT_MODEL_TIMEOUT, client.complete(request)).await
+            && !response.content.trim().is_empty()
+        {
+            return Some(response.content.trim().to_string());
+        }
+    }
+    extractive_summary(shadowed)
+}
+
+/// `POST /runs/{run_id}/compact`: summarizes the earlier messages of a
+/// conversation into one summary message, keeps the system prompt (if any)
+/// and the last two messages, saves the compacted checkpoint and reports the
+/// before/after token counts plus the refreshed context breakdown.
+pub(crate) async fn compact(
+    State(state): State<AppState>,
+    UrlPath(run_id): UrlPath<String>,
+) -> Response {
+    let id = RunId(run_id.clone());
+    let checkpoint = match state.checkpoints.load(&id).await {
+        Ok(Some(checkpoint)) => checkpoint,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("unknown run `{run_id}`") })),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let records = load_event_records(&state, &run_id).await;
+    let persisted_input = latest_input_tokens(&records);
+    let before = context_breakdown(&state, &checkpoint, persisted_input);
+
+    let mut system_messages: Vec<Message> = Vec::new();
+    let mut non_system: Vec<Message> = Vec::new();
+    for message in &checkpoint.messages {
+        if message.role == Role::System {
+            system_messages.push(message.clone());
+        } else {
+            non_system.push(message.clone());
+        }
+    }
+
+    if non_system.len() < 4 {
+        return Json(serde_json::json!({
+            "ok": true,
+            "compacted": false,
+            "message": "Context is already compact.",
+            "before_tokens": before.used_tokens,
+            "after_tokens": before.used_tokens,
+            "saved_tokens": 0,
+            "context": before,
+        }))
+        .into_response();
+    }
+
+    let split_at = non_system.len() - 2;
+    let shadowed: Vec<Message> = non_system[..split_at].to_vec();
+    let retained: Vec<Message> = non_system[split_at..].to_vec();
+
+    let run_input = shadowed
+        .iter()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    let transcript = zf_compaction::format_transcript(
+        &zf_compaction::SummarizeRequest {
+            run_input,
+            messages: shadowed.clone(),
+            max_summary_tokens: 0,
+        },
+        0,
+        0,
+    );
+
+    let summary_text = match summarize_shadowed(&state, transcript, &shadowed).await {
+        Some(text) => text,
+        None => {
+            return Json(serde_json::json!({
+                "ok": true,
+                "compacted": false,
+                "message": "Nothing to compress.",
+                "before_tokens": before.used_tokens,
+                "after_tokens": before.used_tokens,
+                "saved_tokens": 0,
+                "context": before,
+            }))
+            .into_response();
+        }
+    };
+    let summary_message = Message::user(format!("{SUMMARY_PREFIX}\n\n{summary_text}"));
+
+    let mut candidate: Vec<Message> =
+        Vec::with_capacity(system_messages.len() + 1 + retained.len());
+    candidate.extend(system_messages.iter().cloned());
+    candidate.push(summary_message);
+    candidate.extend(retained);
+
+    // A tiny shadowed range can be smaller than the fixed handoff prefix.
+    // Never grow the context: leave the checkpoint untouched and report it
+    // as already compact instead.
+    let estimator = HeuristicEstimator::new();
+    let shadowed_tokens = estimator.estimate_messages(&shadowed);
+    let summary_message_index = system_messages.len();
+    let summary_tokens =
+        estimator.estimate_messages(std::slice::from_ref(&candidate[summary_message_index]));
+    if summary_tokens >= shadowed_tokens {
+        return Json(serde_json::json!({
+            "ok": true,
+            "compacted": false,
+            "message": "Context is already compact.",
+            "before_tokens": before.used_tokens,
+            "after_tokens": before.used_tokens,
+            "saved_tokens": 0,
+            "context": before,
+        }))
+        .into_response();
+    }
+
+    let compacted = Checkpoint {
+        messages: candidate,
+        ..checkpoint
+    };
+    if let Err(error) = state.checkpoints.save(&compacted).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response();
+    }
+
+    let after = context_breakdown(&state, &compacted, 0);
+    let summary_preview: String = summary_text.chars().take(SUMMARY_PREVIEW_CHARS).collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "compacted": true,
+        "before_tokens": before.used_tokens,
+        "after_tokens": after.used_tokens,
+        "saved_tokens": before.used_tokens.saturating_sub(after.used_tokens),
+        "summary_preview": summary_preview,
+        "context": after,
+    }))
+    .into_response()
 }
 
 /// Lists every conversation: durable checkpoints first, newest first, then
@@ -521,6 +894,8 @@ pub(crate) async fn history(
 
     let workspace = workspace_of(&state, &run_id);
     let insights = event_insights(&state, &run_id).await;
+    let records = load_event_records(&state, &run_id).await;
+    let context = context_breakdown(&state, &checkpoint, latest_input_tokens(&records));
     let mut turns = turns_of(&checkpoint);
     merge_insights(&mut turns, &insights);
     Json(serde_json::json!({
@@ -534,6 +909,7 @@ pub(crate) async fn history(
         "messages": transcript_of(&checkpoint),
         "turns": turns,
         "usage": insights.usage,
+        "context": context,
     }))
     .into_response()
 }

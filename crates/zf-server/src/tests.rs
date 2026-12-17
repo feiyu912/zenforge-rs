@@ -1599,6 +1599,328 @@ async fn get_runs_lists_persisted_session_after_run_completes() {
 }
 
 #[tokio::test]
+async fn get_run_history_includes_context_breakdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(structured_history_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "what is my lucky number?"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = response_json(response).await;
+
+    let context = history
+        .get("context")
+        .expect("history must carry a context breakdown");
+    assert_eq!(context["limit_tokens"], 128_000);
+    let prompt = context["system_prompt_tokens"].as_u64().unwrap();
+    assert!(
+        prompt > 0,
+        "system prompt tokens must be positive: {context}"
+    );
+    let tools = context["system_tools_tokens"].as_u64().unwrap();
+    assert!(tools > 0, "system tools tokens must be positive: {context}");
+    assert_eq!(context["skills_tokens"], 0);
+    assert_eq!(context["skills_count"], 0);
+    let messages = context["messages_tokens"].as_u64().unwrap();
+    assert!(messages > 0, "messages tokens must be positive: {context}");
+    let used = context["used_tokens"].as_u64().unwrap();
+    assert_eq!(
+        used,
+        prompt + tools + messages,
+        "used_tokens must sum: {context}"
+    );
+    let percent = context["percent"].as_f64().unwrap();
+    let expected = (used as f64 / 128_000.0 * 100.0_f64).min(100.0);
+    assert!((percent - expected).abs() < 1e-6, "{percent} vs {expected}");
+
+    // The Anthropic provider advertises a 200k window.
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _store) = sqlite_session_state(dir.path());
+    let swappable = Arc::new(SwappableModelClient::new(Arc::new(CyclingFakeModel::new(
+        vec![CompletionResponse::text("fake answer")],
+    ))));
+    let stored = crate::StoredConfig::from_legacy(ModelConfig {
+        provider: ProviderKind::Anthropic,
+        base_url: "https://api.anthropic.com".into(),
+        model: "claude-test".into(),
+        api_key: "sk-ant".into(),
+    });
+    let anthropic_manager =
+        ModelConfigManager::from_stored(Arc::clone(&swappable), stored, dir.path());
+    let app = build_router(state.with_model_config(anthropic_manager));
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "say hi"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    let history = response_json(response).await;
+    assert_eq!(history["context"]["limit_tokens"], 200_000);
+}
+
+#[tokio::test]
+async fn context_breakdown_scales_messages_tokens_to_persisted_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "hello from disk\n").unwrap();
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let checkpoints = Arc::new(SqliteStore::open(dir.path().join("zenforge.db")).unwrap());
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(vec![CompletionResponse::text("ok")])),
+        ToolRegistry::with_builtins(dir.path()).unwrap(),
+        event_log.clone(),
+        Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>,
+        Config {
+            max_steps: 2,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let state = AppState::new(Arc::new(runner), event_log.clone())
+        .with_checkpoints(Arc::clone(&checkpoints) as _);
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "say hi"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Append a ModelResponse with large provider usage (exceeding the tiny
+    // heuristic total) to the event log.
+    let id = RunId(run_id.clone());
+    let events = event_log.read_all(&id).await.unwrap();
+    let next_seq = events.iter().map(|record| record.seq).max().unwrap_or(0) + 1;
+    event_log
+        .append(
+            &id,
+            &EventRecord::new(
+                next_seq,
+                Event::ModelResponse {
+                    content: "ok".into(),
+                    tool_calls: vec![],
+                    usage: Some(zf_core::TokenUsage::new(6000, 10, 0)),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let history = response_json(
+        app.oneshot(get_request(&format!("/runs/{run_id}/history")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let context = &history["context"];
+    assert!(
+        context["used_tokens"].as_u64().unwrap() >= 6000,
+        "used_tokens should reflect real provider usage: {context}"
+    );
+    let parts = context["messages_tokens"].as_u64().unwrap()
+        + context["system_prompt_tokens"].as_u64().unwrap()
+        + context["system_tools_tokens"].as_u64().unwrap()
+        + context["skills_tokens"].as_u64().unwrap();
+    assert_eq!(
+        context["used_tokens"].as_u64().unwrap(),
+        parts,
+        "used_tokens must equal the sum of the parts: {context}"
+    );
+}
+
+/// Builds state whose scripted model answers with long replies so a multi-turn
+/// conversation is large enough for manual compaction to genuinely shrink.
+fn long_history_state(dir: &Path) -> AppState {
+    std::fs::write(dir.join("hello.txt"), "hello from disk\n").unwrap();
+    let paragraph = "This is a detailed explanation of the conversation so far with enough words to make the message meaningfully large. ".repeat(12);
+    let script = vec![
+        CompletionResponse::with_tool_calls(
+            paragraph.clone(),
+            vec![ToolCall {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                args: serde_json::json!({ "path": "hello.txt" }),
+            }],
+        )
+        .with_usage(zf_core::TokenUsage::new(400, 120, 0)),
+        CompletionResponse::text(format!("{paragraph}\n{paragraph}"))
+            .with_usage(zf_core::TokenUsage::new(500, 200, 0)),
+        CompletionResponse::text(format!("{paragraph}\n{paragraph}"))
+            .with_usage(zf_core::TokenUsage::new(600, 200, 0)),
+        CompletionResponse::text(format!("{paragraph}\n{paragraph}"))
+            .with_usage(zf_core::TokenUsage::new(700, 200, 0)),
+    ];
+    let event_log = Arc::new(JsonlEventLog::new(dir.join("sessions")));
+    let checkpoints = Arc::new(SqliteStore::open(dir.join("zenforge.db")).unwrap());
+    let runner = Runner::new(
+        Arc::new(CyclingFakeModel::new(script)),
+        ToolRegistry::with_builtins(dir).unwrap(),
+        event_log.clone(),
+        Arc::clone(&checkpoints) as Arc<dyn zf_store::CheckpointStore>,
+        Config {
+            max_steps: 8,
+            workspace_root: dir.to_path_buf(),
+        },
+    );
+    AppState::new(Arc::new(runner), event_log).with_checkpoints(Arc::clone(&checkpoints) as _)
+}
+
+#[tokio::test]
+async fn compact_endpoint_reduces_messages_and_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(long_history_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(run_request(
+            "/runs?wait=true",
+            "explain the repository layout",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Add two more turns so there are at least 4 non-system messages and an
+    // earlier range worth summarizing.
+    for prompt in ["first follow up question", "second follow up question"] {
+        let response = app
+            .clone()
+            .oneshot(run_request(
+                &format!("/runs/{run_id}/messages?wait=true"),
+                prompt,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let history_before = response_json(
+        app.clone()
+            .oneshot(get_request(&format!("/runs/{run_id}/history")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let messages_before = history_before["messages"].as_array().unwrap().len();
+    let used_before = history_before["context"]["used_tokens"].as_u64().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            &format!("/runs/{run_id}/compact"),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = response_json(response).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["compacted"], true, "{result}");
+    let before = result["before_tokens"].as_u64().unwrap();
+    let after = result["after_tokens"].as_u64().unwrap();
+    assert!(after < before, "compaction must reduce tokens: {result}");
+    assert_eq!(
+        result["saved_tokens"].as_u64().unwrap(),
+        before - after,
+        "{result}"
+    );
+    let preview = result["summary_preview"].as_str().unwrap();
+    assert!(
+        !preview.trim().is_empty(),
+        "summary preview must be present: {result}"
+    );
+    let context = result["context"]
+        .as_object()
+        .expect("compaction must report the refreshed context");
+    assert_eq!(context["used_tokens"].as_u64().unwrap(), after);
+
+    let history_after = response_json(
+        app.oneshot(get_request(&format!("/runs/{run_id}/history")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let messages_after = history_after["messages"].as_array().unwrap().len();
+    assert!(
+        messages_after < messages_before,
+        "compaction must reduce the message count: {messages_before} -> {messages_after}"
+    );
+    let used_after = history_after["context"]["used_tokens"].as_u64().unwrap();
+    assert!(used_after < used_before, "{used_after} vs {used_before}");
+}
+
+#[tokio::test]
+async fn compact_endpoint_reports_already_compact_for_short_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(structured_history_state(dir.path()));
+
+    // Unknown run answers 404.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/runs/does-not-exist/compact",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "what is my lucky number?"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let response = app
+        .oneshot(post_json(
+            &format!("/runs/{run_id}/compact"),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = response_json(response).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["compacted"], false, "{result}");
+    assert_eq!(result["message"], "Context is already compact.");
+    assert_eq!(result["saved_tokens"], 0);
+    assert_eq!(result["before_tokens"], result["after_tokens"]);
+}
+
+#[tokio::test]
 async fn get_runs_merges_in_memory_runs_before_any_checkpoint() {
     // A run created but never checkpointed (memory store default) still shows
     // up through the in-memory registry merge.

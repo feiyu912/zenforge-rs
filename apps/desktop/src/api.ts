@@ -38,6 +38,28 @@ export interface HistoryUsage {
   total_tokens: number;
 }
 
+export interface ContextBreakdown {
+  limit_tokens: number;
+  system_prompt_tokens: number;
+  system_tools_tokens: number;
+  skills_tokens: number;
+  skills_count: number;
+  messages_tokens: number;
+  used_tokens: number;
+  percent: number;
+}
+
+export interface CompactResponse {
+  ok: boolean;
+  compacted: boolean;
+  message?: string;
+  before_tokens: number;
+  after_tokens: number;
+  saved_tokens: number;
+  summary_preview?: string;
+  context?: ContextBreakdown;
+}
+
 export interface HistoryEvent {
   seq: number;
   type?: string;
@@ -51,6 +73,7 @@ export interface HistoryEvent {
   messages?: HistoryMessage[];
   turns?: HistoryTurn[];
   usage?: HistoryUsage;
+  context?: ContextBreakdown;
 }
 
 export interface ApprovalItem {
@@ -314,6 +337,9 @@ export interface LiveRunState {
   totalTokens: number;
   workItems: WorkItem[];
   error: string | null;
+  streamStartMs: number | null;
+  outputChars: number;
+  tokensPerSec: number | null;
 }
 
 const TOKEN_KEY = 'zf_device_token';
@@ -371,6 +397,8 @@ export const api = {
   runs: () => get<{ runs: RunSummary[] }>('/runs'),
   createRun: (prompt: string) => post<{ run_id: string; content?: string; job_id?: string }>('/runs', { prompt }),
   runHistory: (id: string) => get<HistoryEvent>(`/runs/${encodeURIComponent(id)}/history`),
+  compactRun: (id: string) =>
+    post<CompactResponse>(`/runs/${encodeURIComponent(id)}/compact`),
   continueRun: (id: string, prompt: string) =>
     post<{ run_id: string; content?: string }>(`/runs/${encodeURIComponent(id)}/messages`, { prompt }),
   cancelRun: (id: string) => post<{ ok: boolean }>(`/runs/${encodeURIComponent(id)}/cancel`),
@@ -566,6 +594,9 @@ export class WebSocketMux {
   }
 }
 
+/** Estimated characters-per-token ratio used for live output-speed display. */
+export const LIVE_CHARS_PER_TOKEN = 3.5;
+
 export function emptyLiveState(runId: string | null = null): LiveRunState {
   return {
     runId,
@@ -578,7 +609,26 @@ export function emptyLiveState(runId: string | null = null): LiveRunState {
     totalTokens: 0,
     workItems: [],
     error: null,
+    streamStartMs: null,
+    outputChars: 0,
+    tokensPerSec: null,
   };
+}
+
+/** Live output-speed estimate from streamed characters and elapsed time. */
+export function estimateTokensPerSec(
+  startMs: number | null,
+  chars: number,
+  nowMs = Date.now(),
+): number | null {
+  if (startMs == null || chars <= 0) return null;
+  const elapsedSec = Math.max(0.05, (nowMs - startMs) / 1000);
+  return chars / LIVE_CHARS_PER_TOKEN / elapsedSec;
+}
+
+export function liveTokensPerSec(state: LiveRunState, nowMs = Date.now()): number | null {
+  if (!state.isStreaming && state.tokensPerSec != null) return state.tokensPerSec;
+  return estimateTokensPerSec(state.streamStartMs, state.outputChars, nowMs) ?? state.tokensPerSec;
 }
 
 export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
@@ -593,19 +643,34 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
         : ev;
   const inner = raw && raw.event && typeof raw.event === 'object' ? raw.event : raw;
   const type: string = inner.type ?? raw.type ?? '';
+  const now = Date.now();
 
   switch (type) {
     case 'reasoning_delta': {
       const content = String(inner.content ?? '');
-      return { ...state, thinking: state.thinking + content, isThinking: true };
+      const start = state.streamStartMs ?? now;
+      const chars = state.outputChars + content.length;
+      return {
+        ...state,
+        thinking: state.thinking + content,
+        isThinking: true,
+        streamStartMs: start,
+        outputChars: chars,
+        tokensPerSec: estimateTokensPerSec(start, chars, now) ?? state.tokensPerSec,
+      };
     }
     case 'model_delta': {
       const content = String(inner.content ?? '');
+      const start = state.streamStartMs ?? now;
+      const chars = state.outputChars + content.length;
       return {
         ...state,
         streamingText: state.streamingText + content,
         isThinking: false,
         isStreaming: true,
+        streamStartMs: start,
+        outputChars: chars,
+        tokensPerSec: estimateTokensPerSec(start, chars, now) ?? state.tokensPerSec,
       };
     }
     case 'model_response': {
@@ -617,7 +682,12 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
       };
     }
     case 'run_started': {
-      return { ...state, runId: inner.run_id?.toString?.() ?? state.runId, isStreaming: true };
+      return {
+        ...state,
+        runId: inner.run_id?.toString?.() ?? state.runId,
+        isStreaming: true,
+        streamStartMs: state.streamStartMs ?? now,
+      };
     }
     case 'tool_call': {
       const item: WorkItem = {
@@ -646,11 +716,19 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
       const input = Number(usage.input_tokens ?? 0);
       const output = Number(usage.output_tokens ?? 0);
       const total = Number(usage.total_tokens ?? input + output);
+      const outputTokens = output || state.outputTokens;
+      // Refine the speed estimate with exact provider output tokens when the
+      // stream has produced a measurable elapsed window.
+      const refined =
+        outputTokens > 0 && state.streamStartMs != null
+          ? outputTokens / Math.max(0.05, (now - state.streamStartMs) / 1000)
+          : null;
       return {
         ...state,
         inputTokens: input || state.inputTokens,
-        outputTokens: output || state.outputTokens,
+        outputTokens,
         totalTokens: total || state.totalTokens,
+        tokensPerSec: refined ?? state.tokensPerSec,
       };
     }
     case 'run_completed':
@@ -663,7 +741,18 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
           : type === 'run_cancelled'
             ? String(inner.error ?? 'Run cancelled')
             : state.error;
-      return { ...state, isStreaming: false, isThinking: false, error };
+      // Keep the last computed speed badge for the completed turn.
+      const refined =
+        state.tokensPerSec ??
+        estimateTokensPerSec(state.streamStartMs, state.outputChars, now) ??
+        null;
+      return {
+        ...state,
+        isStreaming: false,
+        isThinking: false,
+        error,
+        tokensPerSec: refined,
+      };
     }
     case 'run_resumed':
       return { ...state, isStreaming: true, isThinking: false };
