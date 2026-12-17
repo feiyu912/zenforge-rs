@@ -165,12 +165,28 @@ export function Sidebar({
       }}
     >
       <div className="zf-rail">
+        {collapsed && (
+          <button
+            type="button"
+            className="zf-rail-btn"
+            onClick={onToggleCollapse}
+            title="Expand sidebar (⌘B)"
+            aria-label="Expand sidebar"
+          >
+            <ChevronRight size={18} strokeWidth={1.8} />
+          </button>
+        )}
         {navItems.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
             className={`zf-rail-btn${section === id ? ' active' : ''}`}
-            onClick={() => onSection(id)}
+            onClick={() => {
+              if (id === 'chat' && collapsed) {
+                onToggleCollapse?.();
+              }
+              onSection(id);
+            }}
             title={label}
             aria-label={label}
           >
