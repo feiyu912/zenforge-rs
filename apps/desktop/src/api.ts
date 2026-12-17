@@ -483,6 +483,7 @@ export interface McpServerInfo {
   name: string;
   command: string;
   args: string[];
+  env?: Record<string, string>;
   enabled: boolean;
   created_at: string;
 }
@@ -494,6 +495,30 @@ export interface McpPreset {
   category: string;
   description: string;
   featured: boolean;
+}
+
+export interface ImportMcpResponse {
+  imported: McpServerInfo[];
+  count: number;
+}
+
+export interface RegistryServerItem {
+  name: string;
+  title: string;
+  description: string;
+  version: string;
+  repository_url?: string | null;
+  registry_type: string;
+  install_command?: string | null;
+  install_args: string[];
+  required_env: string[];
+}
+
+export interface RegistryResponse {
+  servers: RegistryServerItem[];
+  count?: number;
+  offline?: boolean;
+  error?: string;
 }
 
 export interface PairingInfo {
@@ -709,8 +734,21 @@ export const api = {
     post<{ ok: boolean; skill?: SkillInfo }>('/skills', payload),
   mcpServers: () =>
     get<{ servers: McpServerInfo[]; presets: McpPreset[] }>('/mcp/servers'),
-  addMcpServer: (payload: { name: string; command: string; args?: string[] }) =>
-    post<McpServerInfo>('/mcp/servers', payload),
+  addMcpServer: (payload: {
+    name: string;
+    command: string;
+    args?: string[];
+    env?: Record<string, string>;
+  }) => post<McpServerInfo>('/mcp/servers', payload),
+  importMcp: (raw: string) =>
+    post<ImportMcpResponse>('/mcp/import', { raw }),
+  mcpRegistry: (query?: string, limit?: number) => {
+    const params = new URLSearchParams();
+    if (query && query.trim()) params.set('q', query.trim());
+    if (limit) params.set('limit', String(limit));
+    const qs = params.toString();
+    return get<RegistryResponse>(qs ? `/mcp/registry?${qs}` : '/mcp/registry');
+  },
   pairingStart: () => post<PairingInfo>('/pairing/start'),
   pairingComplete: (code: string, deviceName?: string) =>
     post<PairingCompleteResponse>('/pairing/complete', {
