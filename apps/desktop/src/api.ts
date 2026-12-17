@@ -625,6 +625,14 @@ export class WebSocketMux {
 
 /** Estimated characters-per-token ratio used for live output-speed display. */
 export const LIVE_CHARS_PER_TOKEN = 3.5;
+/** Minimum elapsed stream window before a speed estimate is trustworthy. */
+export const MIN_SPEED_WINDOW_MS = 350;
+/** Minimum streamed characters before a speed estimate is trustworthy. */
+export const MIN_SPEED_CHARS = 12;
+/** Ceiling for the client-side chars/second heuristic (not exact tokens). */
+export const MAX_ESTIMATED_TOKENS_PER_SEC = 600;
+/** Ceiling for exact server-reported usage speed. */
+export const MAX_REPORTED_TOKENS_PER_SEC = 1000;
 
 export function emptyLiveState(runId: string | null = null): LiveRunState {
   return {
@@ -650,9 +658,30 @@ export function estimateTokensPerSec(
   chars: number,
   nowMs = Date.now(),
 ): number | null {
-  if (startMs == null || chars <= 0) return null;
-  const elapsedSec = Math.max(0.05, (nowMs - startMs) / 1000);
-  return chars / LIVE_CHARS_PER_TOKEN / elapsedSec;
+  if (startMs == null || chars < MIN_SPEED_CHARS) return null;
+  const elapsedMs = nowMs - startMs;
+  if (elapsedMs < MIN_SPEED_WINDOW_MS) return null;
+  const estimate = chars / LIVE_CHARS_PER_TOKEN / (elapsedMs / 1000);
+  if (!Number.isFinite(estimate) || estimate <= 0) return null;
+  return Math.min(estimate, MAX_ESTIMATED_TOKENS_PER_SEC);
+}
+
+/** Server usage speed from exact output tokens; null until the window is measurable. */
+export function reportedTokensPerSec(
+  startMs: number | null,
+  outputTokens: number,
+  nowMs = Date.now(),
+): number | null {
+  if (startMs == null || outputTokens <= 0) return null;
+  const elapsedMs = nowMs - startMs;
+  if (elapsedMs < MIN_SPEED_WINDOW_MS) return null;
+  const speed = outputTokens / (elapsedMs / 1000);
+  if (!Number.isFinite(speed) || speed <= 0) return null;
+  return Math.min(speed, MAX_REPORTED_TOKENS_PER_SEC);
+}
+
+function isValidSpeed(value: number | null | undefined): value is number {
+  return value != null && Number.isFinite(value) && value > 0;
 }
 
 export function liveTokensPerSec(state: LiveRunState, nowMs = Date.now()): number | null {
@@ -748,10 +777,7 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
       const outputTokens = output || state.outputTokens;
       // Refine the speed estimate with exact provider output tokens when the
       // stream has produced a measurable elapsed window.
-      const refined =
-        outputTokens > 0 && state.streamStartMs != null
-          ? outputTokens / Math.max(0.05, (now - state.streamStartMs) / 1000)
-          : null;
+      const refined = reportedTokensPerSec(state.streamStartMs, outputTokens, now);
       return {
         ...state,
         inputTokens: input || state.inputTokens,
@@ -780,7 +806,7 @@ export function applyLiveEvent(state: LiveRunState, ev: any): LiveRunState {
         isStreaming: false,
         isThinking: false,
         error,
-        tokensPerSec: refined,
+        tokensPerSec: isValidSpeed(refined) ? refined : null,
       };
     }
     case 'run_resumed':

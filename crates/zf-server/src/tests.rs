@@ -2038,6 +2038,50 @@ async fn get_run_history_is_404_for_unknown_run() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn orphaned_non_terminal_checkpoint_reports_interrupted() {
+    use zf_core::Message;
+    use zf_store::{Checkpoint, CheckpointState, CheckpointStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store) = sqlite_session_state(dir.path());
+    let run_id = RunId::new();
+    // A checkpoint left in `ModelTurn` by a server process that is gone: the
+    // in-memory run table of this fresh state has no entry for it.
+    store
+        .save(&Checkpoint {
+            run_id: run_id.clone(),
+            seq: 3,
+            state: CheckpointState::ModelTurn,
+            messages: vec![Message::user("still there?")],
+        })
+        .await
+        .unwrap();
+    assert!(state.run_status(&run_id.0).is_none());
+
+    let app = build_router(state);
+
+    let response = app.clone().oneshot(get_request("/runs")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = response_json(response).await;
+    let entry = listed["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["run_id"] == run_id.0.as_str())
+        .cloned()
+        .expect("persisted checkpoint must be listed");
+    assert_eq!(entry["status"], "interrupted", "{listed}");
+
+    let response = app
+        .oneshot(get_request(&format!("/runs/{}/history", run_id.0)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = response_json(response).await;
+    assert_eq!(history["status"], "interrupted", "{history}");
+}
+
 /// Builds state whose scripted model produces one turn with intermediate
 /// narration + tool call + final answer, each with reported token usage.
 fn structured_history_state(dir: &Path) -> AppState {
