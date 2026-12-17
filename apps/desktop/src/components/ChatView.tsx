@@ -933,8 +933,10 @@ function PillComposer({
 }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const sandboxRef = useRef<HTMLDivElement>(null);
   const [modelOpen, setModelOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
+  const [sandboxOpen, setSandboxOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
 
@@ -952,16 +954,20 @@ function PillComposer({
   }, [value]);
 
   useEffect(() => {
-    if (!modelOpen && !effortOpen) return;
+    if (!modelOpen && !effortOpen && !sandboxOpen) return;
     const onDown = (ev: MouseEvent) => {
-      if (popRef.current && !popRef.current.contains(ev.target as Node)) {
+      const target = ev.target as Node;
+      if (popRef.current && !popRef.current.contains(target)) {
         setModelOpen(false);
         setEffortOpen(false);
+      }
+      if (sandboxRef.current && !sandboxRef.current.contains(target)) {
+        setSandboxOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [modelOpen, effortOpen]);
+  }, [modelOpen, effortOpen, sandboxOpen]);
 
   const activeProfile =
     modelConfig?.active_profile ||
@@ -1100,12 +1106,14 @@ function PillComposer({
                 borderTop: '1px solid var(--border-color)',
               }}
             >
-              <div ref={popRef} style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <div ref={popRef} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <div style={{ position: 'relative' }}>
                 <button
                   type="button"
                   onClick={() => {
                     setModelOpen((v) => !v);
                     setEffortOpen(false);
+                    setSandboxOpen(false);
                   }}
                   style={{
                     display: 'inline-flex',
@@ -1133,29 +1141,6 @@ function PillComposer({
                       {activeProfileObj.provider}
                     </span>
                   )}
-                  <ChevronDown size={12} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEffortOpen((v) => !v);
-                    setModelOpen(false);
-                  }}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '4px 9px',
-                    borderRadius: 999,
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--surface-bg)',
-                    fontSize: 12,
-                    color: 'var(--text-secondary)',
-                  }}
-                  title="Reasoning effort"
-                >
-                  <Brain size={12} />
-                  {effortLabel(effort)}
                   <ChevronDown size={12} />
                 </button>
 
@@ -1270,6 +1255,33 @@ function PillComposer({
                     )}
                   </div>
                 )}
+                </div>
+
+                <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEffortOpen((v) => !v);
+                    setModelOpen(false);
+                    setSandboxOpen(false);
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="Reasoning effort"
+                >
+                  <Brain size={12} />
+                  {effortLabel(effort)}
+                  <ChevronDown size={12} />
+                </button>
 
                 {effortOpen && (
                   <div
@@ -1317,6 +1329,7 @@ function PillComposer({
                     })}
                   </div>
                 )}
+                </div>
               </div>
 
               <SpeedBadge liveState={liveState} />
@@ -1341,28 +1354,101 @@ function PillComposer({
                 onCompacted={onCompacted}
               />
 
-              <select
-                value={sandboxMode}
-                onChange={(e) => onSandboxModeChange(e.target.value as SandboxMode)}
-                title="Sandbox mode"
-                aria-label="Sandbox mode"
-                style={{
-                  padding: '4px 8px',
-                  borderRadius: 999,
-                  border: '1px solid var(--border-color)',
-                  background: 'var(--surface-bg)',
-                  fontSize: 12,
-                  color: 'var(--text-secondary)',
-                  outline: 'none',
-                  cursor: 'pointer',
-                }}
-              >
-                {SANDBOX_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </select>
+              <div ref={sandboxRef} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSandboxOpen((v) => !v);
+                    setModelOpen(false);
+                    setEffortOpen(false);
+                  }}
+                  title="Execution permission mode"
+                  aria-label="Sandbox mode"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <span>
+                    {sandboxMode === 'default'
+                      ? 'Auto'
+                      : sandboxMode === 'read-only'
+                        ? 'Read Only'
+                        : sandboxMode === 'workspace-write'
+                          ? 'Workspace'
+                          : 'Full Access'}
+                  </span>
+                  <ChevronDown size={12} />
+                </button>
+                {sandboxOpen && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      zIndex: 60,
+                      left: 0,
+                      bottom: 'calc(100% + 6px)',
+                      minWidth: 230,
+                      background: 'var(--canvas-bg)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 12,
+                      boxShadow: 'var(--shadow-pop)',
+                      padding: 6,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                    }}
+                  >
+                    {(
+                      [
+                        { id: 'default', label: 'Auto', desc: 'Safe defaults, ask before risky shell' },
+                        { id: 'read-only', label: 'Read Only', desc: 'Inspect & answer without file edits' },
+                        { id: 'workspace-write', label: 'Workspace', desc: 'Edit files inside current workspace' },
+                        { id: 'full-access', label: 'Full Access', desc: 'Unrestricted shell & filesystem' },
+                      ] as const
+                    ).map((item) => {
+                      const active = sandboxMode === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            onSandboxModeChange(item.id);
+                            setSandboxOpen(false);
+                          }}
+                          style={{
+                            textAlign: 'left',
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            background: active ? 'var(--surface-active)' : undefined,
+                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                          }}
+                        >
+                          <span style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                            <span style={{ fontSize: 12.5, fontWeight: active ? 600 : 500 }}>
+                              {item.label}
+                            </span>
+                            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              {item.desc}
+                            </span>
+                          </span>
+                          {active && <Check size={13} color="var(--accent)" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
               <div style={{ flex: 1 }} />
 
