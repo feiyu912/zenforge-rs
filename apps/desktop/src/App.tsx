@@ -79,6 +79,7 @@ export function App() {
   const [streamingRunId, setStreamingRunId] = useState<string | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [botUnreadCount, setBotUnreadCount] = useState(0);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfig | null>(null);
   const [activeWorkspace, setActiveWorkspace] = useState('');
@@ -109,6 +110,7 @@ export function App() {
   const lastSeqRef = useRef<number | null>(null);
   const finishingRef = useRef<boolean>(false);
   const lastTokensPerSecRef = useRef<number | null>(null);
+  const seenInboxIdsRef = useRef<Set<string> | null>(null);
 
   activeRunIdRef.current = activeRunId;
 
@@ -165,10 +167,44 @@ export function App() {
     }
   }, []);
 
+  const refreshBotInbox = useCallback(async () => {
+    try {
+      const res = await api.botsInbox();
+      const items = res.items ?? [];
+      setBotUnreadCount(res.unread_count ?? 0);
+      const seen = seenInboxIdsRef.current;
+      if (!seen) {
+        // Seed on first load so existing unread items do not re-notify.
+        seenInboxIdsRef.current = new Set(items.map((it) => it.id));
+        return;
+      }
+      for (const item of items) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (
+          !item.read &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
+          try {
+            new Notification(`${item.bot_name || 'Bot'}: ${item.title || 'New update'}`, {
+              body: item.summary || undefined,
+            });
+          } catch {
+            /* notification failures are non-fatal */
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const loadInitial = useCallback(async () => {
     await Promise.all([
       refreshRuns(),
       refreshApprovals(),
+      refreshBotInbox(),
       api
         .getRuntimeConfig()
         .then((cfg) => {
@@ -185,7 +221,12 @@ export function App() {
         .then((cfg) => setModelConfig(cfg))
         .catch(() => {}),
     ]);
-  }, [refreshRuns, refreshApprovals]);
+  }, [refreshRuns, refreshApprovals, refreshBotInbox]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => void refreshBotInbox(), 15000);
+    return () => window.clearInterval(timer);
+  }, [refreshBotInbox]);
 
   const loadHistory = useCallback(async (id: string): Promise<HistoryEvent | null> => {
     setHistoryLoading(true);
@@ -689,6 +730,7 @@ export function App() {
         width={sidebarWidth}
         mobileOpen={mobileDrawerOpen}
         onMobileClose={() => setMobileDrawerOpen(false)}
+        botUnreadCount={botUnreadCount}
       />
 
       {!sidebarCollapsed && (

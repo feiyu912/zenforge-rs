@@ -115,10 +115,80 @@ export interface BotInfo {
   allow_overlap: boolean;
   enabled: boolean;
   last_scheduled_at?: string | null;
+  /** URL-style handle auto-slugged from `name` when empty. */
+  handle: string;
+  /** Emoji or short glyph shown beside the bot's name. */
+  avatar: string;
+  /** The bot's dedicated persistent conversation thread. */
+  thread_run_id?: string | null;
+  model_override?: string | null;
+  reasoning_effort?: string | null;
+  enabled_tools: string[];
+  enabled_skills: string[];
+  allow_computer_use: boolean;
+  notify_on_complete: boolean;
+  notify_on_approval: boolean;
+  unread_count: number;
+  /** Computed by the server: `working`, `waiting_approval`, `paused` or `idle`. */
+  live_status?: 'working' | 'waiting_approval' | 'paused' | 'idle' | string;
   created_at: string;
   updated_at: string;
   activity?: BotActivity[];
   memories?: BotMemory[];
+}
+
+/** One proactive inbox entry: a bot report, error, approval prompt or alert. */
+export interface BotInboxItem {
+  id: string;
+  bot_id: string;
+  bot_name: string;
+  bot_avatar: string;
+  bot_handle: string;
+  run_id?: string | null;
+  /** `report`, `error`, `approval` or `alert`. */
+  kind: string;
+  title: string;
+  summary: string;
+  read: boolean;
+  created_at: string;
+}
+
+export interface BotInboxResponse {
+  items: BotInboxItem[];
+  unread_count: number;
+}
+
+/** One curated starter template served by `GET /bots/templates`. */
+export interface BotTemplate {
+  id: string;
+  name: string;
+  handle: string;
+  avatar: string;
+  description: string;
+  instructions: string;
+  schedule_spec?: string | null;
+  allow_computer_use: boolean;
+  notify_on_complete: boolean;
+  notify_on_approval: boolean;
+}
+
+/** The draft produced by `POST /bots/parse-natural`. */
+export interface ParsedBotDraft {
+  name: string;
+  handle: string;
+  avatar: string;
+  description: string;
+  instructions: string;
+  schedule_spec?: string | null;
+  allow_computer_use: boolean;
+}
+
+export interface BotThreadResponse {
+  bot_id: string;
+  thread_run_id?: string | null;
+  live_status: 'working' | 'waiting_approval' | 'paused' | 'idle' | string;
+  history?: HistoryEvent | null;
+  pending_approvals: ApprovalItem[];
 }
 
 export interface BotActivity {
@@ -513,16 +583,39 @@ export const api = {
     post<{ ok: boolean }>(`/approvals/${encodeURIComponent(id)}`, { decision }),
   bots: () => get<{ bots: BotInfo[] }>('/bots'),
   bot: (id: string) => get<BotInfo>(`/bots/${encodeURIComponent(id)}`),
+  createBot: (payload: Partial<BotInfo>) => post<BotInfo>('/bots', payload),
   updateBot: (id: string, payload: Partial<BotInfo>) =>
     post<BotInfo>(`/bots/${encodeURIComponent(id)}`, payload),
+  deleteBot: (id: string) =>
+    request<{ ok: boolean }>('DELETE', `/bots/${encodeURIComponent(id)}`),
   toggleBot: (id: string, enabled: boolean) =>
     post<BotInfo>(`/bots/${encodeURIComponent(id)}/toggle`, { enabled }),
-  triggerBot: (id: string) =>
-    post<{ ok: boolean; activity?: BotActivity }>(`/bots/${encodeURIComponent(id)}/trigger`),
+  triggerBot: (id: string, prompt?: string) =>
+    post<{ ok?: boolean; activity?: BotActivity; run_id?: string }>(
+      `/bots/${encodeURIComponent(id)}/trigger`,
+      prompt ? { prompt } : {},
+    ),
   botActivity: (id: string) =>
     get<{ activity: BotActivity[] }>(`/bots/${encodeURIComponent(id)}/activity`),
-  botMemories: (id: string) =>
-    get<{ memories: BotMemory[] }>(`/bots/${encodeURIComponent(id)}/memories`),
+  botMemories: (namespace: string) =>
+    get<{ memories: BotMemory[] }>(
+      `/memories?scope=project&project=${encodeURIComponent(namespace)}`,
+    ),
+  botThread: (id: string) =>
+    get<BotThreadResponse>(`/bots/${encodeURIComponent(id)}/thread`),
+  sendBotMessage: (id: string, message: string) =>
+    post<{ accepted: boolean; run_id: string; activity_id: string }>(
+      `/bots/${encodeURIComponent(id)}/message`,
+      { message },
+    ),
+  markBotRead: (id: string) =>
+    post<{ ok: boolean }>(`/bots/${encodeURIComponent(id)}/read`),
+  botsInbox: () => get<BotInboxResponse>('/bots/inbox'),
+  markInboxRead: (itemId: string) =>
+    post<{ ok: boolean }>(`/bots/inbox/${encodeURIComponent(itemId)}/read`),
+  botTemplates: () => get<{ templates: BotTemplate[] }>('/bots/templates'),
+  parseNaturalBot: (prompt: string) =>
+    post<ParsedBotDraft>('/bots/parse-natural', { prompt }),
   memories: (scope = 'all', q = '') =>
     get<{ memories: MemoryEntry[] }>(
       `/memories?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`,
