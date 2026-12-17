@@ -497,6 +497,128 @@ a:hover {
   overflow-y: auto;
 }
 
+/* Collapsible group for consecutive web_search / web_fetch steps */
+.zf-web-group {
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  border-radius: 12px;
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+.zf-web-group.is-running {
+  border-color: var(--accent-soft);
+}
+.zf-web-group-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px 6px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+  border-radius: 12px;
+}
+.zf-web-group-head:hover {
+  background: var(--surface-hover);
+}
+.zf-web-group-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.zf-web-group-label {
+  font-weight: 550;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+}
+.zf-web-group-ellipsis {
+  display: inline-block;
+  width: 12px;
+  text-align: left;
+  overflow: hidden;
+  animation: zf-web-ellipsis 1.4s steps(4, end) infinite;
+}
+.zf-web-group-ellipsis::before {
+  content: '';
+  animation: zf-web-ellipsis-dots 1.4s steps(4, end) infinite;
+}
+.zf-web-group-preview {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.zf-web-group-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.zf-web-group-note.is-failed {
+  color: var(--diff-del-text);
+  font-weight: 550;
+}
+.zf-web-group-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.zf-web-group-chevron {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.zf-web-group.is-running .zf-web-group-preview {
+  color: var(--text-secondary);
+}
+.zf-web-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--border-color);
+  border-radius: 0;
+  background: var(--surface-bg);
+}
+.zf-web-group-list .zf-card {
+  margin-bottom: 0 !important;
+}
+@keyframes zf-web-ellipsis {
+  0% { width: 0; }
+  100% { width: 12px; }
+}
+@keyframes zf-web-ellipsis-dots {
+  0% { content: ''; }
+  25% { content: '.'; }
+  50% { content: '..'; }
+  75% { content: '...'; }
+  100% { content: '...'; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .zf-web-group-ellipsis,
+  .zf-web-group-ellipsis::before {
+    animation: none;
+  }
+  .zf-web-group-ellipsis {
+    width: auto;
+  }
+  .zf-web-group-ellipsis::before {
+    content: '…';
+  }
+}
+
 /* ---------- Subagent & Team DAG cards ---------- */
 .zf-subagent-card {
   border-color: rgba(99, 102, 241, 0.32);
@@ -699,6 +821,32 @@ a:hover {
 .zf-composer-wrap {
   flex: 0 0 auto;
   padding: 10px 24px 18px;
+}
+.zf-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: nowrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-color);
+}
+.zf-composer-tools-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.zf-composer-tools-left::-webkit-scrollbar {
+  display: none;
+}
+.zf-composer-tools-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .zf-composer {
   max-width: 820px;
