@@ -7,7 +7,16 @@
 //! flight. Tools are only registered by the server binary when the operator
 //! passed `--computer-use`; on other platforms the tools answer with a clear
 //! "unsupported" error instead of silently doing nothing.
+//!
+//! On top of the legacy controller sits the Computer Use 2.0 kernel
+//! ([`zf_computer_use::ComputerUseController`]): `GET /computer/capabilities`
+//! reports permissions, mode, lease holder and VLA health; `GET/POST
+//! /computer/config` reads and persists `mode`, `vla_endpoint`,
+//! `remote_screenshot_consent` and `max_vla_rtt_ms` in
+//! `<data_dir>/computer-config.json`; and the `desktop_vla_task` tool routes a
+//! fine-grained pointer/drag task through the VLA with automatic fallback.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,11 +26,17 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use zf_computer_use::{
+    ComputerConfig, ComputerConfigUpdate, ComputerError, SessionId, default_runtime,
+};
 use zf_core::{Result, ZfError};
 use zf_store::LocalArtifactStore;
 use zf_tools::Tool;
 
 use crate::AppState;
+
+/// File name of the persisted computer-use configuration inside the data dir.
+pub const COMPUTER_CONFIG_FILE: &str = "computer-config.json";
 
 /// Shared kill-switch state for desktop computer-use tools and HTTP routes.
 pub struct ComputerUseController {
@@ -74,12 +89,175 @@ impl ComputerUseController {
     }
 }
 
+/// Owns the Computer Use 2.0 kernel controller, its persisted config file and
+/// the live `desktop_vla_task` routing state for one server instance.
+///
+/// The kernel controller shares its [`zf_computer_use::KillSwitch`] with the
+/// legacy [`ComputerUseController`] through [`CrossKillSwitch`]: engaging
+/// either `POST /computer/kill` stops both the discrete tools and any VLA
+/// loop.
+pub struct VlaRuntime {
+    controller: zf_computer_use::ComputerUseController,
+    legacy: Arc<ComputerUseController>,
+    path: PathBuf,
+}
+
+impl VlaRuntime {
+    /// Loads `<data_dir>/computer-config.json` (or defaults), builds the
+    /// kernel controller around the host desktop runtime, and links its kill
+    /// switch to `legacy`.
+    pub fn load(data_dir: &Path, legacy: Arc<ComputerUseController>) -> Self {
+        let (config, path) = load_config(data_dir);
+        let enabled = legacy.is_enabled();
+        let kill_switch = zf_computer_use::KillSwitch::new();
+        kill_switch_engage_if(&kill_switch, legacy.is_killed());
+        let controller = zf_computer_use::ComputerUseController::new(default_runtime(), enabled)
+            .with_kill_switch(kill_switch)
+            .with_config(config);
+        Self {
+            controller,
+            legacy,
+            path,
+        }
+    }
+
+    /// Builds an in-memory runtime (no config file) around the host runtime.
+    pub fn in_memory(legacy: Arc<ComputerUseController>) -> Self {
+        let enabled = legacy.is_enabled();
+        let controller = zf_computer_use::ComputerUseController::new(default_runtime(), enabled);
+        let path = PathBuf::new();
+        Self {
+            controller,
+            legacy,
+            path,
+        }
+    }
+
+    /// The kernel controller.
+    pub fn controller(&self) -> &zf_computer_use::ComputerUseController {
+        &self.controller
+    }
+
+    /// Live config snapshot.
+    pub fn config(&self) -> ComputerConfig {
+        self.controller.config()
+    }
+
+    /// Whether the kill switch is engaged (checks the legacy switch so a
+    /// `POST /computer/kill` stops VLA routing even when only the legacy
+    /// controller holds the flag).
+    pub fn is_killed(&self) -> bool {
+        self.legacy.is_killed() || self.controller.is_killed()
+    }
+
+    /// Engages or releases the shared kill switch and persists nothing (the
+    /// switch is runtime-only).
+    pub fn set_killed(&self, killed: bool) {
+        if killed {
+            self.legacy.kill();
+            self.controller.kill_switch().engage();
+        } else {
+            self.legacy.resume();
+            self.controller.kill_switch().release();
+        }
+    }
+
+    /// Validates and applies a partial config update, persists it, and
+    /// returns the new snapshot.
+    pub async fn apply(
+        &self,
+        update: ComputerConfigUpdate,
+    ) -> std::result::Result<ComputerConfig, String> {
+        let parsed = ComputerConfigUpdate {
+            mode: update.mode.clone(),
+            vla_endpoint: update.vla_endpoint.clone(),
+            remote_screenshot_consent: update.remote_screenshot_consent,
+            max_vla_rtt_ms: update.max_vla_rtt_ms,
+        };
+        let updated = self
+            .controller
+            .apply_config(parsed)
+            .map_err(|error| error.to_string())?;
+        self.persist(&updated).await?;
+        Ok(updated)
+    }
+
+    async fn persist(&self, config: &ComputerConfig) -> std::result::Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        write_config(&self.path, config).await
+    }
+}
+
+/// Engages a fresh [`zf_computer_use::KillSwitch`] when the legacy switch
+/// already starts killed.
+fn kill_switch_engage_if(switch: &zf_computer_use::KillSwitch, killed: bool) {
+    if killed {
+        switch.engage();
+    }
+}
+
+/// Loads `<data_dir>/computer-config.json` when present, falling back to
+/// defaults on a missing or malformed file.
+fn load_config(data_dir: &Path) -> (ComputerConfig, PathBuf) {
+    let path = data_dir.join(COMPUTER_CONFIG_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<ComputerConfig>(&bytes) {
+            Ok(config) => (config, path),
+            Err(error) => {
+                eprintln!(
+                    "ignoring malformed {}: {error}; using defaults",
+                    path.display()
+                );
+                (ComputerConfig::default(), path)
+            }
+        },
+        Err(_) => (ComputerConfig::default(), path),
+    }
+}
+
+/// Writes the config to disk (creating the data dir as needed) and restricts
+/// the file to the owner on Unix.
+async fn write_config(path: &Path, config: &ComputerConfig) -> std::result::Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|error| format!("serialize computer config: {error}"))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| format!("create data dir: {error}"))?;
+    }
+    tokio::fs::write(path, bytes)
+        .await
+        .map_err(|error| format!("write {}: {error}", path.display()))?;
+    restrict_permissions(path).map_err(|error| format!("chmod {}: {error}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// `GET /computer/status` — reports the switch state and host platform.
 pub(crate) async fn status(State(state): State<AppState>) -> Json<Value> {
     let controller = &state.computer_use;
+    let killed = state
+        .computer_vla
+        .as_ref()
+        .map(|vla| vla.is_killed())
+        .unwrap_or_else(|| controller.is_killed());
     Json(json!({
         "enabled": controller.is_enabled(),
-        "killed": controller.is_killed(),
+        "killed": killed,
         "browser_enabled": controller.browser_enabled(),
         "platform": std::env::consts::OS,
     }))
@@ -157,6 +335,9 @@ fn artifact_id_from_output(output: &str) -> Option<String> {
 pub(crate) async fn kill(State(state): State<AppState>) -> Json<Value> {
     let controller = &state.computer_use;
     controller.kill();
+    if let Some(vla) = state.computer_vla.as_ref() {
+        vla.set_killed(true);
+    }
     Json(json!({
         "enabled": controller.is_enabled(),
         "killed": controller.is_killed(),
@@ -167,10 +348,64 @@ pub(crate) async fn kill(State(state): State<AppState>) -> Json<Value> {
 pub(crate) async fn resume(State(state): State<AppState>) -> Json<Value> {
     let controller = &state.computer_use;
     controller.resume();
+    if let Some(vla) = state.computer_vla.as_ref() {
+        vla.set_killed(false);
+    }
     Json(json!({
         "enabled": controller.is_enabled(),
         "killed": controller.is_killed(),
     }))
+}
+
+/// `GET /computer/capabilities` — platform, permissions, mode, lease holder,
+/// kill-switch state, VLA endpoint health and latency budget.
+pub(crate) async fn capabilities(State(state): State<AppState>) -> Response {
+    let Some(vla) = state.computer_vla.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "computer-use kernel is not managed" })),
+        )
+            .into_response();
+    };
+    let mut report = vla.controller().capability_report().await;
+    report.killed = vla.is_killed();
+    Json(report).into_response()
+}
+
+/// `GET /computer/config` — live `mode`, `vla_endpoint`,
+/// `remote_screenshot_consent` and `max_vla_rtt_ms`.
+pub(crate) async fn get_config(State(state): State<AppState>) -> Response {
+    let Some(vla) = state.computer_vla.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "computer-use kernel is not managed" })),
+        )
+            .into_response();
+    };
+    Json(vla.config()).into_response()
+}
+
+/// `POST /computer/config` — validates, applies and persists a partial
+/// config update. `400` on bad input.
+pub(crate) async fn set_config(
+    State(state): State<AppState>,
+    Json(body): Json<ComputerConfigUpdate>,
+) -> Response {
+    let Some(vla) = state.computer_vla.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "computer-use kernel is not managed" })),
+        )
+            .into_response();
+    };
+    match vla.apply(body).await {
+        Ok(config) => Json(config).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// Shared pre-flight check: refuse when the kill switch is engaged or when
@@ -441,6 +676,97 @@ impl Tool for DesktopActionTool {
     }
 }
 
+/// Runs a fine-grained pointer/drag task through the Computer Use 2.0 kernel.
+///
+/// Delegates to [`zf_computer_use::ComputerUseController::vla_task`]: routes by
+/// the persisted `mode`, gates remote endpoints on `remote_screenshot_consent`,
+/// enforces the latency budget and the shared kill switch, and falls back to
+/// the traditional path automatically (in `Auto` mode) when the VLA is
+/// unconfigured, unconsented, unhealthy or fails.
+pub struct DesktopVlaTaskTool {
+    runtime: Arc<VlaRuntime>,
+}
+
+impl DesktopVlaTaskTool {
+    pub fn new(runtime: Arc<VlaRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+#[async_trait]
+impl Tool for DesktopVlaTaskTool {
+    fn name(&self) -> &str {
+        "desktop_vla_task"
+    }
+
+    fn description(&self) -> &str {
+        "Run a fine-grained desktop pointer/drag sub-task (e.g. dragging a slider) through the \
+         configured VLA backend, falling back to traditional discrete control when the VLA is \
+         unavailable, unconsented, unhealthy or fails."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "instruction": {
+                    "type": "string",
+                    "description": "Short, concrete pointer/drag instruction for the VLA"
+                },
+                "max_cycles": {
+                    "type": "integer",
+                    "description": "Maximum observe/predict cycles (defaults to 30)",
+                    "minimum": 0
+                }
+            },
+            "required": ["instruction"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        if self.runtime.is_killed() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is stopped by the kill switch; resume it from the console \
+                 (POST /computer/resume) before trying again"
+                    .into(),
+            ));
+        }
+        if !self.runtime.legacy.is_enabled() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is disabled; start the server with --computer-use".into(),
+            ));
+        }
+        let instruction = args
+            .get("instruction")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ZfError::Tool("missing non-empty string field `instruction`".into()))?;
+        let max_cycles = optional_int(&args, "max_cycles")?.unwrap_or(0);
+        let max_cycles = if max_cycles < 0 {
+            0
+        } else {
+            max_cycles as usize
+        };
+        let outcome = self
+            .runtime
+            .controller()
+            .vla_task(SessionId::new(), instruction, max_cycles)
+            .await
+            .map_err(|error| match error {
+                ComputerError::Killed => ZfError::Tool(
+                    "desktop computer-use is stopped by the kill switch; resume it from the \
+                     console (POST /computer/resume) before trying again"
+                        .into(),
+                ),
+                other => ZfError::Tool(other.to_string()),
+            })?;
+        Ok(serde_json::to_value(&outcome)
+            .map_err(|error| ZfError::Tool(format!("serialize task outcome: {error}")))?
+            .to_string())
+    }
+}
+
 fn required_int(args: &Value, field: &str) -> Result<i64> {
     match args.get(field) {
         Some(value) => value
@@ -685,6 +1011,219 @@ mod tests {
             .uri(uri)
             .body(Body::empty())
             .unwrap()
+    }
+
+    fn json_request(method: &str, uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn capabilities_reports_platform_mode_and_ok_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state_with_computer_use(dir.path(), true));
+
+        let response = app
+            .oneshot(request("GET", "/computer/capabilities"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["platform"], json!(std::env::consts::OS));
+        assert_eq!(body["enabled"], json!(true));
+        assert_eq!(body["killed"], json!(false));
+        assert_eq!(body["mode"], json!("auto"));
+        assert_eq!(body["effective_mode"], json!("traditional"));
+        assert_eq!(body["remote_screenshot_consent"], json!(false));
+        assert_eq!(body["max_vla_rtt_ms"], json!(1500));
+        assert!(body["vla_endpoint"].is_null());
+        assert!(body["lease_holder"].is_null());
+        assert!(body["permissions"].is_object());
+    }
+
+    #[tokio::test]
+    async fn config_roundtrips_and_persists_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state_with_computer_use(dir.path(), true));
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/config"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["mode"], json!("auto"));
+        assert_eq!(body["vla_endpoint"], json!(""));
+        assert_eq!(body["remote_screenshot_consent"], json!(false));
+        assert_eq!(body["max_vla_rtt_ms"], json!(1500));
+
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/computer/config",
+                json!({
+                    "mode": "local_vla",
+                    "vla_endpoint": "http://127.0.0.1:8765",
+                    "remote_screenshot_consent": true,
+                    "max_vla_rtt_ms": 900
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["mode"], json!("local_vla"));
+        assert_eq!(body["vla_endpoint"], json!("http://127.0.0.1:8765"));
+        assert_eq!(body["remote_screenshot_consent"], json!(true));
+        assert_eq!(body["max_vla_rtt_ms"], json!(900));
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/config"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["mode"], json!("local_vla"));
+        assert_eq!(body["vla_endpoint"], json!("http://127.0.0.1:8765"));
+        assert_eq!(body["remote_screenshot_consent"], json!(true));
+        assert_eq!(body["max_vla_rtt_ms"], json!(900));
+
+        let persisted = std::fs::read_to_string(dir.path().join(COMPUTER_CONFIG_FILE)).unwrap();
+        let persisted: Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(persisted["mode"], json!("local_vla"));
+        assert_eq!(persisted["vla_endpoint"], json!("http://127.0.0.1:8765"));
+        assert_eq!(persisted["remote_screenshot_consent"], json!(true));
+        assert_eq!(persisted["max_vla_rtt_ms"], json!(900));
+
+        // A partial update keeps the stored values it does not mention.
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/computer/config",
+                json!({ "max_vla_rtt_ms": 1200 }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["mode"], json!("local_vla"));
+        assert_eq!(body["vla_endpoint"], json!("http://127.0.0.1:8765"));
+        assert_eq!(body["remote_screenshot_consent"], json!(true));
+        assert_eq!(body["max_vla_rtt_ms"], json!(1200));
+    }
+
+    #[tokio::test]
+    async fn config_rejects_invalid_mode_and_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state_with_computer_use(dir.path(), true));
+
+        for payload in [
+            json!({ "mode": "bogus" }),
+            json!({ "vla_endpoint": "ftp://nope" }),
+            json!({ "max_vla_rtt_ms": 0 }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(json_request("POST", "/computer/config", payload.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {payload}"
+            );
+            assert!(response_json(response).await["error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_and_config_return_404_without_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state(dir.path()));
+
+        for uri in ["/computer/capabilities", "/computer/config"] {
+            let response = app.clone().oneshot(request("GET", uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_switch_is_shared_between_legacy_and_kernel_and_task_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let app = crate::build_router(state);
+
+        // Engage through the HTTP route, verify the kernel sees it.
+        app.clone()
+            .oneshot(request("POST", "/computer/kill"))
+            .await
+            .unwrap();
+        assert!(vla.is_killed());
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/capabilities"))
+            .await
+            .unwrap();
+        assert_eq!(response_json(response).await["killed"], json!(true));
+
+        // The task tool refuses while the kill switch is engaged.
+        let tool = DesktopVlaTaskTool::new(Arc::clone(&vla));
+        let error = tool
+            .call(json!({ "instruction": "drag the slider" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kill switch"), "{error}");
+
+        app.clone()
+            .oneshot(request("POST", "/computer/resume"))
+            .await
+            .unwrap();
+        assert!(!vla.is_killed());
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/capabilities"))
+            .await
+            .unwrap();
+        assert_eq!(response_json(response).await["killed"], json!(false));
+
+        // With no VLA endpoint configured, Auto mode falls back to traditional.
+        let output = tool
+            .call(json!({ "instruction": "drag the slider" }))
+            .await
+            .unwrap();
+        let outcome: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(outcome["backend"], json!("traditional"));
+        assert!(outcome["fallback_reason"].is_string());
+    }
+
+    #[tokio::test]
+    async fn vla_task_tool_requires_instruction_and_enabled_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let enabled = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(enabled.computer_vla.as_ref().unwrap());
+        let tool = DesktopVlaTaskTool::new(vla);
+        assert!(tool.call(json!({})).await.is_err());
+        assert!(tool.call(json!({ "instruction": "   " })).await.is_err());
+
+        let disabled = crate::tests::demo_state_with_computer_use(dir.path(), false);
+        let vla = Arc::clone(disabled.computer_vla.as_ref().unwrap());
+        let tool = DesktopVlaTaskTool::new(vla);
+        let error = tool
+            .call(json!({ "instruction": "click" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disabled"), "{error}");
     }
 
     async fn response_json(response: axum::response::Response) -> Value {

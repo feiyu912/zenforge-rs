@@ -54,9 +54,11 @@ pub(crate) fn demo_state(dir: &Path) -> AppState {
 
 /// `demo_state` with the desktop computer-use controller wired to `enabled`.
 pub(crate) fn demo_state_with_computer_use(dir: &Path, enabled: bool) -> AppState {
-    demo_state(dir).with_computer_use(Arc::new(crate::computer_use::ComputerUseController::new(
-        enabled,
-    )))
+    let controller = Arc::new(crate::computer_use::ComputerUseController::new(enabled));
+    let legacy = Arc::clone(&controller);
+    demo_state(dir)
+        .with_computer_use(controller)
+        .with_computer_vla(Arc::new(crate::computer_use::VlaRuntime::load(dir, legacy)))
 }
 
 fn run_request(uri: &str, prompt: &str) -> Request<Body> {

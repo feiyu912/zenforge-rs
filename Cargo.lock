@@ -2517,6 +2517,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-computer-use"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "zf-config"
 version = "0.1.0"
 dependencies = [
@@ -2745,6 +2759,7 @@ dependencies = [
  "uuid",
  "zf-approval",
  "zf-compaction",
+ "zf-computer-use",
  "zf-core",
  "zf-goals",
  "zf-jobs",

@@ -27,6 +27,7 @@ zf-planner = { path = "../zf-planner" }
 zf-skills = { path = "../zf-skills" }
 zf-mcp = { path = "../zf-mcp" }
 zf-subagent = { path = "../zf-subagent" }
+zf-computer-use = { path = "../zf-computer-use" }
 zf-wire = { workspace = true }
 axum = { version = "0.8.9", features = ["tokio", "ws"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
