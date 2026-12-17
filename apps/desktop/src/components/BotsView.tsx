@@ -13,6 +13,7 @@ import {
   type BotInboxItem,
   type BotInfo,
   type BotTemplate,
+  type ParsedBotDraft,
 } from '../api';
 import BotCreateModal from './BotCreateModal';
 import BotInspectorDrawer from './BotInspectorDrawer';
@@ -29,14 +30,43 @@ import {
 
 type CenterView = { kind: 'inbox' } | { kind: 'bot'; id: string } | { kind: 'none' };
 
-export function BotsView() {
+interface BotsViewProps {
+  /** Bot to select as soon as it appears in the roster (e.g. just created from a run). */
+  initialBotId?: string | null;
+  /** Prefills the create modal (e.g. a routine draft distilled from a run in ChatView). */
+  initialDraft?: ParsedBotDraft | null;
+  /** Called once the initial bot selection has been applied. */
+  onInitialBotConsumed?: () => void;
+  /** Called after a bot was created through the modal. */
+  onBotCreated?: (bot: BotInfo) => void;
+  /** Called when the prefilled create modal is dismissed without creating. */
+  onDraftDismissed?: () => void;
+}
+
+export function BotsView({
+  initialBotId,
+  initialDraft,
+  onInitialBotConsumed,
+  onBotCreated,
+  onDraftDismissed,
+}: BotsViewProps = {}) {
   const [bots, setBots] = useState<BotInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [view, setView] = useState<CenterView>({ kind: 'none' });
+  const [view, setView] = useState<CenterView>(
+    initialBotId ? { kind: 'bot', id: initialBotId } : { kind: 'none' },
+  );
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState<boolean>(Boolean(initialDraft));
+  const [draft, setDraft] = useState<ParsedBotDraft | null>(initialDraft ?? null);
+
+  // An external draft arriving while already mounted opens the modal prefilled.
+  useEffect(() => {
+    if (!initialDraft) return;
+    setDraft(initialDraft);
+    setCreateOpen(true);
+  }, [initialDraft]);
 
   const [inboxItems, setInboxItems] = useState<BotInboxItem[]>([]);
   const [inboxUnread, setInboxUnread] = useState(0);
@@ -78,6 +108,17 @@ export function BotsView() {
     const timer = window.setInterval(() => void loadInbox(), 15000);
     return () => window.clearInterval(timer);
   }, [loadInbox]);
+
+  // When ChatView hands over a freshly created bot id, select it once the
+  // roster contains it, then let App clear the one-shot prop.
+  useEffect(() => {
+    if (!initialBotId || loading) return;
+    if (bots.some((b) => b.id === initialBotId)) {
+      setView({ kind: 'bot', id: initialBotId });
+      setInspectorOpen(false);
+      onInitialBotConsumed?.();
+    }
+  }, [initialBotId, bots, loading, onInitialBotConsumed]);
 
   // Keep the selected bot in sync when the roster refreshes.
   const selectedBot = bots.find((b) => view.kind === 'bot' && b.id === view.id) ?? null;
@@ -344,10 +385,17 @@ export function BotsView() {
 
       <BotCreateModal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        initialDraft={draft}
+        onClose={() => {
+          setCreateOpen(false);
+          if (draft) onDraftDismissed?.();
+          setDraft(null);
+        }}
         onCreated={(bot) => {
           setBots((prev) => [...prev, bot]);
           setView({ kind: 'bot', id: bot.id });
+          setDraft(null);
+          onBotCreated?.(bot);
         }}
       />
     </div>

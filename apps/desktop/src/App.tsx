@@ -11,6 +11,7 @@ import {
   type HistoryEvent,
   type LiveRunState,
   type ModelConfig,
+  type ParsedBotDraft,
   type RunSummary,
   type RuntimeConfig,
   type ThemeId,
@@ -104,6 +105,20 @@ export function App() {
   const [pairError, setPairError] = useState<string | null>(null);
   const [pairCode, setPairCode] = useState('');
   const [reconnectNonce, setReconnectNonce] = useState(0);
+
+  // "Save as Bot": a routine draft distilled from a finished run, handed to
+  // BotsView which opens the create modal prefilled; once created we select
+  // the new bot via `initialBotId`.
+  const [savingAsBot, setSavingAsBot] = useState(false);
+  const [botDraft, setBotDraft] = useState<ParsedBotDraft | null>(null);
+  const [selectBotId, setSelectBotId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const wsRef = useRef<WebSocketMux | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
@@ -407,6 +422,24 @@ export function App() {
     setRightTab('desktop');
     setRightOpen(true);
   }, []);
+
+  const handleSaveAsBot = useCallback(async () => {
+    const runId = activeRunIdRef.current;
+    if (!runId || savingAsBot) return;
+    setSavingAsBot(true);
+    try {
+      const res = await api.saveRunAsBot(runId, { create: false });
+      if (res.created === false && res.draft) {
+        setBotDraft(res.draft);
+        setSelectBotId(null);
+        setSection('automations');
+      }
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Could not distill this conversation');
+    } finally {
+      setSavingAsBot(false);
+    }
+  }, [savingAsBot]);
 
   const handleSubmit = useCallback(
     async (prompt: string) => {
@@ -771,12 +804,24 @@ export function App() {
           onOpenMobileMenu={() => setMobileDrawerOpen(true)}
           onInspectAgent={handleInspectAgent}
           onInspectDesktop={handleInspectDesktop}
+          onSaveAsBot={() => void handleSaveAsBot()}
+          savingAsBot={savingAsBot}
         />
       )}
 
       {section === 'automations' && (
         <div className="zf-main">
-          <BotsView />
+          <BotsView
+            initialBotId={selectBotId}
+            initialDraft={botDraft}
+            onInitialBotConsumed={() => setSelectBotId(null)}
+            onBotCreated={(bot) => {
+              setBotDraft(null);
+              setSelectBotId(bot.id);
+              setToast(`Saved "${bot.name}" as a Bot routine`);
+            }}
+            onDraftDismissed={() => setBotDraft(null)}
+          />
         </div>
       )}
 
@@ -838,6 +883,12 @@ export function App() {
         onDeviceTokenChange={handleDeviceTokenChange}
         onPairComplete={completePairing}
       />
+
+      {toast && (
+        <div className="zf-toast" role="status">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }
