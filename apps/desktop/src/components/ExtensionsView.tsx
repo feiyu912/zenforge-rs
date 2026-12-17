@@ -6,6 +6,7 @@ import {
   type SkillCatalogItem,
   type SkillInfo,
 } from '../api';
+import { McpRegistryPanel } from './McpRegistryPanel';
 
 type SubTab = 'discover' | 'skills' | 'mcp';
 
@@ -683,7 +684,9 @@ export function ExtensionsView() {
             </div>
           </>
         ) : (
-          <div className="zf-grid-2">
+          <>
+            <McpRegistryPanel onImported={load} installedNames={installedServerNames} />
+            <div className="zf-grid-2">
             {filteredServers.map((server) => (
               <div className="zf-ext-card" key={server.id}>
                 <div className="zf-ext-name">
@@ -711,7 +714,8 @@ export function ExtensionsView() {
                 No MCP connectors installed yet.
               </p>
             )}
-          </div>
+            </div>
+          </>
         )}
       </div>
     </div>
