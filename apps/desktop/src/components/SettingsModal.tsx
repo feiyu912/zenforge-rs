@@ -1,27 +1,38 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Brain } from 'lucide-react';
 import {
   api,
+  effortLabel,
+  modelProfileLabel,
   getToken,
   setToken,
   type MemoryEntry,
   type MemoryPolicy,
   type ModelConfig,
+  type ModelConfigDocument,
+  type ModelConfigUpdate,
+  type ModelProbeRequest,
+  type ModelProfile,
+  type ModelProfileInput,
   type PairingInfo,
   type ThemeId,
   type WebConfig,
 } from '../api';
 
+export type SettingsSectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'devices';
+
 export interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  initialSection?: SettingsSectionId;
+  onModelConfigChange?: (cfg: ModelConfig) => void;
   theme?: ThemeId;
   onThemeChange?: (theme: ThemeId) => void;
   deviceToken?: string;
   onDeviceTokenChange?: (token: string) => void;
 }
 
-type SectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'devices';
+type SectionId = SettingsSectionId;
 
 const THEME_KEY = 'zf_theme';
 
@@ -34,16 +45,6 @@ const THEMES: Array<{
   { id: 'obsidian', label: 'Obsidian Dark', colors: ['#111216', '#14161D', '#60A5FA'] },
   { id: 'midnight', label: 'Midnight Slate', colors: ['#131C31', '#16203A', '#7C9BFF'] },
   { id: 'pure-light', label: 'Pure Light', colors: ['#F4F5F7', '#FFFFFF', '#2563EB'] },
-];
-
-const REASONING_EFFORTS: Array<{ value: string; label: string }> = [
-  { value: 'off', label: 'Off' },
-  { value: 'auto', label: 'Auto' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'Extra High' },
-  { value: 'max', label: 'Max' },
 ];
 
 const NAV: Array<{ id: SectionId; label: string; icon?: typeof Brain }> = [
@@ -84,28 +85,116 @@ const MEMORY_SCOPES: Array<{ id: string; label: string }> = [
   { id: 'project', label: 'Project' },
 ];
 
-interface ProfileDraft {
+const EFFORT_ORDER: Array<{ value: string; label: string }> = [
+  { value: 'off', label: 'Off' },
+  { value: 'auto', label: 'Auto' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'Extra High' },
+  { value: 'max', label: 'Max' },
+];
+
+const PROVIDER_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'opencode', label: 'OpenCode' },
+  { value: 'openai', label: 'OpenAI-compatible' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'fake', label: 'Fake (offline)' },
+];
+
+interface ProviderPreset {
   id: string;
+  label: string;
   provider: string;
   base_url: string;
-  api_key: string;
   model: string;
 }
 
-function normalizeProfile(raw: Record<string, unknown>, index: number): ProfileDraft {
-  const pick = (...keys: string[]): string => {
-    for (const key of keys) {
-      const value = raw[key];
-      if (typeof value === 'string' && value) return value;
-    }
-    return '';
-  };
+const PROVIDER_PRESETS: ProviderPreset[] = [
+  { id: 'opencode', label: 'OpenCode', provider: 'opencode', base_url: 'https://opencode.ai/zen/v1', model: 'deepseek-v4.1-flash' },
+  { id: 'deepseek', label: 'DeepSeek', provider: 'openai', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { id: 'openai', label: 'OpenAI', provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'gpt-5.4' },
+  { id: 'anthropic', label: 'Anthropic', provider: 'anthropic', base_url: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
+  { id: 'ollama', label: 'Ollama (Local)', provider: 'openai', base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5-coder:14b' },
+  { id: 'openrouter', label: 'OpenRouter', provider: 'openai', base_url: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
+  { id: 'custom', label: 'Custom OpenAI', provider: 'openai', base_url: '', model: '' },
+];
+
+interface ProfileDraft {
+  id: string;
+  name: string;
+  provider: string;
+  base_url: string;
+  model: string;
+  api_key: string;
+  api_key_set: boolean;
+}
+
+function fromProfile(profile: ModelProfile): ProfileDraft {
   return {
-    id: pick('id', 'name') || `profile-${index + 1}`,
-    provider: pick('provider'),
-    base_url: pick('base_url', 'baseUrl'),
-    api_key: pick('api_key', 'apiKey'),
-    model: pick('model'),
+    id: profile.id,
+    name: profile.name ?? '',
+    provider: profile.provider ?? 'openai',
+    base_url: profile.base_url ?? '',
+    model: profile.model ?? '',
+    api_key: '',
+    api_key_set: Boolean(profile.api_key_set),
+  };
+}
+
+function fromConfigDocument(cfg: ModelConfig): ProfileDraft[] {
+  if (!Array.isArray(cfg.profiles) || cfg.profiles.length === 0) return [];
+  return cfg.profiles.map((raw, i) => {
+    if (typeof raw === 'string') {
+      return {
+        id: `profile-${i + 1}`,
+        name: '',
+        provider: 'openai',
+        base_url: '',
+        model: raw,
+        api_key: '',
+        api_key_set: false,
+      };
+    }
+    const obj = raw as Partial<ModelProfile>;
+    const id = obj.id || `profile-${i + 1}`;
+    return {
+      id,
+      name: obj.name ?? '',
+      provider: obj.provider ?? 'openai',
+      base_url: obj.base_url ?? '',
+      model: obj.model ?? '',
+      api_key: '',
+      api_key_set: Boolean(obj.api_key_set),
+    };
+  });
+}
+
+function profileLabel(draft: ProfileDraft): string {
+  return draft.model || draft.name || draft.id;
+}
+
+function toProfileInput(draft: ProfileDraft): ModelProfileInput {
+  const input: ModelProfileInput = {
+    id: draft.id,
+    provider: draft.provider,
+    base_url: draft.base_url,
+    model: draft.model,
+  };
+  if (draft.name.trim()) input.name = draft.name.trim();
+  if (draft.api_key.trim()) input.api_key = draft.api_key.trim();
+  return input;
+}
+
+function seedDraftFromPreset(preset: ProviderPreset, nextId: string): ProfileDraft {
+  return {
+    id: nextId,
+    name: '',
+    provider: preset.provider,
+    base_url: preset.base_url,
+    model: preset.model,
+    api_key: '',
+    api_key_set: false,
   };
 }
 
@@ -121,12 +210,14 @@ function applyTheme(id: ThemeId) {
 export function SettingsModal({
   open,
   onClose,
+  initialSection,
+  onModelConfigChange,
   theme,
   onThemeChange,
   deviceToken,
   onDeviceTokenChange,
 }: SettingsModalProps) {
-  const [section, setSection] = useState<SectionId>('appearance');
+  const [section, setSection] = useState<SectionId>(initialSection ?? 'appearance');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -146,9 +237,18 @@ export function SettingsModal({
   const [profiles, setProfiles] = useState<ProfileDraft[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string>('');
   const [reasoningEffort, setReasoningEffort] = useState<string>('auto');
+  const [supportedEfforts, setSupportedEfforts] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsSaving, setModelsSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [modelBusyId, setModelBusyId] = useState<string | null>(null);
+  const [probeResults, setProbeResults] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorDraft, setEditorDraft] = useState<ProfileDraft | null>(null);
+  const [editorTesting, setEditorTesting] = useState(false);
+  const [editorTestResult, setEditorTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   const [web, setWeb] = useState<
     Pick<WebConfig, 'searxng_url' | 'exa_api_key' | 'tavily_api_key' | 'brave_api_key'>
@@ -177,28 +277,28 @@ export function SettingsModal({
   const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
   const memoryLoadedRef = useRef(false);
 
-  const currentProfile = useMemo(
-    () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0],
-    [profiles, activeProfileId]
-  );
-
   useEffect(() => {
     if (!open) return;
     memoryLoadedRef.current = false;
     setError(null);
     setNotice(null);
+    setEditorOpen(false);
+    setEditorDraft(null);
+    setEditingId(null);
+    setEditorTestResult(null);
+    setProbeResults({});
+    setSection(initialSection ?? 'appearance');
     setTokenInput(deviceToken ?? getToken());
 
     const loadModels = async () => {
       setModelsLoading(true);
       try {
-        const cfg: ModelConfig = await api.getModelConfig();
-        const list = Array.isArray(cfg.profiles)
-          ? cfg.profiles.map((raw, i) => normalizeProfile(raw ?? {}, i))
-          : [];
+        const cfg: ModelConfigDocument = await api.getModelConfig();
+        const list = fromConfigDocument(cfg);
         setProfiles(list);
-        setActiveProfileId(cfg.active_profile ?? list[0]?.id ?? '');
-        setReasoningEffort(cfg.reasoning_effort ?? 'auto');
+        setActiveProfileId(cfg.active_profile || list[0]?.id || '');
+        setReasoningEffort(cfg.reasoning_effort || 'auto');
+        setSupportedEfforts(Array.isArray(cfg.supported_efforts) ? cfg.supported_efforts : []);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -222,7 +322,7 @@ export function SettingsModal({
 
     void loadModels();
     void loadWeb();
-  }, [open, deviceToken]);
+  }, [open, deviceToken, initialSection]);
 
   const fetchMemories = async (scope: string, q: string) => {
     setMemoriesLoading(true);
@@ -264,52 +364,209 @@ export function SettingsModal({
     onThemeChange?.(id);
   };
 
-  const updateProfile = (id: string, patch: Partial<ProfileDraft>) => {
-    setProfiles((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, ...patch } : p))
-    );
+  const applyDocument = (doc: ModelConfigDocument) => {
+    setProfiles(fromConfigDocument(doc));
+    setActiveProfileId(doc.active_profile || doc.profiles?.[0]?.id || '');
+    setReasoningEffort(doc.reasoning_effort || 'auto');
+    setSupportedEfforts(Array.isArray(doc.supported_efforts) ? doc.supported_efforts : []);
+    onModelConfigChange?.(doc);
   };
 
-  const saveModels = async () => {
+  const persistProfiles = async (
+    nextProfiles: ProfileDraft[],
+    nextActiveId: string,
+    nextEffort: string,
+    successNotice?: string,
+  ) => {
+    const payload: ModelConfigUpdate = {
+      profiles: nextProfiles.map(toProfileInput),
+      active_profile: nextActiveId || nextProfiles[0]?.id,
+      reasoning_effort: nextEffort,
+    };
+    const doc = await api.setModelConfig(payload);
+    applyDocument(doc);
+    if (successNotice) setNotice(successNotice);
+  };
+
+  const activateProfile = async (profile: ProfileDraft) => {
+    if (profile.id === activeProfileId) return;
+    setModelBusyId(profile.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const doc = await api.setModelConfig({ active_profile: profile.id });
+      applyDocument(doc);
+      setNotice(`Switched to ${profileLabel(profile)}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelBusyId(null);
+    }
+  };
+
+  const deleteProfile = async (profile: ProfileDraft) => {
+    if (profiles.length <= 1) return;
+    const remaining = profiles.filter((p) => p.id !== profile.id);
+    if (remaining.length === 0) return;
+    let nextActive = activeProfileId;
+    if (profile.id === activeProfileId) {
+      nextActive = remaining[0].id;
+    }
+    setModelBusyId(profile.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await persistProfiles(
+        remaining,
+        nextActive,
+        reasoningEffort,
+        `Removed ${profileLabel(profile)}.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelBusyId(null);
+    }
+  };
+
+  const testProfile = async (profile: ProfileDraft) => {
+    setModelBusyId(profile.id);
+    setError(null);
+    setNotice(null);
+    setProbeResults((prev) => {
+      const next = { ...prev };
+      delete next[profile.id];
+      return next;
+    });
+    try {
+      const res = await api.testModelConfig({ profile_id: profile.id });
+      const message = res.ok
+        ? res.reply
+          ? `✓ ${res.reply}`
+          : '✓ Connection OK'
+        : res.error || 'Connection failed';
+      setProbeResults((prev) => ({ ...prev, [profile.id]: { ok: res.ok, message } }));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setProbeResults((prev) => ({ ...prev, [profile.id]: { ok: false, message } }));
+    } finally {
+      setModelBusyId(null);
+    }
+  };
+
+  const selectEffort = async (effort: string) => {
+    setReasoningEffort(effort);
+    setError(null);
+    setNotice(null);
+    try {
+      const doc = await api.setModelConfig({ reasoning_effort: effort });
+      applyDocument(doc);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const openCreateEditor = (preset?: ProviderPreset) => {
+    const usedIds = new Set(profiles.map((p) => p.id));
+    let n = profiles.length + 1;
+    let id = `profile-${n}`;
+    while (usedIds.has(id)) {
+      n += 1;
+      id = `profile-${n}`;
+    }
+    const draft = preset
+      ? seedDraftFromPreset(preset, id)
+      : {
+          id,
+          name: '',
+          provider: 'openai',
+          base_url: '',
+          model: '',
+          api_key: '',
+          api_key_set: false,
+        };
+    setEditingId(null);
+    setEditorDraft(draft);
+    setEditorTestResult(null);
+    setEditorOpen(true);
+    setError(null);
+    setNotice(null);
+  };
+
+  const openEditEditor = (profile: ProfileDraft) => {
+    setEditingId(profile.id);
+    setEditorDraft(fromProfile(profile as ModelProfile));
+    setEditorTestResult(null);
+    setEditorOpen(true);
+    setError(null);
+    setNotice(null);
+  };
+
+  const closeEditor = () => {
+    setEditorOpen(false);
+    setEditorDraft(null);
+    setEditingId(null);
+    setEditorTestResult(null);
+    setEditorTesting(false);
+  };
+
+  const updateEditorDraft = (patch: Partial<ProfileDraft>) => {
+    setEditorDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setEditorTestResult(null);
+  };
+
+  const buildProbe = (draft: ProfileDraft): ModelProbeRequest => {
+    const probe: ModelProbeRequest = {
+      provider: draft.provider,
+      base_url: draft.base_url,
+      model: draft.model,
+    };
+    if (draft.api_key.trim()) probe.api_key = draft.api_key.trim();
+    if (editingId) probe.profile_id = editingId;
+    return probe;
+  };
+
+  const testEditorConnection = async () => {
+    if (!editorDraft) return;
+    setEditorTesting(true);
+    setEditorTestResult(null);
+    try {
+      const res = await api.testModelConfig(buildProbe(editorDraft));
+      setEditorTestResult({
+        ok: res.ok,
+        message: res.ok ? res.reply || '✓ Connection OK' : res.error || 'Connection failed',
+      });
+    } catch (err) {
+      setEditorTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setEditorTesting(false);
+    }
+  };
+
+  const saveEditor = async () => {
+    if (!editorDraft) return;
     setModelsSaving(true);
     setError(null);
     setNotice(null);
     try {
-      const payload: ModelConfig = {
-        profiles: profiles.map((p) => ({
-          id: p.id,
-          provider: p.provider,
-          base_url: p.base_url,
-          api_key: p.api_key,
-          model: p.model,
-        })),
-        active_profile: activeProfileId || profiles[0]?.id,
-        reasoning_effort: reasoningEffort,
-      };
-      await api.setModelConfig(payload);
-      setNotice('Model configuration saved.');
+      const nextProfiles = editingId
+        ? profiles.map((p) => (p.id === editingId ? editorDraft : p))
+        : [...profiles, editorDraft];
+      const nextActive = editingId ? activeProfileId : editorDraft.id;
+      await persistProfiles(
+        nextProfiles,
+        nextActive,
+        reasoningEffort,
+        editingId ? `Updated ${profileLabel(editorDraft)}.` : `Added ${profileLabel(editorDraft)}.`,
+      );
+      closeEditor();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setModelsSaving(false);
-    }
-  };
-
-  const testConnection = async () => {
-    setTesting(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await api.testModelConfig(currentProfile?.id);
-      if (res.ok) {
-        setNotice(res.reply ? `Connection OK: ${res.reply}` : 'Connection OK.');
-      } else {
-        setError(res.error || 'Connection test failed.');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTesting(false);
     }
   };
 
@@ -545,120 +802,528 @@ export function SettingsModal({
 
           {section === 'models' && (
             <>
-              <h2 className="zf-modal-title">Models</h2>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  marginBottom: 6,
+                }}
+              >
+                <h2 className="zf-modal-title" style={{ margin: 0 }}>
+                  Models
+                </h2>
+                <button
+                  type="button"
+                  className="zf-btn primary"
+                  onClick={() => openCreateEditor()}
+                >
+                  + Add Model
+                </button>
+              </div>
+              <p
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  margin: '0 0 14px',
+                }}
+              >
+                Manage provider profiles and switch the active model instantly.
+              </p>
+
               {modelsLoading ? (
                 <p style={{ color: 'var(--text-secondary)' }}>Loading profiles…</p>
               ) : (
                 <>
-                  <div className="zf-field">
-                    <label>Profile</label>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <select
-                        value={activeProfileId}
-                        onChange={(e) => setActiveProfileId(e.target.value)}
-                        style={{ flex: 1 }}
-                      >
-                        {profiles.length === 0 && (
-                          <option value="">Default profile</option>
-                        )}
-                        {profiles.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.id}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        className="zf-btn"
-                        onClick={() => {
-                          const id = `profile-${profiles.length + 1}`;
-                          setProfiles((prev) => [
-                            ...prev,
-                            { id, provider: '', base_url: '', api_key: '', model: '' },
-                          ]);
-                          setActiveProfileId(id);
-                        }}
-                      >
-                        + Add
-                      </button>
-                    </div>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      letterSpacing: '0.06em',
+                      textTransform: 'uppercase',
+                      color: 'var(--text-muted)',
+                      marginBottom: 8,
+                    }}
+                  >
+                    Configured Models
                   </div>
 
-                  {currentProfile && (
-                    <>
-                      <div className="zf-field">
-                        <label>Provider</label>
-                        <input
-                          value={currentProfile.provider}
-                          onChange={(e) =>
-                            updateProfile(currentProfile.id, { provider: e.target.value })
-                          }
-                          placeholder="anthropic / openai / openrouter"
-                        />
-                      </div>
-                      <div className="zf-field">
-                        <label>Base URL</label>
-                        <input
-                          value={currentProfile.base_url}
-                          onChange={(e) =>
-                            updateProfile(currentProfile.id, { base_url: e.target.value })
-                          }
-                          placeholder="https://api.example.com/v1"
-                        />
-                      </div>
-                      <div className="zf-field">
-                        <label>API Key</label>
-                        <input
-                          type="password"
-                          value={currentProfile.api_key}
-                          onChange={(e) =>
-                            updateProfile(currentProfile.id, { api_key: e.target.value })
-                          }
-                          placeholder="sk-…"
-                        />
-                      </div>
-                      <div className="zf-field">
-                        <label>Model</label>
-                        <input
-                          value={currentProfile.model}
-                          onChange={(e) =>
-                            updateProfile(currentProfile.id, { model: e.target.value })
-                          }
-                          placeholder="claude-sonnet-4-5"
-                        />
-                      </div>
-                    </>
+                  {profiles.length === 0 ? (
+                    <div
+                      style={{
+                        padding: '18px 14px',
+                        borderRadius: 12,
+                        border: '1px dashed var(--border-color)',
+                        color: 'var(--text-secondary)',
+                        fontSize: 12.5,
+                        marginBottom: 16,
+                        textAlign: 'center',
+                      }}
+                    >
+                      No profiles configured. Pick a preset below or add a custom model.
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
+                        gap: 10,
+                        marginBottom: 16,
+                      }}
+                    >
+                      {profiles.map((profile) => {
+                        const isActive = profile.id === activeProfileId;
+                        const busy = modelBusyId === profile.id;
+                        const probe = probeResults[profile.id];
+                        return (
+                          <div
+                            key={profile.id}
+                            className={`zf-theme-card${isActive ? ' active' : ''}`}
+                            style={{
+                              alignItems: 'stretch',
+                              flexDirection: 'column',
+                              gap: 8,
+                              padding: 12,
+                              transition: 'border-color 120ms ease',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontWeight: 650,
+                                  fontSize: 13,
+                                  color: 'var(--text-primary)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  maxWidth: '100%',
+                                }}
+                                title={profileLabel(profile)}
+                              >
+                                {profileLabel(profile)}
+                              </span>
+                              {isActive && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 700,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    background: 'var(--accent)',
+                                    color: 'var(--accent-contrast)',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  Active
+                                </span>
+                              )}
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  background: 'var(--surface-active)',
+                                  color: 'var(--text-secondary)',
+                                  textTransform: 'uppercase',
+                                  letterSpacing: '0.03em',
+                                }}
+                              >
+                                {profile.provider}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  background: profile.api_key_set
+                                    ? 'var(--accent-soft)'
+                                    : 'var(--surface-active)',
+                                  color: profile.api_key_set
+                                    ? 'var(--accent)'
+                                    : 'var(--text-muted)',
+                                  marginLeft: 'auto',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {profile.api_key_set ? 'API Key saved ✓' : 'No key'}
+                              </span>
+                            </div>
+
+                            {profile.name && profile.name !== profileLabel(profile) && (
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: 'var(--text-secondary)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={profile.name}
+                              >
+                                {profile.name}
+                              </div>
+                            )}
+
+                            <div
+                              style={{
+                                fontSize: 11,
+                                fontFamily: '"SF Mono", ui-monospace, monospace',
+                                color: 'var(--text-muted)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={profile.base_url}
+                            >
+                              {profile.base_url || '—'}
+                            </div>
+
+                            {probe && (
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: probe.ok ? 'var(--accent)' : 'var(--diff-del-text)',
+                                  whiteSpace: 'pre-wrap',
+                                  wordBreak: 'break-word',
+                                }}
+                              >
+                                {probe.message}
+                              </div>
+                            )}
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                gap: 6,
+                                marginTop: 'auto',
+                                paddingTop: 4,
+                              }}
+                            >
+                              {!isActive && (
+                                <button
+                                  type="button"
+                                  className="zf-btn primary"
+                                  disabled={busy || modelsSaving}
+                                  onClick={() => void activateProfile(profile)}
+                                  style={{ padding: '4px 9px', fontSize: 11.5 }}
+                                >
+                                  {busy ? '…' : 'Use'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="zf-btn"
+                                disabled={busy || modelsSaving}
+                                onClick={() => openEditEditor(profile)}
+                                style={{ padding: '4px 9px', fontSize: 11.5 }}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="zf-btn"
+                                disabled={busy || modelsSaving}
+                                onClick={() => void testProfile(profile)}
+                                style={{ padding: '4px 9px', fontSize: 11.5 }}
+                              >
+                                {busy ? 'Testing…' : 'Test'}
+                              </button>
+                              <button
+                                type="button"
+                                className="zf-btn"
+                                disabled={busy || modelsSaving || profiles.length <= 1}
+                                onClick={() => void deleteProfile(profile)}
+                                style={{
+                                  padding: '4px 9px',
+                                  fontSize: 11.5,
+                                  color: 'var(--diff-del-text)',
+                                  marginLeft: 'auto',
+                                }}
+                                title={
+                                  profiles.length <= 1
+                                    ? 'At least one profile is required'
+                                    : 'Delete profile'
+                                }
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
 
-                  <div className="zf-field">
-                    <label>Reasoning Effort</label>
-                    <select
-                      value={reasoningEffort}
-                      onChange={(e) => setReasoningEffort(e.target.value)}
-                    >
-                      {REASONING_EFFORTS.map((effort) => (
-                        <option key={effort.value} value={effort.value}>
-                          {effort.label}
-                        </option>
-                      ))}
-                    </select>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      letterSpacing: '0.06em',
+                      textTransform: 'uppercase',
+                      color: 'var(--text-muted)',
+                      marginBottom: 8,
+                    }}
+                  >
+                    Reasoning Effort
+                  </div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      marginBottom: 16,
+                    }}
+                  >
+                    {EFFORT_ORDER.filter((effort) => {
+                      if (supportedEfforts.length === 0) return true;
+                      return supportedEfforts.includes(effort.value);
+                    }).map((effort) => {
+                      const active = reasoningEffort === effort.value;
+                      return (
+                        <button
+                          key={effort.value}
+                          type="button"
+                          onClick={() => void selectEffort(effort.value)}
+                          disabled={modelsSaving}
+                          style={{
+                            padding: '5px 11px',
+                            borderRadius: 999,
+                            fontSize: 12,
+                            fontWeight: active ? 650 : 500,
+                            border: `1px solid ${
+                              active ? 'var(--accent)' : 'var(--border-color)'
+                            }`,
+                            background: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--canvas-bg)',
+                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                            cursor: 'pointer',
+                            transition: 'background 120ms ease, border-color 120ms ease',
+                          }}
+                        >
+                          {effortLabel(effort.value)}
+                        </button>
+                      );
+                    })}
                   </div>
 
-                  <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                    <button
-                      className="zf-btn"
-                      disabled={testing || !currentProfile}
-                      onClick={testConnection}
+                  {editorOpen && editorDraft && (
+                    <div
+                      style={{
+                        border: '1px solid var(--border-color)',
+                        borderRadius: 14,
+                        padding: 16,
+                        background: 'var(--surface-bg)',
+                        marginTop: 4,
+                      }}
                     >
-                      {testing ? 'Testing…' : 'Test Connection'}
-                    </button>
-                    <button
-                      className="zf-btn primary"
-                      disabled={modelsSaving}
-                      onClick={saveModels}
-                    >
-                      {modelsSaving ? 'Saving…' : 'Save'}
-                    </button>
-                  </div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          marginBottom: 10,
+                        }}
+                      >
+                        <div style={{ fontSize: 13.5, fontWeight: 650 }}>
+                          {editingId ? 'Edit Model' : 'Add Model'}
+                        </div>
+                        <button
+                          type="button"
+                          className="zf-btn"
+                          onClick={closeEditor}
+                          style={{ padding: '3px 8px', fontSize: 11.5 }}
+                        >
+                          Close
+                        </button>
+                      </div>
+
+                      {!editingId && (
+                        <>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              letterSpacing: '0.06em',
+                              textTransform: 'uppercase',
+                              color: 'var(--text-muted)',
+                              marginBottom: 6,
+                            }}
+                          >
+                            Quick Presets
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: 6,
+                              marginBottom: 14,
+                            }}
+                          >
+                            {PROVIDER_PRESETS.map((preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                className="zf-btn"
+                                onClick={() => {
+                                  updateEditorDraft({
+                                    provider: preset.provider,
+                                    base_url: preset.base_url,
+                                    model: preset.model,
+                                  });
+                                }}
+                                style={{ padding: '4px 9px', fontSize: 11.5 }}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                          gap: '0 10px',
+                        }}
+                      >
+                        <div className="zf-field">
+                          <label>Display Name</label>
+                          <input
+                            value={editorDraft.name}
+                            onChange={(e) => updateEditorDraft({ name: e.target.value })}
+                            placeholder="e.g. Work Claude"
+                          />
+                        </div>
+                        <div className="zf-field">
+                          <label>Provider</label>
+                          <select
+                            value={editorDraft.provider}
+                            onChange={(e) =>
+                              updateEditorDraft({ provider: e.target.value })
+                            }
+                          >
+                            {PROVIDER_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="zf-field" style={{ gridColumn: '1 / -1' }}>
+                          <label>Base URL</label>
+                          <input
+                            value={editorDraft.base_url}
+                            onChange={(e) =>
+                              updateEditorDraft({ base_url: e.target.value })
+                            }
+                            placeholder="https://api.openai.com/v1"
+                          />
+                        </div>
+                        <div className="zf-field">
+                          <label>Model ID</label>
+                          <input
+                            value={editorDraft.model}
+                            onChange={(e) =>
+                              updateEditorDraft({ model: e.target.value })
+                            }
+                            placeholder="gpt-5.4"
+                          />
+                        </div>
+                        <div className="zf-field">
+                          <label>API Key</label>
+                          <input
+                            type="password"
+                            value={editorDraft.api_key}
+                            onChange={(e) =>
+                              updateEditorDraft({ api_key: e.target.value })
+                            }
+                            placeholder={
+                              editingId && editorDraft.api_key_set
+                                ? 'Leave blank to keep existing key'
+                                : 'sk-…'
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      {editorTestResult && (
+                        <div
+                          style={{
+                            padding: '7px 10px',
+                            borderRadius: 8,
+                            fontSize: 12,
+                            marginBottom: 10,
+                            border: `1px solid ${
+                              editorTestResult.ok
+                                ? 'var(--accent)'
+                                : 'var(--diff-del-text)'
+                            }`,
+                            background: editorTestResult.ok
+                              ? 'var(--accent-soft)'
+                              : 'var(--diff-del-bg)',
+                            color: editorTestResult.ok
+                              ? 'var(--accent)'
+                              : 'var(--diff-del-text)',
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {editorTestResult.ok
+                            ? `✓ ${editorTestResult.message}`
+                            : editorTestResult.message}
+                        </div>
+                      )}
+
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: 8,
+                          marginTop: 4,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="zf-btn"
+                          disabled={editorTesting}
+                          onClick={() => void testEditorConnection()}
+                        >
+                          {editorTesting ? 'Testing…' : 'Test Connection'}
+                        </button>
+                        <button
+                          type="button"
+                          className="zf-btn primary"
+                          disabled={
+                            modelsSaving ||
+                            !editorDraft.model.trim() ||
+                            !editorDraft.provider.trim()
+                          }
+                          onClick={() => void saveEditor()}
+                        >
+                          {modelsSaving ? 'Saving…' : 'Save Model'}
+                        </button>
+                        <button
+                          type="button"
+                          className="zf-btn"
+                          onClick={closeEditor}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </>

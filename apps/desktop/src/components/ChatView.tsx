@@ -15,14 +15,17 @@ import {
   X,
 } from 'lucide-react';
 import { Markdown } from './Markdown';
-import type {
-  HistoryEvent,
-  HistoryToolStep,
-  HistoryTurn,
-  LiveRunState,
-  ModelConfig,
-  RunSummary,
-  WorkItem,
+import {
+  effortLabel,
+  modelProfileLabel,
+  type HistoryEvent,
+  type HistoryToolStep,
+  type HistoryTurn,
+  type LiveRunState,
+  type ModelConfig,
+  type ModelProfile,
+  type RunSummary,
+  type WorkItem,
 } from '../api';
 
 export type SandboxMode = 'default' | 'read-only' | 'workspace-write' | 'full-access';
@@ -38,6 +41,7 @@ interface Props {
   onStop: () => void;
   onNewConversation: () => void;
   onOpenSettings: () => void;
+  onManageModels?: () => void;
   onClear: () => void;
   activeWorkspace: string;
   gitBranch?: string | null;
@@ -588,6 +592,7 @@ function PillComposer({
   isStreaming,
   modelConfig,
   onModelConfigChange,
+  onManageModels,
   sandboxMode,
   onSandboxModeChange,
   activeWorkspace,
@@ -602,6 +607,7 @@ function PillComposer({
   isStreaming: boolean;
   modelConfig: ModelConfig | null;
   onModelConfigChange: (cfg: ModelConfig) => void;
+  onManageModels?: () => void;
   sandboxMode: SandboxMode;
   onSandboxModeChange: (mode: SandboxMode) => void;
   activeWorkspace: string;
@@ -642,16 +648,19 @@ function PillComposer({
   }, [modelOpen, effortOpen]);
 
   const activeProfile =
-    modelConfig?.active_profile ??
-    (modelConfig?.profiles?.find((p) => p.active === true)?.id as string | undefined) ??
-    (modelConfig?.profiles?.[0]?.id as string | undefined) ??
+    modelConfig?.active_profile ||
+    modelConfig?.profiles?.find((p) => p.active)?.id ||
+    modelConfig?.profiles?.[0]?.id ||
     'default';
+  const profilesList = modelConfig?.profiles ?? [];
+  const activeProfileObj = profilesList.find((p) => p.id === activeProfile) ?? profilesList[0];
+  const activeLabel = modelProfileLabel(activeProfileObj);
   const effort = modelConfig?.reasoning_effort ?? 'auto';
-  const supportedRaw = (modelConfig?.profiles?.find((p) => p.id === activeProfile)?.supported_efforts ??
-    modelConfig?.profiles?.[0]?.supported_efforts) as string[] | undefined;
-  const efforts = (supportedRaw && supportedRaw.length > 0
-    ? supportedRaw
-    : [...REASONING_LEVELS]) as string[];
+  const supportedRaw = Array.isArray(modelConfig?.supported_efforts)
+    ? modelConfig.supported_efforts
+    : [];
+  const efforts =
+    supportedRaw.length > 0 ? supportedRaw.map(String) : [...REASONING_LEVELS];
 
   const selectModel = (profileId: string) => {
     if (!modelConfig) return;
@@ -795,7 +804,19 @@ function PillComposer({
                   }}
                   title="Model"
                 >
-                  {activeProfile}
+                  <span style={{ fontWeight: 600 }}>{activeLabel}</span>
+                  {activeProfileObj && (
+                    <span
+                      style={{
+                        fontSize: 10,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.03em',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      {activeProfileObj.provider}
+                    </span>
+                  )}
                   <ChevronDown size={12} />
                 </button>
                 <button
@@ -818,7 +839,7 @@ function PillComposer({
                   title="Reasoning effort"
                 >
                   <Brain size={12} />
-                  {effort}
+                  {effortLabel(effort)}
                   <ChevronDown size={12} />
                 </button>
 
@@ -842,12 +863,12 @@ function PillComposer({
                       gap: 2,
                     }}
                   >
-                    {(modelConfig?.profiles?.length ?? 0) === 0 && (
+                    {profilesList.length === 0 && (
                       <div style={{ padding: '6px 8px', fontSize: 12, color: 'var(--text-muted)' }}>No profiles configured</div>
                     )}
-                    {modelConfig?.profiles?.map((profile, idx) => {
-                      const id = String(profile.id ?? profile.name ?? `profile-${idx}`);
-                      const label = String(profile.name ?? profile.display_name ?? id);
+                    {profilesList.map((profile: ModelProfile, idx) => {
+                      const id = profile.id || `profile-${idx}`;
+                      const label = modelProfileLabel(profile);
                       const active = id === activeProfile;
                       return (
                         <button
@@ -868,11 +889,69 @@ function PillComposer({
                             gap: 10,
                           }}
                         >
-                          <span>{label}</span>
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              minWidth: 0,
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {label}
+                            </span>
+                            {profile.provider && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  textTransform: 'uppercase',
+                                  letterSpacing: '0.03em',
+                                  color: 'var(--text-muted)',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {profile.provider}
+                              </span>
+                            )}
+                          </span>
                           {active && <Check size={13} color="var(--accent)" />}
                         </button>
                       );
                     })}
+                    {onManageModels && (
+                      <>
+                        <div
+                          style={{
+                            height: 1,
+                            background: 'var(--border-color)',
+                            margin: '4px 2px',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setModelOpen(false);
+                            onManageModels();
+                          }}
+                          style={{
+                            textAlign: 'left',
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            fontSize: 12,
+                            fontWeight: 550,
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          + Manage Models…
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -915,7 +994,7 @@ function PillComposer({
                             gap: 10,
                           }}
                         >
-                          <span>{level}</span>
+                          <span>{effortLabel(level)}</span>
                           {active && <Check size={13} color="var(--accent)" />}
                         </button>
                       );
@@ -1029,6 +1108,7 @@ export function ChatView(props: Props) {
     onStop,
     onNewConversation,
     onOpenSettings,
+    onManageModels,
     onClear,
     activeWorkspace,
     gitBranch,
@@ -1096,6 +1176,7 @@ export function ChatView(props: Props) {
       isStreaming={isStreaming}
       modelConfig={modelConfig}
       onModelConfigChange={onModelConfigChange}
+      onManageModels={onManageModels}
       sandboxMode={sandboxMode}
       onSandboxModeChange={onSandboxModeChange}
       activeWorkspace={activeWorkspace}
