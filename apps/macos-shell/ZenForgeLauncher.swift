@@ -145,9 +145,9 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        // Allow macOS to use on-device recognition automatically when the locale asset
+        // is installed, and fall back gracefully to Apple Speech when it is not.
+        request.requiresOnDeviceRecognition = false
         self.recognitionRequest = request
 
         let inputNode = audioEngine.inputNode
