@@ -1,6 +1,7 @@
 //! The four `zf-web` tools exposed to the model:
 //!
-//! * `web_search` — cache → fallback/RRF router
+//! * `web_search` — cache → fallback/RRF router; accepts `queries: [...]` to
+//!   run up to 6 queries concurrently and merge/dedup by URL
 //! * `web_fetch` — cache → L1/L2 safe fetch, wrapped as untrusted content
 //! * `web_batch_fetch` — concurrent fetch (`buffer_unordered(4)`) with a
 //!   per-domain concurrency semaphore
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use futures_util::stream::iter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -129,6 +131,8 @@ impl WebConfig {
 pub const DEFAULT_SEARCH_RESULTS: usize = 5;
 /// Hard ceiling on search results.
 pub const MAX_SEARCH_RESULTS: usize = 10;
+/// Hard ceiling on queries accepted by one parallel `web_search` call.
+pub const MAX_SEARCH_QUERIES: usize = 6;
 /// Maximum query length in bytes.
 pub const MAX_QUERY_BYTES: usize = 512;
 /// Maximum query characters.
@@ -481,22 +485,29 @@ impl Tool for WebSearchTool {
     fn description(&self) -> &str {
         "Search the web and return the top results (title, url, snippet). Uses cached, \
          free-first multi-provider fallback (SearXNG/DuckDuckGo/Wikipedia) with optional \
-         paid-provider keys and RRF merging."
+         paid-provider keys and RRF merging. Pass `queries: [...]` (up to 6) to run several \
+         search angles concurrently instead of issuing slow sequential single-query calls, \
+         and use `web_batch_fetch` to fetch multiple pages in parallel."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Search query" },
+                "query": { "type": "string", "description": "Single search query" },
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Multiple search queries to run in parallel (max 6); results are merged and deduplicated by URL. Prefer this over sequential single-query calls for multi-angle research.",
+                    "maxItems": MAX_SEARCH_QUERIES
+                },
                 "max_results": {
                     "type": "integer",
-                    "description": "Number of results to return (1-10, default 5)",
+                    "description": "Number of results to return per query (1-10, default 5)",
                     "minimum": 1,
                     "maximum": MAX_SEARCH_RESULTS
                 }
-            },
-            "required": ["query"]
+            }
         })
     }
 
@@ -505,24 +516,122 @@ impl Tool for WebSearchTool {
     }
 
     async fn call(&self, args: Value) -> Result<String> {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ZfError::Tool("missing string field `query`".into()))?;
         let max_results = args.get("max_results").and_then(Value::as_i64);
-        let (query, count) = validate_query(query, max_results)?;
-        let outcome = self.ctx.search(&query, count).await?;
-        let mut rendered = render_hits(&outcome.hits);
-        if outcome.cached {
+        let queries = collect_queries(&args)?;
+        if queries.len() == 1 {
+            let (query, count) = validate_query(&queries[0], max_results)?;
+            let outcome = self.ctx.search(&query, count).await?;
+            return Ok(render_search_outcome(&outcome));
+        }
+        let mut validated = Vec::with_capacity(queries.len());
+        for raw in &queries {
+            validated.push(validate_query(raw, max_results)?);
+        }
+        let outcomes = join_all(validated.into_iter().map(|(query, count)| {
+            let ctx = Arc::clone(&self.ctx);
+            async move {
+                let result = ctx.search(&query, count).await;
+                (query, result)
+            }
+        }))
+        .await;
+
+        let mut combined: Vec<SearchHit> = Vec::new();
+        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cached = false;
+        let mut providers: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for (query, outcome) in outcomes {
+            match outcome {
+                Ok(outcome) => {
+                    cached |= outcome.cached;
+                    for provider in &outcome.providers_used {
+                        if !providers.contains(provider) {
+                            providers.push(provider.clone());
+                        }
+                    }
+                    for hit in outcome.hits {
+                        if seen_urls.insert(normalize_url(&hit.url)) {
+                            combined.push(hit);
+                        }
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!("`{query}`: {error}"));
+                }
+            }
+        }
+        if combined.is_empty() && !errors.is_empty() {
+            return Err(ZfError::Tool(format!(
+                "SEARCH_FAILED: every query failed: {}",
+                errors.join("; ")
+            )));
+        }
+        let mut rendered = format!(
+            "Merged results for {} queries:\n{}",
+            queries.len(),
+            render_hits(&combined)
+        );
+        if !errors.is_empty() {
+            rendered.push_str(&format!("\n\n[errors: {}]", errors.join("; ")));
+        }
+        if cached {
             rendered.push_str("\n\n[cached]");
-        } else if !outcome.providers_used.is_empty() {
-            rendered.push_str(&format!(
-                "\n\n[providers: {}]",
-                outcome.providers_used.join(", ")
-            ));
+        } else if !providers.is_empty() {
+            rendered.push_str(&format!("\n\n[providers: {}]", providers.join(", ")));
         }
         Ok(rendered)
     }
+}
+
+/// Extracts and normalizes the requested queries from tool args. Accepts
+/// `query` (single string), `queries` (array of strings, capped at
+/// [`MAX_SEARCH_QUERIES`]) or both, preserving order and trimming blanks.
+fn collect_queries(args: &Value) -> Result<Vec<String>> {
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(query) = args.get("query") {
+        let query = query
+            .as_str()
+            .ok_or_else(|| ZfError::Tool("field `query` must be a string".into()))?;
+        if !query.trim().is_empty() {
+            queries.push(query.trim().to_string());
+        }
+    }
+    if let Some(raw) = args.get("queries") {
+        let array = raw
+            .as_array()
+            .ok_or_else(|| ZfError::Tool("field `queries` must be an array of strings".into()))?;
+        for item in array {
+            let query = item
+                .as_str()
+                .ok_or_else(|| ZfError::Tool("field `queries` must contain only strings".into()))?;
+            if !query.trim().is_empty() {
+                queries.push(query.trim().to_string());
+            }
+        }
+    }
+    if queries.is_empty() {
+        return Err(ZfError::Tool("missing field `query` or `queries`".into()));
+    }
+    if queries.len() > MAX_SEARCH_QUERIES {
+        return Err(ZfError::Tool(format!(
+            "too many queries: at most {MAX_SEARCH_QUERIES} are allowed per call"
+        )));
+    }
+    Ok(queries)
+}
+
+fn render_search_outcome(outcome: &SearchOutcome) -> String {
+    let mut rendered = render_hits(&outcome.hits);
+    if outcome.cached {
+        rendered.push_str("\n\n[cached]");
+    } else if !outcome.providers_used.is_empty() {
+        rendered.push_str(&format!(
+            "\n\n[providers: {}]",
+            outcome.providers_used.join(", ")
+        ));
+    }
+    rendered
 }
 
 /// `web_fetch` tool: cache → L1/L2 safe fetch + untrusted wrapper.
@@ -1071,5 +1180,105 @@ mod tests {
         let ids: std::collections::BTreeSet<&str> =
             set.queries.iter().map(|q| q.id.as_str()).collect();
         assert_eq!(ids.len(), 30, "query ids must be unique");
+    }
+
+    #[test]
+    fn web_search_schema_exposes_parallel_queries_and_description_encourages_it() {
+        let (_dir, ctx) = temp_ctx();
+        let tools = build_tools(ctx);
+        let search = &tools[0];
+        let schema = search.parameters_schema();
+        let properties = &schema["properties"];
+        assert!(properties.get("query").is_some());
+        assert!(properties.get("queries").is_some());
+        assert_eq!(properties["queries"]["type"], "array");
+        assert_eq!(properties["queries"]["items"]["type"], "string");
+        assert_eq!(
+            properties["queries"]["maxItems"],
+            serde_json::json!(MAX_SEARCH_QUERIES)
+        );
+        // `query` is no longer strictly required: either form is accepted.
+        assert!(schema.get("required").is_none());
+        let description = search.description();
+        assert!(description.contains("queries"));
+        assert!(description.contains("parallel"));
+        assert!(description.contains("web_batch_fetch"));
+    }
+
+    #[test]
+    fn collect_queries_accepts_query_and_queries_forms() {
+        assert_eq!(
+            collect_queries(&json!({"query": "rust"})).unwrap(),
+            vec!["rust".to_string()]
+        );
+        assert_eq!(
+            collect_queries(&json!({"queries": [" rust ", "tokio", ""]})).unwrap(),
+            vec!["rust".to_string(), "tokio".to_string()]
+        );
+        assert_eq!(
+            collect_queries(&json!({"query": "a", "queries": ["b", "c"]})).unwrap(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // Blank-only or missing queries are rejected before any network call.
+        assert!(collect_queries(&json!({})).is_err());
+        assert!(collect_queries(&json!({"query": "  "})).is_err());
+        assert!(collect_queries(&json!({"queries": []})).is_err());
+        assert!(collect_queries(&json!({"queries": "not-array"})).is_err());
+        assert!(collect_queries(&json!({"queries": [123]})).is_err());
+        let too_many: Vec<String> = (0..=MAX_SEARCH_QUERIES).map(|i| format!("q{i}")).collect();
+        let error = collect_queries(&json!({"queries": too_many})).unwrap_err();
+        assert!(error.to_string().contains("at most"));
+    }
+
+    #[tokio::test]
+    async fn web_search_runs_multiple_queries_in_parallel_and_dedups_urls() {
+        let (_dir, ctx) = temp_ctx();
+        let config = ctx.settings.snapshot();
+        // Seed the cache so the parallel search path runs offline. `alpha`
+        // and `beta` share one URL, which the merge must report only once.
+        let alpha_hits = vec![
+            SearchHit {
+                title: "Alpha".into(),
+                url: "https://shared.dev/page".into(),
+                snippet: "shared".into(),
+            },
+            SearchHit {
+                title: "Alpha Only".into(),
+                url: "https://alpha.dev/".into(),
+                snippet: "alpha".into(),
+            },
+        ];
+        let beta_hits = vec![
+            SearchHit {
+                title: "Beta Shared".into(),
+                url: "https://shared.dev/page/".into(),
+                snippet: "same page".into(),
+            },
+            SearchHit {
+                title: "Beta Only".into(),
+                url: "https://beta.dev/".into(),
+                snippet: "beta".into(),
+            },
+        ];
+        for (query, hits) in [("alpha", &alpha_hits), ("beta", &beta_hits)] {
+            let key = format!("{}::{}", config_cache_fingerprint(&config), query);
+            ctx.cache
+                .put_search(&key, &serde_json::to_string(hits).unwrap())
+                .unwrap();
+        }
+        let tools = build_tools(ctx);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tools[0].call(json!({"queries": ["alpha", "beta"]})),
+        )
+        .await
+        .expect("parallel cached search must resolve without network")
+        .unwrap();
+        assert!(output.contains("Merged results for 2 queries"), "{output}");
+        assert!(output.contains("Alpha Only"), "{output}");
+        assert!(output.contains("Beta Only"), "{output}");
+        // The shared URL is deduplicated across queries (only one occurrence).
+        assert_eq!(output.matches("shared.dev/page").count(), 1, "{output}");
+        assert!(output.contains("[cached]"), "{output}");
     }
 }
