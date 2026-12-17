@@ -1060,6 +1060,17 @@ pub fn trigger(
     trigger_kind: &str,
     prompt_override: Option<String>,
 ) -> TriggerOutcome {
+    trigger_with_images(state, bot_id, trigger_kind, prompt_override, Vec::new())
+}
+
+/// Like [`trigger`] but attaches `images` to this run's opening user turn.
+pub fn trigger_with_images(
+    state: &AppState,
+    bot_id: &str,
+    trigger_kind: &str,
+    prompt_override: Option<String>,
+    images: Vec<zf_core::ImageAttachment>,
+) -> TriggerOutcome {
     let Some(supervisor) = state.bots.clone() else {
         return TriggerOutcome::NotFound;
     };
@@ -1159,14 +1170,24 @@ pub fn trigger(
                         // bot's thread pointer stays valid.
                         match drive_state
                             .runner
-                            .continue_run_with_budget(&drive_run, &prompt, budget.clone())
+                            .continue_run_with_budget_and_images(
+                                &drive_run,
+                                &prompt,
+                                budget.clone(),
+                                images.clone(),
+                            )
                             .await
                         {
                             Ok(outcome) => Ok(outcome),
                             Err(zf_core::ZfError::Store(_)) => {
                                 drive_state
                                     .runner
-                                    .run_with_budget(drive_run.clone(), &prompt, budget.clone())
+                                    .run_with_budget_and_images(
+                                        drive_run.clone(),
+                                        &prompt,
+                                        budget.clone(),
+                                        images,
+                                    )
                                     .await
                             }
                             Err(error) => Err(error),
@@ -1174,7 +1195,12 @@ pub fn trigger(
                     } else {
                         drive_state
                             .runner
-                            .run_with_budget(drive_run.clone(), &prompt, budget.clone())
+                            .run_with_budget_and_images(
+                                drive_run.clone(),
+                                &prompt,
+                                budget.clone(),
+                                images,
+                            )
                             .await
                     }
                 };
@@ -1645,6 +1671,8 @@ async fn bot_thread(State(state): State<AppState>, UrlPath(id): UrlPath<String>)
 struct BotMessageBody {
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    images: Vec<crate::ImageInput>,
 }
 
 /// `POST /bots/{id}/message`: sends a direct user message into the bot's
@@ -1657,15 +1685,15 @@ async fn bot_message(
     let Some(supervisor) = state.bots.as_ref() else {
         return not_configured();
     };
-    if supervisor.get(&id).is_none() {
+    let Some(bot) = supervisor.get(&id) else {
         return unknown_bot(&id);
-    }
-    let message = body.message.trim().to_string();
-    if message.is_empty() {
+    };
+    let images = crate::images::resolve(&state, body.images, bot.thread_run_id.as_deref());
+    let Some(message) = crate::images::finalize_prompt(&body.message, &images) else {
         return bad_request("message is required");
-    }
+    };
     supervisor.mark_bot_read(&id);
-    match trigger(&state, &id, TRIGGER_CHAT, Some(message)) {
+    match trigger_with_images(&state, &id, TRIGGER_CHAT, Some(message), images) {
         TriggerOutcome::Started { activity, run_id } => (
             StatusCode::ACCEPTED,
             Json(json!({

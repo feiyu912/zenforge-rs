@@ -3809,3 +3809,133 @@ async fn running_child_subagent_reports_running_then_completed() {
     .expect("child subagent should report completed after finishing");
     assert_eq!(completed["run_id"], running["run_id"]);
 }
+
+#[tokio::test]
+async fn image_turn_resolves_artifact_prompts_default_and_reports_history_metadata() {
+    use zf_core::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(zf_store::LocalArtifactStore::open(dir.path().join("artifacts")).unwrap());
+    let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+    let checkpoints = Arc::new(MemoryCheckpointStore::default());
+    // Recording model: captures the first request and answers with text.
+    #[derive(Default)]
+    struct Recorder {
+        seen: std::sync::Mutex<Option<CompletionRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl ModelClient for Recorder {
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> zf_core::Result<CompletionResponse> {
+            *self.seen.lock().unwrap() = Some(request);
+            Ok(CompletionResponse::text("I see a screenshot."))
+        }
+    }
+    let model = Arc::new(Recorder::default());
+    let runner = Runner::new(
+        model.clone(),
+        ToolRegistry::with_builtins(dir.path()).unwrap(),
+        event_log.clone(),
+        checkpoints.clone(),
+        Config {
+            max_steps: 4,
+            workspace_root: dir.path().to_path_buf(),
+        },
+    );
+    let state = AppState::new(Arc::new(runner), event_log)
+        .with_artifacts(store.clone())
+        .with_checkpoints(checkpoints);
+    let app = build_router(state);
+
+    // Upload a blob through the artifact endpoint and reference it by id.
+    let payload = "aGVsbG8gd29ybGQ="; // base64("hello world")
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/artifacts",
+            serde_json::json!({
+                "filename": "shot.png",
+                "mime_type": "image/png",
+                "content_base64": payload,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let meta: zf_store::ArtifactMeta = {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    // Image-only request: blank prompt defaults to the image prompt.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/runs?wait=true",
+            serde_json::json!({
+                "prompt": "",
+                "images": [{
+                    "artifact_id": meta.id,
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let run_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let seen = model
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the model must have been called");
+    let user: &Message = seen
+        .messages
+        .iter()
+        .find(|message| message.role == zf_core::Role::User)
+        .expect("a user message is sent");
+    assert_eq!(user.content, crate::images::DEFAULT_IMAGE_PROMPT);
+    assert_eq!(user.images.len(), 1);
+    let image = &user.images[0];
+    assert_eq!(image.media_type, "image/png");
+    assert_eq!(image.data_base64, payload);
+    assert_eq!(image.artifact_id.as_deref(), Some(meta.id.as_str()));
+    assert_eq!(image.filename.as_deref(), Some("shot.png"));
+
+    // History reports lightweight metadata: a URL, never raw base64.
+    let response = app
+        .oneshot(get_request(&format!("/runs/{run_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = response_json(response).await;
+    let turn = &history["turns"][0];
+    let images = turn["images"].as_array().expect("turn carries images");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0]["artifact_id"], meta.id.as_str());
+    assert_eq!(images[0]["url"], format!("/artifacts/{}", meta.id));
+    assert_eq!(images[0]["media_type"], "image/png");
+    assert_eq!(images[0]["filename"], "shot.png");
+    assert!(
+        images[0].get("data_base64").is_none(),
+        "history must not embed raw image bytes: {}",
+        images[0]
+    );
+}
+
+#[tokio::test]
+async fn blank_prompt_without_images_is_a_bad_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+    let response = app
+        .oneshot(post_json("/runs", serde_json::json!({ "prompt": "   " })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
