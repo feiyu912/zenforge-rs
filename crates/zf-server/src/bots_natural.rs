@@ -532,6 +532,7 @@ pub(crate) fn template_to_definition(template: &BotTemplate) -> BotDefinition {
         notify_on_complete: template.notify_on_complete,
         notify_on_approval: template.notify_on_approval,
         unread_count: 0,
+        watchers: Vec::new(),
         created_at: now,
         updated_at: now,
     }
