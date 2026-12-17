@@ -7,6 +7,7 @@ import {
   Folder,
   GitBranch,
   Loader2,
+  Menu,
   Minimize2,
   PanelRight,
   Send,
@@ -59,6 +60,8 @@ interface Props {
   rightOpen: boolean;
   onToggleRight: () => void;
   pendingApprovals: number;
+  /** Opens the conversation drawer on mobile (`< 768px`). */
+  onOpenMobileMenu?: () => void;
 }
 
 const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -1541,6 +1544,7 @@ export function ChatView(props: Props) {
     rightOpen,
     onToggleRight,
     pendingApprovals,
+    onOpenMobileMenu,
   } = props;
 
   const [input, setInput] = useState('');
@@ -1633,6 +1637,15 @@ export function ChatView(props: Props) {
       <div className="zf-main">
         <div className="zf-topbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <button
+              type="button"
+              className="zf-icon-btn zf-mobile-only"
+              onClick={onOpenMobileMenu}
+              title="Conversations"
+              aria-label="Open conversations"
+            >
+              <Menu size={18} />
+            </button>
             <span style={{ color: 'var(--text-muted)', fontSize: 12.5, whiteSpace: 'nowrap' }}>
               {welcomeWs || 'workspace'} /
             </span>
@@ -1756,6 +1769,15 @@ export function ChatView(props: Props) {
     <div className="zf-main">
       <div className="zf-topbar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <button
+            type="button"
+            className="zf-icon-btn zf-mobile-only"
+            onClick={onOpenMobileMenu}
+            title="Conversations"
+            aria-label="Open conversations"
+          >
+            <Menu size={18} />
+          </button>
           <span style={{ color: 'var(--text-muted)', fontSize: 12.5, whiteSpace: 'nowrap' }}>
             {workspaceLabel || 'workspace'} /
           </span>

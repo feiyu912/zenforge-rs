@@ -32,6 +32,9 @@ interface Props {
   knownWorkspaces: string[];
   onWorkspaceChange: (workspace: string) => void;
   width?: number;
+  /** Whether the mobile conversation drawer is open (ignored on desktop). */
+  mobileOpen?: boolean;
+  onMobileClose?: () => void;
 }
 
 function basename(path: string): string {
@@ -70,6 +73,8 @@ export function Sidebar({
   knownWorkspaces,
   onWorkspaceChange,
   width = 264,
+  mobileOpen = false,
+  onMobileClose,
 }: Props) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -162,6 +167,7 @@ export function Sidebar({
 
   return (
     <div
+      className={`zf-sidebar-shell${mobileOpen ? ' mobile-open' : ''}`}
       style={{
         display: 'flex',
         height: '100%',
@@ -196,6 +202,7 @@ export function Sidebar({
             aria-label={label}
           >
             <Icon size={18} strokeWidth={1.8} />
+            <span className="zf-rail-label">{label}</span>
           </button>
         ))}
         <div className="zf-rail-spacer" />
@@ -207,6 +214,7 @@ export function Sidebar({
           aria-label="Settings"
         >
           <Settings size={18} strokeWidth={1.8} />
+          <span className="zf-rail-label">Settings</span>
         </button>
       </div>
 
@@ -232,7 +240,16 @@ export function Sidebar({
           >
             <button
               type="button"
-              className="zf-icon-btn"
+              className="zf-icon-btn zf-mobile-only"
+              onClick={onMobileClose}
+              title="Close conversations"
+              aria-label="Close conversations"
+            >
+              <X size={16} />
+            </button>
+            <button
+              type="button"
+              className="zf-icon-btn zf-desktop-only"
               onClick={onToggleCollapse}
               title="Collapse sidebar"
               aria-label="Collapse sidebar"

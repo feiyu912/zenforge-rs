@@ -231,7 +231,7 @@ async fn start_pairing(State(state): State<AppState>, headers: HeaderMap) -> Res
     Json(serde_json::json!({
         "code": code,
         "expires_at": expires_at,
-        "pair_path": format!("/#pair={code}"),
+        "pair_path": format!("/?pair={code}"),
         "lan_ip": lan_ip,
         "pair_url": pair_url,
         "qr_svg": qr_svg,
@@ -307,7 +307,7 @@ fn pair_url(lan_ip: Option<&str>, host: Option<&str>, code: &str) -> String {
         }
         _ => host_name,
     };
-    format!("http://{target_host}:{port}/#pair={code}")
+    format!("http://{target_host}:{port}/?pair={code}")
 }
 
 #[derive(Deserialize)]
@@ -362,26 +362,43 @@ async fn remove_device(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
 /// console can install before the first pairing.
 pub(crate) async fn manifest() -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "name": "Zenforge",
-        "short_name": "Zenforge",
+        "name": "ZenForge",
+        "short_name": "ZenForge",
         "start_url": "/",
         "display": "standalone",
+        "orientation": "any",
         "background_color": "#09090b",
         "theme_color": "#09090b",
-        "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }],
+        "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }],
     }))
 }
 
-/// Exempt requests: `GET /health`, `GET /`, `GET /manifest.webmanifest`
-/// and `POST /pairing/complete`.
+/// `GET /favicon.svg` — the app icon the manifest and iOS home screen point
+/// at; exempt from auth so the PWA shell can render before pairing.
+pub(crate) async fn favicon() -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/svg+xml"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2D6A4F"/><text x="32" y="45" font-family="-apple-system,Helvetica,Arial,sans-serif" font-size="38" font-weight="700" text-anchor="middle" fill="#FFFFFF">Z</text></svg>"##,
+    )
+        .into_response()
+}
+
+/// Exempt requests: `GET /health`, `GET /`, the built PWA shell and its
+/// static assets (`/assets/*`, `/favicon.svg`), `GET /manifest.webmanifest`
+/// and `POST /pairing/complete` — so a fresh phone scanning the QR can load
+/// the app before it has a device token. Every API route still requires auth.
 fn is_exempt(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
         ("GET", "/health")
             | ("GET", "/")
             | ("GET", "/manifest.webmanifest")
+            | ("GET", "/favicon.svg")
             | ("POST", "/pairing/complete")
-    )
+    ) || (method == "GET" && path.starts_with("/assets/"))
 }
 
 /// Router-level gate. Loopback is allowed when auth is not required
@@ -468,6 +485,7 @@ pub(crate) fn layer(state: AppState, router: Router<AppState>) -> Router<AppStat
         .route("/devices", get(list_devices))
         .route("/devices/{id}", delete(remove_device))
         .route("/manifest.webmanifest", get(manifest))
+        .route("/favicon.svg", get(favicon))
         .route_layer(middleware::from_fn_with_state(state, require_device_auth))
 }
 
@@ -561,7 +579,12 @@ mod tests {
         let value = json(response).await;
         let code = value["code"].as_str().unwrap();
         let pair_path = value["pair_path"].as_str().unwrap();
-        assert_eq!(pair_path, format!("/#pair={code}"));
+        assert_eq!(pair_path, format!("/?pair={code}"));
+        let pair_url = value["pair_url"].as_str().unwrap();
+        assert!(
+            pair_url.ends_with(&format!("/?pair={code}")),
+            "pair_url must carry ?pair=<code>: {pair_url}"
+        );
 
         let svg = value["qr_svg"].as_str().unwrap();
         assert!(svg.starts_with("<svg"), "{svg}");
@@ -626,7 +649,7 @@ mod tests {
             .clone()
             .oneshot(post(
                 "/pairing/qr",
-                r#"{"url":"http://192.168.1.23:8787/#pair=123456"}"#,
+                r#"{"url":"http://192.168.1.23:8787/?pair=123456"}"#,
             ))
             .await
             .unwrap();
@@ -656,25 +679,25 @@ mod tests {
     fn pair_url_substitutes_lan_ip_for_loopback_hosts() {
         assert_eq!(
             pair_url(Some("192.168.1.23"), Some("127.0.0.1:8787"), "123456"),
-            "http://192.168.1.23:8787/#pair=123456"
+            "http://192.168.1.23:8787/?pair=123456"
         );
         assert_eq!(
             pair_url(Some("100.64.0.7"), Some("localhost:9000"), "123456"),
-            "http://100.64.0.7:9000/#pair=123456"
+            "http://100.64.0.7:9000/?pair=123456"
         );
         // An explicit non-loopback host is kept verbatim.
         assert_eq!(
             pair_url(Some("192.168.1.23"), Some("10.0.0.5:8787"), "123456"),
-            "http://10.0.0.5:8787/#pair=123456"
+            "http://10.0.0.5:8787/?pair=123456"
         );
         // Offline (no LAN IP): loopback host survives.
         assert_eq!(
             pair_url(None, Some("localhost:8787"), "123456"),
-            "http://localhost:8787/#pair=123456"
+            "http://localhost:8787/?pair=123456"
         );
         assert_eq!(
             pair_url(Some("192.168.1.23"), None, "123456"),
-            "http://192.168.1.23:8787/#pair=123456"
+            "http://192.168.1.23:8787/?pair=123456"
         );
     }
 
@@ -768,6 +791,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ws.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn static_shell_and_pairing_complete_are_lan_exempt_but_api_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(state(dir.path(), false));
+        // A phone on the LAN (non-loopback peer) with no Bearer token can
+        // load the static PWA shell and exchange its pairing code.
+        for (method, uri) in [
+            ("GET", "/"),
+            ("GET", "/assets/app.js"),
+            ("GET", "/manifest.webmanifest"),
+            ("GET", "/health"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "192.168.1.23:8787")
+                .header("x-forwarded-for", "192.168.1.50")
+                .body(Body::empty())
+                .unwrap();
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            // No 401: exempt from auth (route-specific 404 is fine).
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/pairing/start")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = json(start).await["code"].as_str().unwrap().to_string();
+        let complete = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/pairing/complete")
+                    .header("host", "192.168.1.23:8787")
+                    .header("x-forwarded-for", "192.168.1.50")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(complete.status(), StatusCode::CREATED);
+
+        // Every API route still demands a token from a non-loopback peer.
+        for uri in [
+            "/runs",
+            "/devices",
+            "/config/model",
+            "/ws",
+            "/computer/status",
+        ] {
+            let req = Request::builder()
+                .uri(uri)
+                .header("host", "192.168.1.23:8787")
+                .header("x-forwarded-for", "192.168.1.50")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "LAN {uri} must require auth"
+            );
+        }
     }
 
     #[tokio::test]

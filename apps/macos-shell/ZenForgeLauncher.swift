@@ -362,8 +362,12 @@ final class ZfServerProcess {
         let proc = Process()
         proc.executableURL = binURL
         proc.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        // Bind all interfaces so phones on the same Wi-Fi can reach the LAN
+        // pairing/PWA routes; the local Mac app still loads via 127.0.0.1
+        // (loopback stays auth-exempt, while non-loopback API calls need a
+        // paired device Bearer token).
         proc.arguments = [
-            "--addr", "127.0.0.1:\(port)",
+            "--addr", "0.0.0.0:\(port)",
             "--ui-dir", uiURL.path,
             "--subagents",
             "--computer-use",

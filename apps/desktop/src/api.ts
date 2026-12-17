@@ -319,7 +319,27 @@ export interface PairingInfo {
   code?: string;
   token?: string;
   expires_at?: string;
+  pair_path?: string;
+  pair_url?: string;
+  qr_svg?: string;
+  lan_urls?: string[];
+  lan_url?: string;
   [k: string]: unknown;
+}
+
+export interface PairingCompleteResponse {
+  device?: { id: string; name: string; created_at: string };
+  token: string;
+}
+
+/** Error thrown by `request` that preserves the HTTP status (e.g. 401). */
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
 }
 
 export interface WorkItem {
@@ -388,7 +408,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       data && typeof data === 'object' && 'error' in data
         ? String((data as { error: unknown }).error)
         : `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return data as T;
 }
@@ -470,6 +490,11 @@ export const api = {
   addMcpServer: (payload: { name: string; command: string; args?: string[] }) =>
     post<McpServerInfo>('/mcp/servers', payload),
   pairingStart: () => post<PairingInfo>('/pairing/start'),
+  pairingComplete: (code: string, deviceName?: string) =>
+    post<PairingCompleteResponse>('/pairing/complete', {
+      code,
+      device_name: deviceName ?? '',
+    }),
 };
 
 const WS_BASE = IS_EMBEDDED_ORIGIN
