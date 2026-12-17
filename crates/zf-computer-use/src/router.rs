@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::runtime::DesktopRuntime;
 use crate::session::SessionCoordinator;
 use crate::types::{
-    CapabilityReport, ComputerAction, ComputerError, ComputerMode, FrameObservation, Result,
-    SessionId, VlaStatus,
+    AxElement, BackgroundAction, CapabilityReport, ComputerAction, ComputerError, ComputerMode,
+    FrameObservation, Result, SessionId, VlaStatus, is_sensitive_action,
 };
 use crate::vla::{HttpVlaProvider, KillSwitch, VlaController, VlaInferenceProvider};
 
@@ -51,6 +51,10 @@ pub struct ComputerConfig {
     /// Latency budget for one VLA prediction cycle, in milliseconds.
     #[serde(default = "default_max_vla_rtt_ms")]
     pub max_vla_rtt_ms: u64,
+    /// When true, actions are previewed as structured dry-run responses
+    /// instead of performing any OS side effect.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 fn default_max_vla_rtt_ms() -> u64 {
@@ -64,6 +68,7 @@ impl Default for ComputerConfig {
             vla_endpoint: String::new(),
             remote_screenshot_consent: false,
             max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+            dry_run: false,
         }
     }
 }
@@ -76,6 +81,7 @@ pub struct ComputerConfigUpdate {
     pub vla_endpoint: Option<String>,
     pub remote_screenshot_consent: Option<bool>,
     pub max_vla_rtt_ms: Option<u64>,
+    pub dry_run: Option<bool>,
 }
 
 /// Outcome of a routed task attempt.
@@ -252,6 +258,9 @@ impl ComputerUseController {
             }
             current.max_vla_rtt_ms = rtt;
         }
+        if let Some(dry_run) = update.dry_run {
+            current.dry_run = dry_run;
+        }
         self.remote_consent
             .store(current.remote_screenshot_consent, Ordering::SeqCst);
         *self.config.lock().unwrap_or_else(PoisonError::into_inner) = current.clone();
@@ -327,11 +336,30 @@ impl ComputerUseController {
             vla_endpoint: (!config.vla_endpoint.is_empty()).then_some(config.vla_endpoint),
             vla_health,
             max_vla_rtt_ms: config.max_vla_rtt_ms,
+            dry_run: config.dry_run,
         }
     }
 
+    /// Whether dry-run preview mode is armed.
+    pub fn dry_run(&self) -> bool {
+        self.config().dry_run
+    }
+
+    /// Builds the structured dry-run preview returned instead of executing
+    /// `planned_action` against `target`.
+    pub fn dry_run_preview(&self, planned_action: &str, target: &str) -> serde_json::Value {
+        serde_json::json!({
+            "dry_run": true,
+            "planned_action": planned_action,
+            "target": target,
+            "executed": false,
+        })
+    }
+
     /// Runs one discrete traditional action through the desktop runtime under
-    /// an exclusive lease, respecting the kill switch.
+    /// an exclusive lease, respecting the kill switch, dry-run preview and the
+    /// sensitive-action guard (an unconfirmed sensitive action returns
+    /// [`ComputerError::ConfirmationRequired`] without touching the runtime).
     pub async fn execute_discrete(
         &self,
         session_id: SessionId,
@@ -339,6 +367,9 @@ impl ComputerUseController {
     ) -> Result<crate::types::ActionReceipt> {
         if self.kill_switch.is_killed() {
             return Err(ComputerError::Killed);
+        }
+        if let Some(marker) = is_sensitive_action("", Some(action), None) {
+            return Err(ComputerError::ConfirmationRequired { marker });
         }
         let mut lease = self.coordinator.acquire(session_id)?;
         lease.set_release_callback(|| {});
@@ -349,6 +380,39 @@ impl ComputerUseController {
             lease.set_button_down(false);
             return Err(error.clone());
         }
+        result
+    }
+
+    /// Lists the interactive Accessibility elements of `app` (frontmost app
+    /// when empty). Read-only: allowed even in dry-run mode, still stopped by
+    /// the kill switch.
+    pub async fn ax_tree(&self, app: &str) -> Result<Vec<AxElement>> {
+        if self.kill_switch.is_killed() {
+            return Err(ComputerError::Killed);
+        }
+        self.runtime.ax_tree(app).await
+    }
+
+    /// Executes one background Accessibility action under the exclusive lease,
+    /// honoring the kill switch and the sensitive-action guard. When dry-run
+    /// is armed the action is never sent to the runtime.
+    pub async fn execute_background(
+        &self,
+        session_id: SessionId,
+        action: &BackgroundAction,
+    ) -> Result<()> {
+        if self.kill_switch.is_killed() {
+            return Err(ComputerError::Killed);
+        }
+        if let Some(marker) = is_sensitive_action("", None, Some(action)) {
+            return Err(ComputerError::ConfirmationRequired { marker });
+        }
+        if self.dry_run() {
+            return Ok(());
+        }
+        let lease = self.coordinator.acquire(session_id)?;
+        let result = self.runtime.execute_background(action).await;
+        drop(lease);
         result
     }
 
@@ -381,6 +445,11 @@ impl ComputerUseController {
             return Err(ComputerError::Killed);
         }
         let config = self.config();
+        // Sensitive instructions (delete/pay/rm -rf/…) are refused before any
+        // VLA or traditional work; callers must pass `confirmed: true`.
+        if let Some(marker) = is_sensitive_action(instruction, None, None) {
+            return Err(ComputerError::ConfirmationRequired { marker });
+        }
         let mode = config.mode;
         let effective = self.resolve_effective_mode(mode);
 
@@ -586,6 +655,7 @@ mod tests {
                 vla_endpoint: "http://127.0.0.1:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
 
         let outcome = controller
@@ -621,6 +691,7 @@ mod tests {
                 vla_endpoint: "http://192.168.1.50:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
 
         let outcome = controller
@@ -655,6 +726,7 @@ mod tests {
                 vla_endpoint: "http://192.168.1.50:8765".into(),
                 remote_screenshot_consent: true,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
         let outcome = controller
             .vla_task(SessionId("remote-ok".into()), "click", 1)
@@ -675,6 +747,7 @@ mod tests {
                 vla_endpoint: "http://127.0.0.1:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
         let outcome = controller
             .vla_task(SessionId("auto-unhealthy".into()), "drag", 3)
@@ -703,6 +776,7 @@ mod tests {
                 vla_endpoint: "http://127.0.0.1:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
         let outcome = controller
             .vla_task(SessionId("local-ok".into()), "click", 1)
@@ -745,6 +819,7 @@ mod tests {
                 vla_endpoint: "http://127.0.0.1:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
         let outcome = controller
             .vla_task(SessionId("trad".into()), "click", 3)
@@ -787,6 +862,7 @@ mod tests {
                 vla_endpoint: "http://127.0.0.1:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
         // Hold a lease so the report names its holder.
         let _lease = controller
@@ -826,6 +902,7 @@ mod tests {
                 vla_endpoint: "http://127.0.0.1:8765".into(),
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
+                dry_run: false,
             });
         let _held = controller
             .coordinator
@@ -854,6 +931,7 @@ mod tests {
             vla_endpoint: "http://127.0.0.144:8765".into(),
             remote_screenshot_consent: true,
             max_vla_rtt_ms: 900,
+            dry_run: false,
         };
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["mode"], "remote_vla");
@@ -866,5 +944,180 @@ mod tests {
             timestamp_ms: 9,
         };
         let _ = sample;
+    }
+
+    fn runtime_with_ax() -> Arc<FakeDesktopRuntime> {
+        Arc::new(FakeDesktopRuntime::new().with_ax_elements(vec![AxElement {
+            role: "AXButton".into(),
+            title: "Delete".into(),
+            value: String::new(),
+            app: "Notes".into(),
+            x: 10,
+            y: 20,
+            width: 60,
+            height: 24,
+            path: "Notes/window[0]/button[2]".into(),
+        }]))
+    }
+
+    #[test]
+    fn sensitive_action_detector_flags_destructive_targets() {
+        assert_eq!(
+            is_sensitive_action("Delete the selected note", None, None),
+            Some("delete".into())
+        );
+        assert_eq!(
+            is_sensitive_action("send money to the vendor", None, None),
+            Some("send money".into())
+        );
+        // Key combos join with `+` so Cmd+Backspace trips `cmd+backspace`.
+        assert_eq!(
+            is_sensitive_action(
+                "",
+                Some(&ComputerAction::KeyCombo {
+                    keys: vec!["cmd".into(), "backspace".into()]
+                }),
+                None,
+            ),
+            Some("cmd+backspace".into())
+        );
+        // Typed text is scanned too.
+        assert!(
+            is_sensitive_action(
+                "",
+                Some(&ComputerAction::TypeText {
+                    text: "rm -rf /".into()
+                }),
+                None,
+            )
+            .is_some()
+        );
+        // Background AX actions include the element title.
+        assert_eq!(
+            is_sensitive_action(
+                "",
+                None,
+                Some(&BackgroundAction::AxPress {
+                    app: "Shop".into(),
+                    title: "Checkout".into(),
+                    role: Some("AXButton".into()),
+                }),
+            ),
+            Some("checkout".into())
+        );
+        // Benign actions stay unflagged.
+        assert_eq!(
+            is_sensitive_action(
+                "click the save button",
+                Some(&ComputerAction::Click { x: 5, y: 6 }),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_previews_without_executing_and_persists_in_config() {
+        let runtime = Arc::new(FakeDesktopRuntime::new());
+        let controller = ComputerUseController::new(runtime.clone(), true);
+        assert!(!controller.dry_run());
+        let updated = controller
+            .apply_config(ComputerConfigUpdate {
+                dry_run: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.dry_run);
+        assert!(controller.dry_run());
+        // The preview names the action and target, and flags execution false.
+        let preview = controller.dry_run_preview("Click", "screen(5,6)");
+        assert_eq!(preview["dry_run"], serde_json::json!(true));
+        assert_eq!(preview["executed"], serde_json::json!(false));
+        assert_eq!(preview["planned_action"], serde_json::json!("Click"));
+        assert_eq!(preview["target"], serde_json::json!("screen(5,6)"));
+        // Background actions honor dry-run: accepted but never sent to runtime.
+        controller
+            .execute_background(
+                SessionId("dr".into()),
+                &BackgroundAction::AxPress {
+                    app: "Notes".into(),
+                    title: "Save".into(),
+                    role: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(runtime.background_actions().is_empty());
+        // Turning dry-run off actually dispatches the action.
+        controller
+            .apply_config(ComputerConfigUpdate {
+                dry_run: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        controller
+            .execute_background(
+                SessionId("dr2".into()),
+                &BackgroundAction::AxPress {
+                    app: "Notes".into(),
+                    title: "Save".into(),
+                    role: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.background_actions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sensitive_discrete_and_background_actions_require_confirmation() {
+        let runtime = Arc::new(FakeDesktopRuntime::new());
+        let controller = ComputerUseController::new(runtime.clone(), true);
+        let err = controller
+            .execute_discrete(
+                SessionId("s1".into()),
+                &ComputerAction::KeyCombo {
+                    keys: vec!["cmd".into(), "backspace".into()],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "confirmation_required");
+        assert!(runtime.actions().is_empty(), "no runtime side effect");
+
+        let err = controller
+            .execute_background(
+                SessionId("s2".into()),
+                &BackgroundAction::AxPress {
+                    app: "Shop".into(),
+                    title: "Pay".into(),
+                    role: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "confirmation_required");
+        assert!(runtime.background_actions().is_empty());
+
+        // A VLA instruction touching a destructive target is refused too.
+        let err = controller
+            .vla_task(SessionId("s3".into()), "delete the file", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "confirmation_required");
+    }
+
+    #[tokio::test]
+    async fn ax_tree_returns_elements_and_respects_kill_switch() {
+        let runtime = runtime_with_ax();
+        let controller = ComputerUseController::new(runtime.clone(), true);
+        let elements = controller.ax_tree("Notes").await.unwrap();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].title, "Delete");
+        assert_eq!(elements[0].role, "AXButton");
+        assert!(controller.ax_tree("Other").await.unwrap().is_empty());
+        controller.kill().await;
+        let err = controller.ax_tree("Notes").await.unwrap_err();
+        assert_eq!(err.code(), "kill_switch");
     }
 }

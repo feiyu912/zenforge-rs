@@ -27,7 +27,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use zf_computer_use::{
-    ComputerConfig, ComputerConfigUpdate, ComputerError, SessionId, default_runtime,
+    BackgroundAction, ComputerAction, ComputerConfig, ComputerConfigUpdate, ComputerError,
+    SessionId, default_runtime, is_sensitive_action,
 };
 use zf_core::{Result, ZfError};
 use zf_store::LocalArtifactStore;
@@ -173,6 +174,7 @@ impl VlaRuntime {
             vla_endpoint: update.vla_endpoint.clone(),
             remote_screenshot_consent: update.remote_screenshot_consent,
             max_vla_rtt_ms: update.max_vla_rtt_ms,
+            dry_run: update.dry_run,
         };
         let updated = self
             .controller
@@ -532,11 +534,48 @@ impl Tool for DesktopScreenshotTool {
 /// fixed macOS `osascript` System Events helper.
 pub struct DesktopActionTool {
     controller: Arc<ComputerUseController>,
+    vla: Option<Arc<VlaRuntime>>,
 }
 
 impl DesktopActionTool {
     pub fn new(controller: Arc<ComputerUseController>) -> Self {
-        Self { controller }
+        Self {
+            controller,
+            vla: None,
+        }
+    }
+
+    /// Also consults the shared Computer Use 2.0 kernel for `dry_run` previews.
+    pub fn with_vla(mut self, vla: Arc<VlaRuntime>) -> Self {
+        self.vla = Some(vla);
+        self
+    }
+
+    /// Whether actions should be previewed instead of executed.
+    fn dry_run(&self) -> bool {
+        self.vla
+            .as_ref()
+            .map(|vla| vla.config().dry_run)
+            .unwrap_or(false)
+    }
+
+    /// Builds the structured dry-run preview for a reviewed action.
+    fn preview(&self, action: &str, args: &Value) -> String {
+        let target = json!({
+            "x": args.get("x"),
+            "y": args.get("y"),
+            "text": args.get("text"),
+            "key": args.get("key"),
+            "dx": args.get("dx"),
+            "dy": args.get("dy"),
+        });
+        json!({
+            "dry_run": true,
+            "planned_action": action,
+            "target": target,
+            "executed": false,
+        })
+        .to_string()
     }
 }
 
@@ -564,7 +603,11 @@ impl Tool for DesktopActionTool {
                 "text": { "type": "string", "description": "Text to type (type)" },
                 "key": { "type": "string", "description": "Key name or character to press (key)" },
                 "dx": { "type": "integer", "description": "Horizontal scroll delta (scroll)" },
-                "dy": { "type": "integer", "description": "Vertical scroll delta (scroll)" }
+                "dy": { "type": "integer", "description": "Vertical scroll delta (scroll)" },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Explicit operator confirmation required for sensitive actions (delete/pay/purchase/checkout/rm -rf/…)"
+                }
             },
             "required": ["action"]
         })
@@ -578,6 +621,37 @@ impl Tool for DesktopActionTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ZfError::Tool("missing string field `action`".into()))?;
+        let confirmed = args
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // High-risk targets (Delete/Pay/rm -rf/Cmd+Backspace/…) need explicit
+        // operator confirmation across the action name, typed text and key.
+        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+        let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+        let probe = match action {
+            "type" => ComputerAction::TypeText { text: text.into() },
+            "key" => ComputerAction::KeyCombo {
+                keys: vec![key.into()],
+            },
+            other => ComputerAction::TypeText {
+                text: format!("{other} {text} {key}"),
+            },
+        };
+        if let Some(marker) = is_sensitive_action("", Some(&probe), None)
+            && !confirmed
+        {
+            return Err(ZfError::Tool(format!(
+                "sensitive desktop action `{marker}` requires explicit confirmation; \
+                 retry with `\"confirmed\": true`"
+            )));
+        }
+
+        // Dry-run mode previews the action without touching the OS.
+        if self.dry_run() {
+            return Ok(self.preview(action, &args));
+        }
 
         // User-supplied text and key names are passed as argv items and read
         // through `item 2 of argv`, never interpolated into the AppleScript,
@@ -676,6 +750,240 @@ impl Tool for DesktopActionTool {
     }
 }
 
+/// Lists the interactive elements of a macOS app's Accessibility (AX) UI tree.
+///
+/// Works with Accessibility permission alone (no Screen Recording needed);
+/// the agent uses the returned titles/roles to issue background actions.
+pub struct DesktopAxTreeTool {
+    vla: Arc<VlaRuntime>,
+}
+
+impl DesktopAxTreeTool {
+    pub fn new(vla: Arc<VlaRuntime>) -> Self {
+        Self { vla }
+    }
+}
+
+#[async_trait]
+impl Tool for DesktopAxTreeTool {
+    fn name(&self) -> &str {
+        "desktop_ax_tree"
+    }
+
+    fn description(&self) -> &str {
+        "Inspect the frontmost or named macOS app's Accessibility UI tree (buttons, text fields, \
+         links, menu items) without moving the pointer. Works with Accessibility permission alone."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "Target application name (empty inspects the frontmost app)"
+                }
+            }
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        if self.vla.is_killed() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is stopped by the kill switch; resume it from the console \
+                 (POST /computer/resume) before trying again"
+                    .into(),
+            ));
+        }
+        if !self.vla.legacy.is_enabled() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is disabled; start the server with --computer-use".into(),
+            ));
+        }
+        let app = args
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let elements = self
+            .vla
+            .controller()
+            .ax_tree(app)
+            .await
+            .map_err(|error| match error {
+                ComputerError::Killed => ZfError::Tool(
+                    "desktop computer-use is stopped by the kill switch; resume it from the \
+                     console (POST /computer/resume) before trying again"
+                        .into(),
+                ),
+                other => ZfError::Tool(other.to_string()),
+            })?;
+        Ok(json!({ "app": app, "elements": elements }).to_string())
+    }
+}
+
+/// Performs a background Accessibility action (`press` or `set_value`) on a
+/// target app's UI element without moving the real mouse cursor.
+pub struct DesktopBackgroundActionTool {
+    vla: Arc<VlaRuntime>,
+}
+
+impl DesktopBackgroundActionTool {
+    pub fn new(vla: Arc<VlaRuntime>) -> Self {
+        Self { vla }
+    }
+}
+
+#[async_trait]
+impl Tool for DesktopBackgroundActionTool {
+    fn name(&self) -> &str {
+        "desktop_background_action"
+    }
+
+    fn description(&self) -> &str {
+        "Press a button/link/menu item or set a text field's value in a macOS app in the \
+         background via Accessibility (AXPress / AXValue), without moving the user's mouse. \
+         Honors dry-run preview, the kill switch and the sensitive-action confirmation guard."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["press", "set_value"],
+                    "description": "Background AX action to perform"
+                },
+                "app": {
+                    "type": "string",
+                    "description": "Target application name (empty targets the frontmost app)"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Accessible title of the target element"
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Optional AX role to narrow the match, e.g. AXButton"
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Value to set (set_value)"
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Explicit confirmation for sensitive targets (delete/pay/checkout/…)"
+                }
+            },
+            "required": ["action", "title"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        if self.vla.is_killed() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is stopped by the kill switch; resume it from the console \
+                 (POST /computer/resume) before trying again"
+                    .into(),
+            ));
+        }
+        if !self.vla.legacy.is_enabled() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is disabled; start the server with --computer-use".into(),
+            ));
+        }
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ZfError::Tool("missing string field `action`".into()))?;
+        let app = args
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ZfError::Tool("missing non-empty string field `title`".into()))?
+            .to_string();
+        let confirmed = args
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let background = match action {
+            "press" => BackgroundAction::AxPress {
+                app: app.clone(),
+                title: title.clone(),
+                role: args
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            },
+            "set_value" => BackgroundAction::AxSetValue {
+                app: app.clone(),
+                title: title.clone(),
+                value: args
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            },
+            other => {
+                return Err(ZfError::Tool(format!(
+                    "unsupported background action `{other}` (expected press|set_value)"
+                )));
+            }
+        };
+
+        if let Some(marker) = is_sensitive_action("", None, Some(&background))
+            && !confirmed
+        {
+            return Err(ZfError::Tool(format!(
+                "sensitive background action `{marker}` requires explicit confirmation; \
+                 retry with `\"confirmed\": true`"
+            )));
+        }
+
+        let target = json!({ "app": app, "title": title });
+        if self.vla.config().dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "planned_action": action,
+                "target": target,
+                "executed": false,
+            })
+            .to_string());
+        }
+
+        self.vla
+            .controller()
+            .execute_background(SessionId::new(), &background)
+            .await
+            .map_err(|error| match error {
+                ComputerError::Killed => ZfError::Tool(
+                    "desktop computer-use is stopped by the kill switch; resume it from the \
+                     console (POST /computer/resume) before trying again"
+                        .into(),
+                ),
+                other => ZfError::Tool(other.to_string()),
+            })?;
+        Ok(json!({ "ok": true, "action": action, "target": target }).to_string())
+    }
+}
+
 /// Runs a fine-grained pointer/drag task through the Computer Use 2.0 kernel.
 ///
 /// Delegates to [`zf_computer_use::ComputerUseController::vla_task`]: routes by
@@ -717,6 +1025,10 @@ impl Tool for DesktopVlaTaskTool {
                     "type": "integer",
                     "description": "Maximum observe/predict cycles (defaults to 30)",
                     "minimum": 0
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Explicit operator confirmation for sensitive instructions (delete/pay/rm -rf/…)"
                 }
             },
             "required": ["instruction"]
@@ -742,6 +1054,27 @@ impl Tool for DesktopVlaTaskTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ZfError::Tool("missing non-empty string field `instruction`".into()))?;
+        let confirmed = args
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(marker) = is_sensitive_action(instruction, None, None)
+            && !confirmed
+        {
+            return Err(ZfError::Tool(format!(
+                "sensitive instruction `{marker}` requires explicit confirmation; \
+                 retry with `\"confirmed\": true`"
+            )));
+        }
+        if self.runtime.config().dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "planned_action": "vla_task",
+                "target": instruction,
+                "executed": false,
+            })
+            .to_string());
+        }
         let max_cycles = optional_int(&args, "max_cycles")?.unwrap_or(0);
         let max_cycles = if max_cycles < 0 {
             0
@@ -1224,6 +1557,184 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("disabled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_config_roundtrips_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state_with_computer_use(dir.path(), true));
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/config"))
+            .await
+            .unwrap();
+        assert_eq!(response_json(response).await["dry_run"], json!(false));
+
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/computer/config",
+                json!({ "dry_run": true }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["dry_run"], json!(true));
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/config"))
+            .await
+            .unwrap();
+        assert_eq!(response_json(response).await["dry_run"], json!(true));
+
+        let persisted = std::fs::read_to_string(dir.path().join(COMPUTER_CONFIG_FILE)).unwrap();
+        let persisted: Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(persisted["dry_run"], json!(true));
+        // The capability report carries the dry-run flag too.
+        let response = app
+            .oneshot(request("GET", "/computer/capabilities"))
+            .await
+            .unwrap();
+        assert_eq!(response_json(response).await["dry_run"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn desktop_action_previews_in_dry_run_and_guards_sensitive_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let legacy = Arc::clone(&state.computer_use);
+        let tool = DesktopActionTool::new(legacy).with_vla(Arc::clone(&vla));
+
+        // Turn on dry-run via the shared kernel config.
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = tool
+            .call(json!({ "action": "click", "x": 5, "y": 6 }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["planned_action"], json!("click"));
+        assert_eq!(preview["executed"], json!(false));
+
+        // Sensitive action without confirmation is refused even in dry-run.
+        let error = tool
+            .call(json!({ "action": "type", "text": "delete everything" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("confirmation"), "{error}");
+
+        // With confirmed: true it proceeds to the dry-run preview.
+        let output = tool
+            .call(json!({ "action": "type", "text": "delete everything", "confirmed": true }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["dry_run"],
+            json!(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn ax_and_background_tools_preview_and_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+
+        let ax_tool = DesktopAxTreeTool::new(Arc::clone(&vla));
+        // Driving the AX tree is read-only; under the kill switch it must
+        // refuse before touching the host runtime (no osascript is spawned).
+        vla.set_killed(true);
+        let error = ax_tool
+            .call(json!({ "app": "Finder" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kill switch"), "{error}");
+        vla.set_killed(false);
+
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let bg = DesktopBackgroundActionTool::new(Arc::clone(&vla));
+        let output = bg
+            .call(json!({ "action": "press", "app": "Notes", "title": "Save" }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["executed"], json!(false));
+
+        // Sensitive background target requires confirmation.
+        let error = bg
+            .call(json!({ "action": "press", "app": "Shop", "title": "Pay" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("confirmation"), "{error}");
+        let output = bg
+            .call(json!({ "action": "press", "app": "Shop", "title": "Pay", "confirmed": true }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["dry_run"],
+            json!(true)
+        );
+
+        // Kill switch stops both new tools.
+        vla.set_killed(true);
+        let error = ax_tool.call(json!({})).await.unwrap_err().to_string();
+        assert!(error.contains("kill switch"), "{error}");
+        let error = bg
+            .call(json!({ "action": "press", "title": "Save" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kill switch"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn vla_task_tool_previews_in_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let tool = DesktopVlaTaskTool::new(Arc::clone(&vla));
+        let output = tool
+            .call(json!({ "instruction": "drag the slider" }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["planned_action"], json!("vla_task"));
+        assert_eq!(preview["executed"], json!(false));
+
+        // Sensitive instruction requires confirmation.
+        let error = tool
+            .call(json!({ "instruction": "delete the selected note" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("confirmation"), "{error}");
     }
 
     async fn response_json(response: axum::response::Response) -> Value {

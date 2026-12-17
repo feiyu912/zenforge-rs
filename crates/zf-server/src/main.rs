@@ -114,7 +114,8 @@ struct Args {
     /// from loopback.
     require_auth: bool,
     /// Whether the desktop computer-use tools (`desktop_screenshot` /
-    /// `desktop_action`) are registered and the kill switch is armed.
+    /// `desktop_action` / `desktop_ax_tree` / `desktop_background_action` /
+    /// `desktop_vla_task`) are registered and the kill switch is armed.
     computer_use: bool,
     /// Built UI directory served from `GET /` and `GET /assets/{*path}`;
     /// `None` keeps the embedded console.
@@ -632,9 +633,16 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
                 Arc::clone(&artifacts),
             ),
         ));
-        tools.register(Arc::new(zf_server::computer_use::DesktopActionTool::new(
-            Arc::clone(&computer_use),
+        tools.register(Arc::new(
+            zf_server::computer_use::DesktopActionTool::new(Arc::clone(&computer_use))
+                .with_vla(Arc::clone(&computer_vla)),
+        ));
+        tools.register(Arc::new(zf_server::computer_use::DesktopAxTreeTool::new(
+            Arc::clone(&computer_vla),
         )));
+        tools.register(Arc::new(
+            zf_server::computer_use::DesktopBackgroundActionTool::new(Arc::clone(&computer_vla)),
+        ));
         tools.register(Arc::new(zf_server::computer_use::DesktopVlaTaskTool::new(
             Arc::clone(&computer_vla),
         )));

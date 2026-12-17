@@ -163,6 +163,33 @@ export interface ComputerStatus {
   platform: string;
 }
 
+export type ComputerMode = 'auto' | 'traditional' | 'local_vla' | 'remote_vla';
+
+export interface ComputerCapabilities {
+  platform: string;
+  permissions: { screen_recording: boolean; accessibility: boolean; probed: boolean };
+  mode: ComputerMode;
+  effective_mode: ComputerMode;
+  lease_holder: string | null;
+  killed: boolean;
+  enabled: boolean;
+  remote_screenshot_consent: boolean;
+  vla_endpoint: string | null;
+  vla_health: { ok: boolean; rtt_ms: number; model_version: string } | null;
+  max_vla_rtt_ms: number;
+  dry_run: boolean;
+}
+
+export interface ComputerConfig {
+  mode: ComputerMode;
+  vla_endpoint: string;
+  remote_screenshot_consent: boolean;
+  max_vla_rtt_ms: number;
+  dry_run: boolean;
+}
+
+export type ComputerConfigUpdate = Partial<ComputerConfig>;
+
 export interface ModelProfile {
   id: string;
   name?: string;
@@ -505,6 +532,10 @@ export const api = {
     post<{ ok: boolean; artifact_id?: string; url?: string }>('/computer/screenshot'),
   computerKill: () => post<{ ok: boolean }>('/computer/kill'),
   computerResume: () => post<{ ok: boolean }>('/computer/resume'),
+  computerCapabilities: () => get<ComputerCapabilities>('/computer/capabilities'),
+  computerConfig: () => get<ComputerConfig>('/computer/config'),
+  setComputerConfig: (cfg: ComputerConfigUpdate) =>
+    post<ComputerConfig>('/computer/config', cfg),
   getModelConfig: () => get<ModelConfigDocument>('/config/model'),
   setModelConfig: (cfg: ModelConfigUpdate) => post<ModelConfigDocument>('/config/model', cfg),
   testModelConfig: (probe: ModelProbeRequest = {}) =>
