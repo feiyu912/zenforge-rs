@@ -1,8 +1,10 @@
 # zenforge-rs
 
-> 📚 **新手源码导读 · Rust/Go 对照 · Codex CLI / DSH 对标指南**：[docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md)
+> **ZenForge — A Hardware-aware Agent Runtime integrating Agent Harness and AI Infrastructure.**
+>
+> 📚 **架构决策记录（ADR-0004）**：[docs/adr/0004-hardware-aware-agent-runtime.md](docs/adr/0004-hardware-aware-agent-runtime.md) · **新手源码导读**：[docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md)
 
-**ZenForge (`zenforge-rs`)** 是一个用 **Rust (Edition 2024)** 从零构建的现代化多端 AI Agent 底座与桌面工作台——以原生单二进制内核、可插拔工具与安全闸门为核心，对标 [openai/codex](https://github.com/openai/codex) 与 DSH/Qoder 桌面体验，并包含独立打包的 **20 MB 原生 macOS 桌面应用（`ZenForge.app`）** 与 **局域网扫码即用的移动端 PWA**。
+**ZenForge (`zenforge-rs`)** 是一个用 **Rust (Edition 2024)** 从零构建的**硬件感知统一智能体运行时**——将 **Agent Harness**（多智能体编排、常驻 Bots、记忆、Skills/MCP、Computer Use）与 **AI Infrastructure**（硬件探测、模型能力注册表、托管式本地 MLX/vLLM Worker 与 Agent-aware 能力路由）打通在同一套运行时闭环中，并包含独立打包的 **22 MB 原生 macOS 桌面应用（`ZenForge.app`）** 与 **局域网扫码即用的移动端 PWA**。
 
 ---
 
