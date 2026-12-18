@@ -433,6 +433,34 @@ export function App() {
     setInspectedAgent(null);
   }, []);
 
+  const handleDeleteRun = useCallback(
+    async (runId: string) => {
+      wsRef.current?.unsubscribeRun();
+      setRuns((prev) => prev.filter((run) => run.run_id !== runId));
+      try {
+        await api.deleteRun(runId);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setToast(message);
+        void refreshRuns();
+        return;
+      }
+      if (activeRunIdRef.current === runId) {
+        activeRunIdRef.current = null;
+        setActiveRunId(null);
+        setHistory(null);
+        setHistoryLoading(false);
+        lastTokensPerSecRef.current = null;
+        setLastTokensPerSec(null);
+        setLiveState(emptyLiveState());
+        setStreamingRunId(null);
+        lastSeqRef.current = null;
+        setInspectedAgent(null);
+      }
+    },
+    [refreshRuns],
+  );
+
   const handleInspectAgent = useCallback((info: InspectAgentInfo) => {
     setInspectedAgent({ ...info });
     setRightTab('agents');
@@ -792,6 +820,7 @@ export function App() {
         mobileOpen={mobileDrawerOpen}
         onMobileClose={() => setMobileDrawerOpen(false)}
         botUnreadCount={botUnreadCount}
+        onDeleteRun={(runId) => void handleDeleteRun(runId)}
       />
 
       {!sidebarCollapsed && (

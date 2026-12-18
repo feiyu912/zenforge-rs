@@ -665,6 +665,11 @@ export const api = {
       images && images.length > 0 ? { prompt, images } : { prompt },
     ),
   cancelRun: (id: string) => post<{ ok: boolean }>(`/runs/${encodeURIComponent(id)}/cancel`),
+  deleteRun: (id: string) =>
+    request<{ deleted: boolean; run_id: string; deleted_children?: number }>(
+      'DELETE',
+      `/runs/${encodeURIComponent(id)}`,
+    ),
   approvals: () => get<{ approvals: ApprovalItem[] }>('/approvals'),
   resolveApproval: (id: string, decision: 'approved' | 'approved_for_session' | 'denied' = 'approved') =>
     post<{ ok: boolean }>(`/approvals/${encodeURIComponent(id)}`, { decision }),

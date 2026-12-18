@@ -340,6 +340,23 @@ impl CheckpointStore for SqliteStore {
     async fn list(&self) -> Result<Vec<Checkpoint>> {
         self.list_checkpoints().await
     }
+
+    async fn delete_run(&self, run_id: &RunId) -> Result<bool> {
+        let run_id = run_id.clone();
+        self.with_connection(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let mut removed = 0usize;
+            for table in ["checkpoint_history", "checkpoints"] {
+                let statement = format!("DELETE FROM {table} WHERE run_id = ?1");
+                removed += tx
+                    .execute(&statement, params![run_id.0])
+                    .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(removed > 0)
+        })
+        .await
+    }
 }
 
 /// Reads the latest checkpoint row for `run_id` via a cached statement.
@@ -572,5 +589,41 @@ mod tests {
         assert_eq!(store.load(&run_id).await.unwrap(), Some(checkpoint.clone()));
         assert_eq!(store.load_history(&run_id).await.unwrap(), vec![checkpoint]);
         assert_eq!(store.read_all(&run_id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_run_removes_all_checkpoints_and_history() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let kept = RunId::new();
+        let removed = RunId::new();
+
+        for run_id in [&kept, &removed] {
+            store
+                .save(&sample_checkpoint(run_id, 0, CheckpointState::Created))
+                .await
+                .unwrap();
+            store
+                .save(&sample_checkpoint(run_id, 3, CheckpointState::Completed))
+                .await
+                .unwrap();
+        }
+
+        assert!(store.delete_run(&removed).await.unwrap());
+        assert_eq!(store.load(&removed).await.unwrap(), None);
+        assert!(store.load_history(&removed).await.unwrap().is_empty());
+
+        assert_eq!(store.load(&kept).await.unwrap().unwrap().seq, 3);
+        assert_eq!(store.load_history(&kept).await.unwrap().len(), 2);
+
+        // The run row disappears from listings and a second delete is a no-op.
+        let listed: Vec<RunId> = store
+            .list_checkpoints()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|checkpoint| checkpoint.run_id)
+            .collect();
+        assert_eq!(listed, vec![kept]);
+        assert!(!store.delete_run(&removed).await.unwrap());
     }
 }
