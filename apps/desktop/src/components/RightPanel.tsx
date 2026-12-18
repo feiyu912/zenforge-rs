@@ -1435,7 +1435,7 @@ function DesktopTab() {
       {error && <div style={{ fontSize: 12, color: 'var(--diff-del-text)', padding: '0 4px' }}>{error}</div>}
       {captureNote && !error && <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '0 4px' }}>{captureNote}</div>}
 
-      <div style={{ display: 'flex', gap: 8 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
         <button
           type="button"
           className="zf-btn primary"
