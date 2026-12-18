@@ -427,6 +427,8 @@ fn guard(controller: &ComputerUseController) -> Result<()> {
 const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
 /// Location of the macOS AppleScript runner used for input synthesis.
 const OSASCRIPT: &str = "/usr/bin/osascript";
+/// Location of the macOS `open` launcher used for `open_url` / `open_app`.
+const OPEN: &str = "/usr/bin/open";
 
 /// Failure message for a `screencapture` call that exited non-zero, with the
 /// macOS permission step needed to make it succeed.
@@ -568,6 +570,8 @@ impl DesktopActionTool {
             "key": args.get("key"),
             "dx": args.get("dx"),
             "dy": args.get("dy"),
+            "url": args.get("url"),
+            "app": args.get("app"),
         });
         json!({
             "dry_run": true,
@@ -576,6 +580,60 @@ impl DesktopActionTool {
             "executed": false,
         })
         .to_string()
+    }
+
+    /// Executes `open_url` or `open_app` through macOS `/usr/bin/open`.
+    ///
+    /// `open` launches GUI apps outside the `shell` Seatbelt sandbox, so the
+    /// model can open a browser URL or focus an app without hitting the
+    /// sandbox block that affects `/usr/bin/open` inside `shell`.
+    async fn call_open_action(&self, action: &str, args: &Value) -> Result<String> {
+        if std::env::consts::OS != "macos" {
+            return Err(ZfError::Tool(format!(
+                "`{action}` requires macOS (host is {})",
+                std::env::consts::OS
+            )));
+        }
+        let mut command = tokio::process::Command::new(OPEN);
+        if action == "open_url" {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ZfError::Tool("`open_url` requires non-empty string field `url`".into())
+                })?;
+            zf_computer_use::validate_open_url(url)
+                .map_err(|error| ZfError::Tool(error.to_string()))?;
+            command.arg(url);
+        } else {
+            let app = args
+                .get("app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ZfError::Tool("`open_app` requires non-empty string field `app`".into())
+                })?;
+            zf_computer_use::validate_open_app(app)
+                .map_err(|error| ZfError::Tool(error.to_string()))?;
+            command.arg("-a").arg(app);
+        }
+        let output = command
+            .output()
+            .await
+            .map_err(|error| ZfError::Tool(format!("failed to run open: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ZfError::Tool(format!("open failed: {}", stderr.trim())));
+        }
+        Ok(json!({
+            "ok": true,
+            "action": action,
+            "platform": std::env::consts::OS,
+        })
+        .to_string())
     }
 }
 
@@ -586,7 +644,9 @@ impl Tool for DesktopActionTool {
     }
 
     fn description(&self) -> &str {
-        "Send one desktop input action through macOS System Events: click, type, key, or scroll."
+        "Send one desktop action: click, type, key, scroll, open_url, or open_app. \
+         Use `open_url` or `open_app` to launch/focus a browser or desktop app instead of \
+         `shell`, because `shell` is sandboxed."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -595,7 +655,7 @@ impl Tool for DesktopActionTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["click", "type", "key", "scroll"],
+                    "enum": ["click", "type", "key", "scroll", "open_url", "open_app"],
                     "description": "Input action to perform"
                 },
                 "x": { "type": "integer", "description": "Screen X coordinate (click)" },
@@ -604,6 +664,8 @@ impl Tool for DesktopActionTool {
                 "key": { "type": "string", "description": "Key name or character to press (key)" },
                 "dx": { "type": "integer", "description": "Horizontal scroll delta (scroll)" },
                 "dy": { "type": "integer", "description": "Vertical scroll delta (scroll)" },
+                "url": { "type": "string", "description": "http:// or https:// URL to open in the default browser (open_url)" },
+                "app": { "type": "string", "description": "Application name to launch or bring to the front (open_app)" },
                 "confirmed": {
                     "type": "boolean",
                     "description": "Explicit operator confirmation required for sensitive actions (delete/pay/purchase/checkout/rm -rf/…)"
@@ -630,11 +692,15 @@ impl Tool for DesktopActionTool {
         // operator confirmation across the action name, typed text and key.
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
         let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+        let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+        let app = args.get("app").and_then(Value::as_str).unwrap_or("");
         let probe = match action {
             "type" => ComputerAction::TypeText { text: text.into() },
             "key" => ComputerAction::KeyCombo {
                 keys: vec![key.into()],
             },
+            "open_url" => ComputerAction::OpenUrl { url: url.into() },
+            "open_app" => ComputerAction::OpenApp { app: app.into() },
             other => ComputerAction::TypeText {
                 text: format!("{other} {text} {key}"),
             },
@@ -651,6 +717,13 @@ impl Tool for DesktopActionTool {
         // Dry-run mode previews the action without touching the OS.
         if self.dry_run() {
             return Ok(self.preview(action, &args));
+        }
+
+        // `open_url` / `open_app` launch macOS apps through `/usr/bin/open`
+        // instead of AppleScript, so they run without Accessibility permission
+        // and are unaffected by the `shell` Seatbelt sandbox.
+        if action == "open_url" || action == "open_app" {
+            return self.call_open_action(action, &args).await;
         }
 
         // User-supplied text and key names are passed as argv items and read
@@ -720,7 +793,8 @@ impl Tool for DesktopActionTool {
             }
             other => {
                 return Err(ZfError::Tool(format!(
-                    "unsupported desktop action `{other}` (expected click|type|key|scroll)"
+                    "unsupported desktop action `{other}` \
+                     (expected click|type|key|scroll|open_url|open_app)"
                 )));
             }
         };
@@ -1643,6 +1717,87 @@ mod tests {
             serde_json::from_str::<Value>(&output).unwrap()["dry_run"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn desktop_action_schema_advertises_open_url_and_open_app() {
+        let controller = Arc::new(ComputerUseController::new(true));
+        let tool = DesktopActionTool::new(controller);
+
+        let schema = tool.parameters_schema();
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        for action in ["click", "type", "key", "scroll", "open_url", "open_app"] {
+            assert!(
+                actions.iter().any(|value| value == action),
+                "missing action `{action}` in {schema}"
+            );
+        }
+        assert!(schema["properties"]["url"]["type"] == json!("string"));
+        assert!(schema["properties"]["app"]["type"] == json!("string"));
+
+        let description = tool.description();
+        assert!(description.contains("open_url"), "{description}");
+        assert!(description.contains("open_app"), "{description}");
+        assert!(description.contains("sandboxed"), "{description}");
+    }
+
+    #[tokio::test]
+    async fn desktop_action_previews_open_url_and_open_app_in_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let legacy = Arc::clone(&state.computer_use);
+        let tool = DesktopActionTool::new(legacy).with_vla(Arc::clone(&vla));
+
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = tool
+            .call(json!({ "action": "open_url", "url": "https://example.com" }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["planned_action"], json!("open_url"));
+        assert_eq!(preview["executed"], json!(false));
+        assert_eq!(preview["target"]["url"], json!("https://example.com"));
+
+        let output = tool
+            .call(json!({ "action": "open_app", "app": "Safari" }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["planned_action"], json!("open_app"));
+        assert_eq!(preview["executed"], json!(false));
+        assert_eq!(preview["target"]["app"], json!("Safari"));
+    }
+
+    #[tokio::test]
+    async fn open_actions_reject_invalid_arguments_before_spawning_open() {
+        let controller = Arc::new(ComputerUseController::new(true));
+        let tool = DesktopActionTool::new(controller);
+
+        for args in [
+            json!({ "action": "open_url" }),
+            json!({ "action": "open_url", "url": "   " }),
+            json!({ "action": "open_url", "url": "file:///etc/passwd" }),
+            json!({ "action": "open_url", "url": "javascript:alert(1)" }),
+            json!({ "action": "open_app" }),
+            json!({ "action": "open_app", "app": "   " }),
+            json!({ "action": "open_app", "app": "-a" }),
+            json!({ "action": "open_app", "app": "../Safari" }),
+        ] {
+            let error = tool.call(args.clone()).await.unwrap_err().to_string();
+            assert!(
+                error.contains("open_url") || error.contains("open_app"),
+                "expected open_url/open_app rejection for {args}, got {error}"
+            );
+        }
     }
 
     #[tokio::test]

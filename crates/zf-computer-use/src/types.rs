@@ -112,6 +112,10 @@ pub enum ComputerAction {
     TypeText { text: String },
     /// Press a key combination / accelerator, e.g. `["cmd", "c"]`.
     KeyCombo { keys: Vec<String> },
+    /// Open an `http://` or `https://` URL in the default browser.
+    OpenUrl { url: String },
+    /// Launch an application or bring it to the front.
+    OpenApp { app: String },
     /// Sleep for `ms` milliseconds (useful as an explicit pacing beat).
     Wait { ms: u64 },
 }
@@ -483,6 +487,8 @@ fn computer_action_signature(action: &ComputerAction) -> String {
     match action {
         ComputerAction::TypeText { text } => text.clone(),
         ComputerAction::KeyCombo { keys } => keys.join("+"),
+        ComputerAction::OpenUrl { url } => url.clone(),
+        ComputerAction::OpenApp { app } => app.clone(),
         ComputerAction::Move { .. }
         | ComputerAction::Click { .. }
         | ComputerAction::DoubleClick { .. }

@@ -28,7 +28,10 @@ pub use router::{
     ComputerConfig, ComputerConfigUpdate, ComputerUseController, DEFAULT_MAX_VLA_CYCLES,
     DEFAULT_MAX_VLA_RTT_MS, DEFAULT_VLA_TIMEOUT_MS, TaskOutcome,
 };
-pub use runtime::{DesktopRuntime, FakeDesktopRuntime, MacOsRuntime, default_runtime, now_ms};
+pub use runtime::{
+    DesktopRuntime, FakeDesktopRuntime, MacOsRuntime, default_runtime, now_ms, validate_open_app,
+    validate_open_url,
+};
 pub use session::{CURSOR_HISTORY_CAPACITY, CursorHistory, SessionCoordinator, SessionLease};
 pub use types::{
     ActionChunk, ActionReceipt, AxElement, BackendCapabilities, BackgroundAction, CapabilityReport,
