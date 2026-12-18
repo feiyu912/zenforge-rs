@@ -306,7 +306,11 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagent
         },
     );
     if let Some(bots) = state.bots.clone() {
-        let _scheduler = bots.spawn_scheduler(state.clone());
+        let _scheduler = Arc::clone(&bots).spawn_scheduler(state.clone());
+        if let Some(watchers) = state.watchers.clone() {
+            let _watcher_loop =
+                zf_server::bots_watch::spawn_watcher_loop(bots, watchers, state.clone());
+        }
     }
     serve(state, addr).await
 }
@@ -683,6 +687,16 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         workspace_root: workspace.to_path_buf(),
     };
 
+    // Bots are opened before the runner so `call_bot` can be registered on the
+    // shared tool registry; the tool's state slot is bound right after the
+    // AppState exists (state owns the runner that owns the registry).
+    let bots = Arc::new(
+        zf_server::bots::BotSupervisor::open(&args.data_dir)
+            .map_err(|error| std::io::Error::other(format!("open bot supervisor: {error}")))?,
+    );
+    let call_bot_tool = zf_server::bots_tool::CallBotTool::new(Arc::clone(&bots));
+    tools.register(call_bot_tool.clone());
+
     // Subagents get the registry without `task`, so delegation cannot recurse.
     let runs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     if args.subagents {
@@ -761,17 +775,15 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
         zf_schedule::File::open(args.data_dir.join("schedules.jsonl"))
             .map_err(|error| std::io::Error::other(format!("open schedule store: {error}")))?,
     ));
-    let bots = Arc::new(
-        zf_server::bots::BotSupervisor::open(&args.data_dir)
-            .map_err(|error| std::io::Error::other(format!("open bot supervisor: {error}")))?,
-    );
+    let watchers = zf_server::bots_watch::WatcherStateStore::open(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("open watcher state: {error}")))?;
     let teams = Arc::new(
         zf_server::teams::TeamStore::open(&args.data_dir)
             .map_err(|error| std::io::Error::other(format!("open team store: {error}")))?,
     );
     let mcp_servers = zf_server::mcp_api::McpServerStore::open(&args.data_dir)
         .map_err(|error| std::io::Error::other(format!("open mcp server store: {error}")))?;
-    Ok(AppState::with_services(
+    let state = AppState::with_services(
         Arc::new(runner),
         event_log,
         Some(broker),
@@ -785,6 +797,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_web_config(web_config)
     .with_artifacts(artifacts)
     .with_bots(bots)
+    .with_watchers(watchers)
     .with_computer_use(computer_use)
     .with_computer_vla(computer_vla)
     .with_teams(teams)
@@ -795,7 +808,9 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_auth(args.require_auth)
     .with_checkpoints(checkpoints)
     .with_optional_ui_dir(args.ui_dir.clone())
-    .with_runs(runs))
+    .with_runs(runs);
+    call_bot_tool.bind_state(state.clone());
+    Ok(state)
 }
 
 #[cfg(test)]

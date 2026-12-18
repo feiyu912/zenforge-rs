@@ -48,6 +48,9 @@ pub mod artifacts;
 pub mod auth;
 pub mod bots;
 pub mod bots_natural;
+pub mod bots_routine;
+pub mod bots_tool;
+pub mod bots_watch;
 pub mod computer_use;
 pub mod cycling_model;
 pub mod mcp_api;
@@ -269,6 +272,9 @@ pub struct AppState {
     pub artifacts: Option<Arc<LocalArtifactStore>>,
     /// Bot/personal-agent supervisor backing `/bots`; `None` answers `404`.
     pub bots: Option<Arc<bots::BotSupervisor>>,
+    /// Durable watcher fingerprints backing `POST /bots/{id}/watchers/check`
+    /// and the background watcher loop; defaults to an in-memory store.
+    pub watchers: Option<bots_watch::WatcherStateStore>,
     /// Desktop computer-use kill switch backing `/computer/*` and the
     /// `desktop_screenshot` / `desktop_action` tools; defaults to disabled.
     pub computer_use: Arc<computer_use::ComputerUseController>,
@@ -338,6 +344,7 @@ impl AppState {
             web_config: None,
             artifacts: None,
             bots: None,
+            watchers: None,
             computer_use: Arc::new(computer_use::ComputerUseController::new(false)),
             computer_vla: None,
             data_dir: PathBuf::from("."),
@@ -421,6 +428,13 @@ impl AppState {
         self
     }
 
+    /// Wires the durable watcher fingerprint store behind
+    /// `POST /bots/{id}/watchers/check`.
+    pub fn with_watchers(mut self, watchers: bots_watch::WatcherStateStore) -> Self {
+        self.watchers = Some(watchers);
+        self
+    }
+
     /// Wires the desktop computer-use kill switch behind `/computer/*` and
     /// the `desktop_screenshot` / `desktop_action` tools.
     pub fn with_computer_use(
@@ -499,6 +513,12 @@ impl AppState {
             .insert(run_id, status);
     }
 
+    /// Records `status` for a run driven outside the HTTP handler path (the
+    /// `call_bot` handoff tool).
+    pub(crate) fn mark_run_status(&self, run_id: String, status: RunStatus) {
+        self.set_run_status(run_id, status);
+    }
+
     /// The workspace new runs belong to: the live runtime configuration's
     /// `workspace_root`, or `None` when the server is unconfigured.
     pub(crate) fn current_workspace(&self) -> Option<String> {
@@ -536,6 +556,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs/{run_id}/history", get(sessions::history))
         .route("/runs/{run_id}/subagents", get(sessions::subagents))
         .route("/runs/{run_id}/compact", post(sessions::compact))
+        .route(
+            "/runs/{run_id}/save-as-bot",
+            post(bots_routine::save_run_as_bot),
+        )
         .route("/runs/{run_id}/messages", post(continue_run_endpoint))
         .route("/runs/{run_id}/events", get(run_events))
         .route("/runs/{run_id}/cancel", post(cancel_run))

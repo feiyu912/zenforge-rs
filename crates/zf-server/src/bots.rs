@@ -38,15 +38,19 @@ pub const MAX_INBOX: usize = 200;
 const TRIGGER_MANUAL: &str = "manual";
 const TRIGGER_SCHEDULE: &str = "schedule";
 const TRIGGER_CHAT: &str = "chat";
+/// Trigger kind used when a bot's condition watcher observes a change.
+pub(crate) const TRIGGER_WATCHER: &str = "watcher";
+/// Trigger kind used when another agent delegates work via `call_bot`.
+pub(crate) const TRIGGER_HANDOFF: &str = "handoff";
 const DEFAULT_AVATAR: &str = "🤖";
 
 /// How often the background scheduler wakes to look for due bots.
 const SCHEDULER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-const STATUS_RUNNING: &str = "running";
-const STATUS_COMPLETED: &str = "completed";
-const STATUS_FAILED: &str = "failed";
-const STATUS_SKIPPED_OVERLAP: &str = "skipped_overlap";
+pub(crate) const STATUS_RUNNING: &str = "running";
+pub(crate) const STATUS_COMPLETED: &str = "completed";
+pub(crate) const STATUS_FAILED: &str = "failed";
+pub(crate) const STATUS_SKIPPED_OVERLAP: &str = "skipped_overlap";
 
 /// One bot definition as stored in `bots.json` and served on `/bots`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +113,10 @@ pub struct BotDefinition {
     pub notify_on_approval: bool,
     #[serde(default)]
     pub unread_count: u32,
+    /// Condition watchers (`git`, `path`, `web`) that trigger the bot when
+    /// their observed fingerprint changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watchers: Vec<crate::bots_watch::BotWatcher>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -191,6 +199,8 @@ pub struct CreateBotRequest {
     pub notify_on_complete: Option<bool>,
     #[serde(default)]
     pub notify_on_approval: Option<bool>,
+    #[serde(default)]
+    pub watchers: Vec<crate::bots_watch::BotWatcher>,
 }
 
 /// Request body of `POST /bots/{id}`; every field is optional so an operator
@@ -238,6 +248,8 @@ pub struct UpdateBotRequest {
     pub notify_on_complete: Option<bool>,
     #[serde(default)]
     pub notify_on_approval: Option<bool>,
+    #[serde(default)]
+    pub watchers: Option<Vec<crate::bots_watch::BotWatcher>>,
 }
 
 /// One proactive inbox entry: a bot report, error, approval prompt or alert.
@@ -381,6 +393,27 @@ impl BotSupervisor {
             .cloned()
     }
 
+    /// Resolves a bot by id (exact) or handle (case-insensitive), ignoring a
+    /// leading `@`. `None` when no bot matches either form.
+    pub fn find_by_handle_or_id(&self, query: &str) -> Option<BotDefinition> {
+        let query = query.trim().trim_start_matches('@');
+        if query.is_empty() {
+            return None;
+        }
+        let bots = self
+            .inner
+            .bots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(bot) = bots.get(query) {
+            return Some(bot.clone());
+        }
+        let wanted = query.to_ascii_lowercase();
+        bots.values()
+            .find(|bot| bot.handle.eq_ignore_ascii_case(&wanted))
+            .cloned()
+    }
+
     /// Creates a bot, validating its name and optional schedule spec.
     pub fn create(&self, request: CreateBotRequest) -> Result<BotDefinition, String> {
         let name = request.name.trim().to_string();
@@ -446,6 +479,7 @@ impl BotSupervisor {
             notify_on_complete: request.notify_on_complete.unwrap_or(true),
             notify_on_approval: request.notify_on_approval.unwrap_or(true),
             unread_count: 0,
+            watchers: crate::bots_watch::normalize_watchers(request.watchers),
             created_at: now,
             updated_at: now,
         };
@@ -576,6 +610,9 @@ impl BotSupervisor {
         }
         if let Some(notify) = request.notify_on_approval {
             bot.notify_on_approval = notify;
+        }
+        if let Some(watchers) = request.watchers {
+            bot.watchers = crate::bots_watch::normalize_watchers(watchers);
         }
         bot.updated_at = Utc::now();
         let updated = bot.clone();
@@ -710,6 +747,29 @@ impl BotSupervisor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(bot_id)
+    }
+
+    /// The shared in-flight set backing the overlap guard, for callers that
+    /// drive a bot run inline (e.g. the `call_bot` handoff tool).
+    pub(crate) fn in_flight_lock(&self) -> &Mutex<HashSet<String>> {
+        &self.inner.in_flight
+    }
+
+    /// Records a `running` activity entry for a run started outside
+    /// [`trigger`], returning the entry it stored.
+    pub(crate) fn record_activity(&self, entry: BotActivity) {
+        self.record(entry);
+    }
+
+    /// Finalizes the `running` activity entry for `activity_id`.
+    pub(crate) fn finish_activity(
+        &self,
+        activity_id: &str,
+        status: &str,
+        summary: Option<String>,
+        error: Option<String>,
+    ) {
+        self.finish(activity_id, status, summary, error);
     }
 
     /// Records `run_id` as the persistent thread of `bot_id`, persisting to
@@ -967,7 +1027,7 @@ pub enum TriggerOutcome {
     Disabled,
 }
 
-fn compose_prompt(bot: &BotDefinition, trigger_prompt: Option<&str>) -> String {
+pub(crate) fn compose_prompt(bot: &BotDefinition, trigger_prompt: Option<&str>) -> String {
     let mut sections: Vec<String> = Vec::new();
     let instructions = bot.instructions.trim();
     if !instructions.is_empty() {
@@ -1242,7 +1302,7 @@ fn record_run_inbox(
 
 const INBOX_SUMMARY_LIMIT: usize = 280;
 
-fn strip_and_truncate(text: &str) -> String {
+pub(crate) fn strip_and_truncate(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut result: String = collapsed.chars().take(INBOX_SUMMARY_LIMIT).collect();
     if collapsed.chars().count() > INBOX_SUMMARY_LIMIT {
@@ -1251,7 +1311,7 @@ fn strip_and_truncate(text: &str) -> String {
     result
 }
 
-fn summarize_inbox(summary: Option<&str>) -> String {
+pub(crate) fn summarize_inbox(summary: Option<&str>) -> String {
     summary.map(strip_and_truncate).unwrap_or_default()
 }
 
@@ -1318,6 +1378,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/bots/{id}/read", post(read_bot_inbox))
         .route("/bots/{id}/thread", get(bot_thread))
         .route("/bots/{id}/message", post(bot_message))
+        .route(
+            "/bots/{id}/watchers/check",
+            post(crate::bots_watch::check_watchers_endpoint),
+        )
 }
 
 fn not_configured() -> Response {
