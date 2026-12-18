@@ -560,7 +560,14 @@ fn review_reports_no_changes_for_a_clean_workspace() {
             .unwrap()
     };
     run_git(&["init", "-q"]);
-    run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+    run_git(&["config", "user.name", "ZenForge Test"]);
+    run_git(&["config", "user.email", "test@zenforge.local"]);
+    let commit = run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+    assert!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
     let bin = env!("CARGO_BIN_EXE_zenforge-rs");
 
     let output = Command::new(bin)
