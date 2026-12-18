@@ -26,6 +26,11 @@ impl RunBudget {
 
 use serde::{Deserialize, Serialize};
 
+/// Default upper bound on model/tool turns per run — generous enough for
+/// long-running `/goal`, multi-file coding, and desktop computer-use sessions
+/// while still stopping true infinite loops.
+pub const DEFAULT_MAX_STEPS: u32 = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub max_steps: u32,
@@ -35,7 +40,7 @@ pub struct Config {
 impl Config {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
-            max_steps: 16,
+            max_steps: DEFAULT_MAX_STEPS,
             workspace_root: workspace_root.into(),
         }
     }
