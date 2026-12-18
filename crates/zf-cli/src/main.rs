@@ -49,7 +49,7 @@ enum Commands {
         #[arg(long, default_value = ".zenforge-rs")]
         data_dir: PathBuf,
         /// Maximum loop steps
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = zf_core::config::DEFAULT_MAX_STEPS)]
         max_steps: u32,
         /// Model provider to call (real providers read their *_API_KEY and
         /// *_MODEL environment variables)
@@ -89,7 +89,7 @@ enum Commands {
         #[arg(long, default_value = ".zenforge-rs")]
         data_dir: PathBuf,
         /// Maximum loop steps
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = zf_core::config::DEFAULT_MAX_STEPS)]
         max_steps: u32,
         /// Model provider to call (fake replays a scripted continuation)
         #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
@@ -124,7 +124,7 @@ enum Commands {
         #[arg(long, default_value = ".zenforge-rs")]
         data_dir: PathBuf,
         /// Maximum loop steps
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = zf_core::config::DEFAULT_MAX_STEPS)]
         max_steps: u32,
         /// Model provider to call (fake replays a scripted continuation)
         #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
@@ -196,7 +196,7 @@ enum Commands {
         #[arg(long, default_value = ".zenforge-rs")]
         data_dir: PathBuf,
         /// Maximum loop steps per turn
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = zf_core::config::DEFAULT_MAX_STEPS)]
         max_steps: u32,
         /// Model provider to call (fake replays a scripted conversation)
         #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
@@ -261,7 +261,7 @@ enum Commands {
         #[arg(long, default_value = ".zenforge-rs")]
         data_dir: PathBuf,
         /// Maximum loop steps for the continuation
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = zf_core::config::DEFAULT_MAX_STEPS)]
         max_steps: u32,
         /// Model provider for the continuation (fake replays a scripted close)
         #[arg(long, value_enum, default_value_t = ProviderName::Fake)]
@@ -283,7 +283,7 @@ enum Commands {
         #[arg(long, default_value = ".zenforge-rs")]
         data_dir: PathBuf,
         /// Maximum loop steps per prompt
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = zf_core::config::DEFAULT_MAX_STEPS)]
         max_steps: u32,
         /// Model provider to call (real providers read their *_API_KEY and
         /// *_MODEL environment variables)

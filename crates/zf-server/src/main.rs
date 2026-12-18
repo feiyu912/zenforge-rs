@@ -683,7 +683,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     };
 
     let config = Config {
-        max_steps: 16,
+        max_steps: zf_core::config::DEFAULT_MAX_STEPS,
         workspace_root: workspace.to_path_buf(),
     };
 
