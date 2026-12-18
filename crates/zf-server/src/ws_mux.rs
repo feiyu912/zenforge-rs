@@ -667,7 +667,7 @@ mod tests {
         let state = h.state.clone();
         let id = run_id.0.clone();
         tokio::spawn(async move {
-            let _ = crate::drive_run(state, run_id, "hi".into()).await;
+            let _ = crate::drive_run(state, run_id, "hi".into(), Vec::new()).await;
         });
         while h.state.run_status(&id).is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;

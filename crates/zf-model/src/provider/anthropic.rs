@@ -416,6 +416,27 @@ fn message_body(message: &Message) -> Value {
             json!({"role": "assistant", "content": blocks})
         }
         Role::Tool => json!({"role": "user", "content": tool_text(message)}),
+        _ if !message.images.is_empty() => {
+            let mut blocks: Vec<Value> = message
+                .images
+                .iter()
+                .filter(|image| !image.data_base64.is_empty())
+                .map(|image| {
+                    json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data_base64,
+                        },
+                    })
+                })
+                .collect();
+            if !message.content.is_empty() {
+                blocks.push(json!({"type": "text", "text": message.content}));
+            }
+            json!({"role": api_role(&message.role), "content": blocks})
+        }
         _ => json!({"role": api_role(&message.role), "content": message.content}),
     }
 }
@@ -700,6 +721,72 @@ mod tests {
                     {"role": "assistant", "content": "hello"},
                     {"role": "user", "content": "result"}
                 ]
+            })
+        );
+    }
+
+    #[test]
+    fn user_images_render_as_base64_image_blocks() {
+        let client = client();
+        let image = zf_core::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "aGVsbG8=".into(),
+            artifact_id: None,
+            filename: Some("shot.png".into()),
+        };
+        let request = CompletionRequest::new(vec![
+            Message::user_with_images("what is this?", vec![image]),
+            Message::assistant("hello"),
+        ]);
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "aGVsbG8=",
+                            },
+                        },
+                        {"type": "text", "text": "what is this?"},
+                    ],
+                },
+                {"role": "assistant", "content": "hello"},
+            ])
+        );
+    }
+
+    #[test]
+    fn image_only_message_has_no_text_block_and_skips_empty_data() {
+        let client = client();
+        let empty = zf_core::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: String::new(),
+            artifact_id: None,
+            filename: None,
+        };
+        let image = zf_core::ImageAttachment {
+            media_type: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+            artifact_id: None,
+            filename: None,
+        };
+        let request =
+            CompletionRequest::new(vec![Message::user_with_images("", vec![empty, image])]);
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"},
+                }],
             })
         );
     }

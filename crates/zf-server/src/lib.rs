@@ -53,6 +53,7 @@ pub mod bots_tool;
 pub mod bots_watch;
 pub mod computer_use;
 pub mod cycling_model;
+pub mod images;
 pub mod mcp_api;
 pub mod memory_tools;
 pub mod model_config;
@@ -68,6 +69,7 @@ pub mod ws_mux;
 
 pub use auth::DeviceStore;
 pub use cycling_model::CyclingFakeModel;
+pub use images::ImageInput;
 pub use model_config::{
     ModelConfig, ModelConfigManager, ModelProfile, OPENCODE_BASE_URL, OPENCODE_MODEL, ProviderKind,
     ReasoningEffort, StoredConfig,
@@ -800,9 +802,20 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true }))
 }
 
+fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message.into() })),
+    )
+        .into_response()
+}
+
 #[derive(Deserialize)]
 struct CreateRunRequest {
+    #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    images: Vec<ImageInput>,
 }
 
 #[derive(Deserialize)]
@@ -826,8 +839,16 @@ async fn create_run(
     Query(params): Query<CreateRunParams>,
     Json(body): Json<CreateRunRequest>,
 ) -> Response {
+    let images = images::resolve(&state, body.images, None);
+    let Some(prompt) = images::finalize_prompt(&body.prompt, &images) else {
+        return bad_request("prompt or images is required");
+    };
     if params.wait {
-        return match state.runner.run(&body.prompt).await {
+        return match state
+            .runner
+            .run_with_id_with_images(RunId::new(), &prompt, images)
+            .await
+        {
             Ok(outcome) => {
                 state.bind_run_workspace(&outcome.run_id.0);
                 state.set_run_status(
@@ -858,15 +879,15 @@ async fn create_run(
     // the very token the driver later observes, instead of a run that has not
     // registered yet and would silently ignore it.
     let registration = state.runner.pre_register(&run_id);
-    let prompt = body.prompt;
     let name = run_id.0.clone();
 
     if let Some(jobs) = state.jobs.clone() {
         let drive_state = state.clone();
         let parent = name.clone();
+        let drive_images = images.clone();
         let job_id = jobs.submit(&name, async move {
             let _registration = registration;
-            with_active_parent(parent, drive_run(drive_state, run_id, prompt)).await
+            with_active_parent(parent, drive_run(drive_state, run_id, prompt, drive_images)).await
         });
         return (
             StatusCode::ACCEPTED,
@@ -879,7 +900,7 @@ async fn create_run(
     let parent = name.clone();
     tokio::spawn(async move {
         let _registration = registration;
-        let _ = with_active_parent(parent, drive_run(spawning_state, run_id, prompt)).await;
+        let _ = with_active_parent(parent, drive_run(spawning_state, run_id, prompt, images)).await;
     });
     (
         StatusCode::ACCEPTED,
@@ -900,8 +921,16 @@ async fn continue_run_endpoint(
     // History from before workspace bindings existed joins the current
     // workspace on its next message; a known conversation keeps its own.
     state.bind_run_workspace(&run_id);
+    let images = images::resolve(&state, body.images, Some(&run_id));
+    let Some(prompt) = images::finalize_prompt(&body.prompt, &images) else {
+        return bad_request("prompt or images is required");
+    };
     if params.wait {
-        return match state.runner.continue_run(&id, &body.prompt).await {
+        return match state
+            .runner
+            .continue_run_with_images(&id, &prompt, images)
+            .await
+        {
             Ok(outcome) => {
                 state.set_run_status(
                     outcome.run_id.0.clone(),
@@ -928,13 +957,12 @@ async fn continue_run_endpoint(
     let spawning_state = state.clone();
     let spawned_id = id.clone();
     let parent = run_id.clone();
-    let prompt = body.prompt;
     let drive = async move {
         let _registration = registration;
         with_active_parent(parent, async {
             match spawning_state
                 .runner
-                .continue_run(&spawned_id, &prompt)
+                .continue_run_with_images(&spawned_id, &prompt, images)
                 .await
             {
                 Ok(outcome) => {
@@ -987,8 +1015,13 @@ async fn drive_run(
     state: AppState,
     run_id: RunId,
     prompt: String,
+    images: Vec<zf_core::ImageAttachment>,
 ) -> std::result::Result<String, String> {
-    match state.runner.run_with_id(run_id.clone(), &prompt).await {
+    match state
+        .runner
+        .run_with_id_with_images(run_id.clone(), &prompt, images)
+        .await
+    {
         Ok(outcome) => {
             state.set_run_status(
                 run_id.0,

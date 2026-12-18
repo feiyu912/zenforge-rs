@@ -278,6 +278,50 @@ pub struct HistoryToolStep {
     pub preamble: Option<String>,
 }
 
+/// Lightweight metadata for one image attached to a user turn. Deliberately
+/// omits `data_base64` so history stays small; clients fetch the bytes from
+/// `url` (or an inline `data:` URL only when the payload is short and has no
+/// artifact id).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HistoryImage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub media_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+/// Largest inline base64 payload kept as a `data:` URL when an image has no
+/// artifact id; larger payloads are omitted from history metadata.
+const MAX_INLINE_HISTORY_IMAGE_BYTES: usize = 32 * 1024;
+
+fn history_images_of(message: &Message) -> Vec<HistoryImage> {
+    message
+        .images
+        .iter()
+        .map(|image| {
+            let (artifact_id, url) = match &image.artifact_id {
+                Some(id) => (Some(id.clone()), Some(format!("/artifacts/{id}"))),
+                None => {
+                    let inline = !image.data_base64.is_empty()
+                        && image.data_base64.len() <= MAX_INLINE_HISTORY_IMAGE_BYTES;
+                    let url = inline
+                        .then(|| format!("data:{};base64,{}", image.media_type, image.data_base64));
+                    (None, url)
+                }
+            };
+            HistoryImage {
+                artifact_id,
+                url,
+                media_type: image.media_type.clone(),
+                filename: image.filename.clone(),
+            }
+        })
+        .collect()
+}
+
 /// One user prompt paired with its unified assistant response: the hidden
 /// reasoning streamed during the turn, the tool steps it performed, and the
 /// single final answer.
@@ -288,6 +332,8 @@ pub struct HistoryTurn {
     pub thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<HistoryToolStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<HistoryImage>,
     pub answer: String,
 }
 
@@ -472,6 +518,7 @@ fn turn_of(user: &Message, rest: &[Message]) -> HistoryTurn {
         user: user.content.clone(),
         thinking: None,
         steps,
+        images: history_images_of(user),
         answer,
     }
 }

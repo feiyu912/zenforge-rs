@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
 use zf_compaction::{CompactRequest, Compactor, Reason, is_overflow_error};
 use zf_core::{
-    Config, Event, EventRecord, Message, Result, Role, RunBudget, RunId, TokenUsage, ToolCall,
-    ToolSpec, ZfError,
+    Config, Event, EventRecord, ImageAttachment, Message, Result, Role, RunBudget, RunId,
+    TokenUsage, ToolCall, ToolSpec, ZfError,
 };
 use zf_hooks::{Engine, HookDecision, ToolHook, run_tool_hook};
 use zf_model::{CompletionRequest, ModelClient, StreamDelta};
@@ -307,7 +307,31 @@ impl Runner {
     /// Like [`Runner::run`] but with a caller-chosen run id, so a server can
     /// return the id before driving starts.
     pub async fn run_with_id(&self, run_id: RunId, prompt: &str) -> Result<RunOutcome> {
-        self.run_start(run_id, prompt, None).await
+        self.run_start(run_id, prompt, None, Vec::new()).await
+    }
+
+    /// Like [`Runner::run_with_id`] but attaches images to the opening user
+    /// message, for multimodal prompts.
+    pub async fn run_with_id_with_images(
+        &self,
+        run_id: RunId,
+        prompt: &str,
+        images: Vec<ImageAttachment>,
+    ) -> Result<RunOutcome> {
+        self.run_start(run_id, prompt, None, images).await
+    }
+
+    /// Starts a new run carrying `images` on its opening user turn, with a
+    /// per-run [`RunBudget`] that overrides the runner-wide budget for this
+    /// run only.
+    pub async fn run_with_budget_and_images(
+        &self,
+        run_id: RunId,
+        prompt: &str,
+        budget: RunBudget,
+        images: Vec<ImageAttachment>,
+    ) -> Result<RunOutcome> {
+        self.run_start(run_id, prompt, Some(budget), images).await
     }
 
     /// Like [`Runner::run_with_id`] but with a per-run [`RunBudget`] that
@@ -319,7 +343,8 @@ impl Runner {
         prompt: &str,
         budget: RunBudget,
     ) -> Result<RunOutcome> {
-        self.run_start(run_id, prompt, Some(budget)).await
+        self.run_start(run_id, prompt, Some(budget), Vec::new())
+            .await
     }
 
     async fn run_start(
@@ -327,6 +352,7 @@ impl Runner {
         run_id: RunId,
         prompt: &str,
         budget: Option<RunBudget>,
+        images: Vec<ImageAttachment>,
     ) -> Result<RunOutcome> {
         let mut seq = 0u64;
         let extra = match &self.system_prompt_provider {
@@ -339,7 +365,10 @@ impl Runner {
             Some(extra) => format!("{BASE_SYSTEM_PROMPT}\n\n{extra}"),
             None => BASE_SYSTEM_PROMPT.to_string(),
         };
-        let mut messages = vec![Message::system(system), Message::user(prompt)];
+        let mut messages = vec![
+            Message::system(system),
+            Message::user_with_images(prompt, images),
+        ];
 
         let started_seq = self
             .emit(
@@ -447,7 +476,19 @@ impl Runner {
     /// Unlike [`Runner::resume`], this works on completed runs so a server or
     /// chat UI can hold multi-turn conversations under one stable [`RunId`].
     pub async fn continue_run(&self, run_id: &RunId, prompt: &str) -> Result<RunOutcome> {
-        self.continue_run_with_budget(run_id, prompt, self.budget.clone())
+        self.continue_run_with_budget_and_images(run_id, prompt, self.budget.clone(), Vec::new())
+            .await
+    }
+
+    /// Like [`Runner::continue_run`] but attaches images to the new user
+    /// turn, for multimodal follow-up prompts.
+    pub async fn continue_run_with_images(
+        &self,
+        run_id: &RunId,
+        prompt: &str,
+        images: Vec<ImageAttachment>,
+    ) -> Result<RunOutcome> {
+        self.continue_run_with_budget_and_images(run_id, prompt, self.budget.clone(), images)
             .await
     }
 
@@ -458,6 +499,19 @@ impl Runner {
         run_id: &RunId,
         prompt: &str,
         budget: RunBudget,
+    ) -> Result<RunOutcome> {
+        self.continue_run_with_budget_and_images(run_id, prompt, budget, Vec::new())
+            .await
+    }
+
+    /// Like [`Runner::continue_run_with_budget`] but attaches images to the
+    /// new user turn, for multimodal follow-up prompts.
+    pub async fn continue_run_with_budget_and_images(
+        &self,
+        run_id: &RunId,
+        prompt: &str,
+        budget: RunBudget,
+        images: Vec<ImageAttachment>,
     ) -> Result<RunOutcome> {
         let checkpoint = self
             .checkpoints
@@ -482,7 +536,7 @@ impl Runner {
         .await?;
 
         let mut messages = checkpoint.messages;
-        messages.push(Message::user(prompt));
+        messages.push(Message::user_with_images(prompt, images));
 
         let cancel = self.pre_register(run_id);
         let result = self
@@ -1764,6 +1818,67 @@ mod tests {
         assert_eq!(checkpoint.state, CheckpointState::Completed);
         assert_eq!(checkpoint.seq, 7);
         assert!(checkpoint.messages.iter().any(|m| m.role == Role::Tool));
+    }
+
+    #[tokio::test]
+    async fn run_and_continue_with_images_keep_attachments_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(FakeModel::new(vec![
+            CompletionResponse::text("first answer"),
+            CompletionResponse::text("second answer"),
+        ]));
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let runner = Runner::new(
+            model,
+            ToolRegistry::new(),
+            event_log,
+            checkpoints.clone(),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        );
+        let image = ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "aGVsbG8=".into(),
+            artifact_id: Some("art_1".into()),
+            filename: Some("shot.png".into()),
+        };
+
+        let run_id = RunId::new();
+        let outcome = runner
+            .run_with_id_with_images(run_id.clone(), "look at this", vec![image.clone()])
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "first answer");
+        let checkpoint = checkpoints.load(&run_id).await.unwrap().unwrap();
+        let first_user = checkpoint
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .unwrap();
+        assert_eq!(first_user.images, vec![image.clone()]);
+
+        let follow_up = ImageAttachment {
+            media_type: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+            artifact_id: None,
+            filename: None,
+        };
+        let outcome = runner
+            .continue_run_with_images(&run_id, "and this?", vec![follow_up.clone()])
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "second answer");
+        let checkpoint = checkpoints.load(&run_id).await.unwrap().unwrap();
+        let user_images: Vec<&ImageAttachment> = checkpoint
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .flat_map(|m| m.images.iter())
+            .collect();
+        assert_eq!(user_images, vec![&image, &follow_up]);
     }
 
     #[tokio::test]

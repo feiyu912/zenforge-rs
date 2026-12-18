@@ -28,6 +28,24 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
+}
+
+/// One image attached to a user message.
+///
+/// `data_base64` is the raw base64 payload (no `data:` prefix); `artifact_id`
+/// optionally links back to a blob in the server's artifact store so history
+/// endpoints can reference it by URL without re-sending the bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 impl Message {
@@ -38,6 +56,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_error: false,
+            images: Vec::new(),
         }
     }
 
@@ -55,6 +74,13 @@ impl Message {
 
     pub fn tool(content: impl Into<String>) -> Self {
         Self::new(Role::Tool, content)
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            images,
+            ..Self::new(Role::User, content)
+        }
     }
 
     pub fn assistant_with_tool_calls(
@@ -107,6 +133,33 @@ mod tests {
         assert!(!line.contains("tool_calls"));
         assert!(!line.contains("tool_call_id"));
         assert!(!line.contains("is_error"));
+        assert!(!line.contains("images"));
+    }
+
+    #[test]
+    fn user_with_images_roundtrips() {
+        let image = ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "aGVsbG8=".into(),
+            artifact_id: Some("art_1".into()),
+            filename: Some("shot.png".into()),
+        };
+        let msg = Message::user_with_images("what is this?", vec![image.clone()]);
+        assert_eq!(msg.role, Role::User);
+        assert_eq!(msg.content, "what is this?");
+        let line = serde_json::to_string(&msg).unwrap();
+        assert!(line.contains("images"));
+        let back: Message = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, msg);
+        assert_eq!(back.images, vec![image]);
+
+        // A minimal image (media_type only) still parses; empty optionals and
+        // data are skipped on serialize.
+        let bare: ImageAttachment = serde_json::from_str(r#"{"media_type":"image/jpeg"}"#).unwrap();
+        assert_eq!(bare.data_base64, "");
+        assert_eq!(bare.artifact_id, None);
+        let serialized = serde_json::to_string(&bare).unwrap();
+        assert_eq!(serialized, r#"{"media_type":"image/jpeg"}"#);
     }
 
     #[test]

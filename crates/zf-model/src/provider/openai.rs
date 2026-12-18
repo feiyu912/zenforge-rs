@@ -412,6 +412,27 @@ fn message_body(message: &Message) -> Value {
             }
             body
         }
+        _ if !message.images.is_empty() => {
+            let mut parts: Vec<Value> = Vec::with_capacity(message.images.len() + 1);
+            if !message.content.is_empty() {
+                parts.push(json!({"type": "text", "text": message.content}));
+            }
+            parts.extend(
+                message
+                    .images
+                    .iter()
+                    .filter(|image| !image.data_base64.is_empty())
+                    .map(|image| {
+                        json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", image.media_type, image.data_base64),
+                            },
+                        })
+                    }),
+            );
+            json!({"role": message.role, "content": parts})
+        }
         _ => json!({"role": message.role, "content": message.content}),
     }
 }
@@ -645,6 +666,76 @@ mod tests {
                     {"role": "assistant", "content": "hello"},
                     {"role": "tool", "content": "result"}
                 ]
+            })
+        );
+    }
+
+    #[test]
+    fn user_images_render_as_image_url_content_parts() {
+        let client = client();
+        let image = zf_core::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "aGVsbG8=".into(),
+            artifact_id: None,
+            filename: Some("shot.png".into()),
+        };
+        let request = CompletionRequest::new(vec![
+            Message::system("be nice"),
+            Message::user_with_images("what is this?", vec![image.clone()]),
+            // A text-only turn alongside a multimodal one keeps the plain
+            // string shape.
+            Message::assistant("hello"),
+        ]);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "model": "gpt-test",
+                "messages": [
+                    {"role": "system", "content": "be nice"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "what is this?"},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:image/png;base64,aGVsbG8="},
+                            },
+                        ],
+                    },
+                    {"role": "assistant", "content": "hello"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn image_only_message_omits_the_text_part_and_empty_data() {
+        let client = client();
+        let empty = zf_core::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: String::new(),
+            artifact_id: None,
+            filename: None,
+        };
+        let image = zf_core::ImageAttachment {
+            media_type: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+            artifact_id: None,
+            filename: None,
+        };
+        let request =
+            CompletionRequest::new(vec![Message::user_with_images("", vec![empty, image])]);
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({
+                "role": "user",
+                "content": [{
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64,AAAA"},
+                }],
             })
         );
     }
