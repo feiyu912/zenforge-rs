@@ -14,8 +14,9 @@ import {
 } from 'lucide-react';
 import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
 import { Markdown } from './Markdown';
+import { PreviewPane } from './PreviewPane';
 
-export type RightTab = 'changes' | 'approvals' | 'artifacts' | 'desktop' | 'agents';
+export type RightTab = 'changes' | 'preview' | 'approvals' | 'artifacts' | 'desktop' | 'agents';
 
 /** Subagent the user asked to inspect from a ChatView card. When it carries
  * an inline prompt/output preview but no `runId`, the Agents tab renders the
@@ -75,6 +76,10 @@ interface Props {
   activeRunId?: string | null;
   /** Subagent the user clicked in ChatView to inspect. */
   inspectedAgent?: InspectedAgent | null;
+  /** URL loaded in the live Preview tab. */
+  previewUrl?: string | null;
+  onPreviewUrlChange?: (url: string) => void;
+  detectedPreviewUrls?: string[];
 }
 
 /** One row of the Agents list: a persisted child run, or an inline preview
@@ -1487,9 +1492,13 @@ export function RightPanel({
   onClose,
   activeRunId,
   inspectedAgent,
+  previewUrl,
+  onPreviewUrlChange,
+  detectedPreviewUrls,
 }: Props) {
   const tabs: Array<{ id: RightTab; label: string; badge?: number }> = [
     { id: 'changes', label: 'Changes' },
+    { id: 'preview', label: 'Preview' },
     { id: 'approvals', label: 'Approvals', badge: approvals.length },
     { id: 'artifacts', label: 'Artifacts' },
     { id: 'desktop', label: 'Desktop' },
@@ -1573,6 +1582,13 @@ export function RightPanel({
 
       <div className="zf-panel-body" style={{ paddingTop: 10 }}>
         {activeTab === 'changes' && <ChangesTab />}
+        {activeTab === 'preview' && (
+          <PreviewPane
+            url={previewUrl ?? null}
+            onUrlChange={(next) => onPreviewUrlChange?.(next)}
+            detectedUrls={detectedPreviewUrls ?? []}
+          />
+        )}
         {activeTab === 'approvals' && <ApprovalsTab approvals={approvals} onResolveApproval={onResolveApproval} />}
         {activeTab === 'artifacts' && <ArtifactsTab onUnreadArtifacts={onUnreadArtifacts} />}
         {activeTab === 'desktop' && <DesktopTab />}

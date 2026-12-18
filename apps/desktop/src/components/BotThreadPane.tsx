@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
+  Camera,
   ChevronDown,
   ChevronRight,
   CircleCheck,
@@ -25,6 +26,17 @@ import {
 } from '../api';
 import Markdown from './Markdown';
 import { displayHandle, liveStatusLabel, liveStatusOf, scheduleBadgeLabel } from './botUtils';
+import {
+  ImageAttachmentStrip,
+  ImageLightbox,
+  ImageThumbRow,
+  dragHasImages,
+  fileToImageAttachment,
+  imageFilesFromClipboard,
+  imageFilesFromDrop,
+  pendingToInput,
+  type PendingImage,
+} from './ImageAttachmentStrip';
 
 interface Props {
   bot: BotInfo;
@@ -87,14 +99,30 @@ function ToolStepRow({ step }: { step: HistoryToolStep }) {
   );
 }
 
-function TurnView({ turn }: { turn: HistoryTurn }) {
+function TurnView({
+  turn,
+  onOpenImage,
+}: {
+  turn: HistoryTurn;
+  onOpenImage: (src: string, alt?: string) => void;
+}) {
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const steps = turn.steps ?? [];
   return (
     <div className="zf-bot-turn">
-      {turn.user && (
+      {(turn.user || (turn.images && turn.images.length > 0)) && (
         <div className="zf-bot-msg user">
-          <div className="zf-bot-bubble user">{turn.user}</div>
+          <div className="zf-bot-bubble user">
+            {turn.images && turn.images.length > 0 && (
+              <ImageThumbRow
+                images={turn.images
+                  .filter((img) => Boolean(img.url))
+                  .map((img) => ({ src: img.url as string, alt: img.filename }))}
+                onOpen={onOpenImage}
+              />
+            )}
+            {turn.user}
+          </div>
         </div>
       )}
       {turn.thinking && (
@@ -177,8 +205,13 @@ export function BotThreadPane({ bot, inspectorOpen, onToggleInspector, onUpdated
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [draft, setDraft] = useState('');
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const taRef = useRef<HTMLTextAreaElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -260,14 +293,30 @@ export function BotThreadPane({ bot, inspectorOpen, onToggleInspector, onUpdated
     }
   };
 
+  const addImageFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    void Promise.all(files.map((f) => fileToImageAttachment(f).catch(() => null))).then((loaded) => {
+      const good = loaded.filter((x): x is PendingImage => Boolean(x));
+      if (good.length === 0) return;
+      setPendingImages((prev) => [...prev, ...good]);
+      window.requestAnimationFrame(() => taRef.current?.focus());
+    });
+  };
+
   const send = async () => {
     const text = draft.trim();
-    if (!text || sending) return;
+    const hasImages = pendingImages.length > 0;
+    if ((!text && !hasImages) || sending) return;
     setSending(true);
     setError(null);
     try {
-      await api.sendBotMessage(bot.id, text);
+      await api.sendBotMessage(
+        bot.id,
+        text,
+        hasImages ? pendingToInput(pendingImages) : undefined,
+      );
       setDraft('');
+      setPendingImages([]);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -351,7 +400,7 @@ export function BotThreadPane({ bot, inspectorOpen, onToggleInspector, onUpdated
         ) : (
           <>
             {turns.map((turn, i) => (
-              <TurnView key={i} turn={turn} />
+              <TurnView key={i} turn={turn} onOpenImage={(src, alt) => setLightbox({ src, alt })} />
             ))}
             {pending.map((approval) => (
               <ApprovalCard
@@ -370,24 +419,84 @@ export function BotThreadPane({ bot, inspectorOpen, onToggleInspector, onUpdated
         )}
       </div>
 
-      <div className="zf-bot-composer">
-        <textarea
-          rows={1}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void send();
-            }
+      <div
+        className="zf-bot-composer"
+        style={{
+          outline: dragOver ? '2px dashed var(--accent)' : undefined,
+          outlineOffset: dragOver ? 2 : undefined,
+        }}
+        onDragOver={(e) => {
+          if (!dragHasImages(e)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          setDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setDragOver(false);
+        }}
+        onDrop={(e) => {
+          if (!dragHasImages(e)) return;
+          e.preventDefault();
+          setDragOver(false);
+          const files = imageFilesFromDrop(e.dataTransfer);
+          if (files.length > 0) addImageFiles(files);
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          <ImageAttachmentStrip
+            images={pendingImages}
+            onRemove={(id) => setPendingImages((prev) => prev.filter((img) => img.id !== id))}
+          />
+          <textarea
+            ref={taRef}
+            rows={1}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onPaste={(e) => {
+              const files = imageFilesFromClipboard(e.clipboardData);
+              if (files.length > 0) {
+                e.preventDefault();
+                addImageFiles(files);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+            placeholder={`Message ${bot.name}… (Enter to send, Shift+Enter for newline)`}
+            aria-label="Direct message"
+            style={{ width: '100%' }}
+          />
+        </div>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*"
+          multiple
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            if (files.length > 0) addImageFiles(files);
+            e.target.value = '';
           }}
-          placeholder={`Message ${bot.name}… (Enter to send, Shift+Enter for newline)`}
-          aria-label="Direct message"
         />
         <button
           type="button"
+          className="zf-btn"
+          onClick={() => fileRef.current?.click()}
+          title="Attach image"
+          aria-label="Attach image"
+          style={{ alignSelf: 'flex-end', padding: '7px 9px' }}
+        >
+          <Camera size={13} />
+        </button>
+        <button
+          type="button"
           className="zf-btn primary"
-          disabled={!draft.trim() || sending}
+          disabled={(!draft.trim() && pendingImages.length === 0) || sending}
           onClick={() => void send()}
           aria-label="Send message"
         >
@@ -395,6 +504,9 @@ export function BotThreadPane({ bot, inspectorOpen, onToggleInspector, onUpdated
           Send
         </button>
       </div>
+      {lightbox && (
+        <ImageLightbox src={lightbox.src} alt={lightbox.alt} onClose={() => setLightbox(null)} />
+      )}
     </div>
   );
 }
