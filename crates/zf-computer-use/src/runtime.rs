@@ -83,6 +83,62 @@ pub fn default_runtime() -> Arc<dyn DesktopRuntime> {
 const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
 /// Location of the macOS AppleScript runner used for input synthesis.
 const OSASCRIPT: &str = "/usr/bin/osascript";
+/// Location of the macOS `open` launcher used for `open_url` / `open_app`.
+#[cfg(target_os = "macos")]
+const OPEN: &str = "/usr/bin/open";
+
+/// Validates a URL for `open_url`: it must be a non-blank `http://` or
+/// `https://` URL. Other schemes (`file://`, `javascript:`, `ftp://`, …) are
+/// rejected so a model cannot ask macOS to launch a local file or an app
+/// through a crafted scheme.
+pub fn validate_open_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(ComputerError::InvalidInput(
+            "`open_url` requires a non-empty `url`".into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("http://") {
+        Some(&trimmed["http://".len()..])
+    } else if lower.starts_with("https://") {
+        Some(&trimmed["https://".len()..])
+    } else {
+        None
+    };
+    match rest {
+        Some(rest) if !rest.is_empty() => Ok(()),
+        Some(_) => Err(ComputerError::InvalidInput(
+            "`open_url` requires a host after the scheme (http:// or https://)".into(),
+        )),
+        None => Err(ComputerError::InvalidInput(
+            "`open_url` only allows http:// or https:// URLs".into(),
+        )),
+    }
+}
+
+/// Validates an application name for `open_app`: non-empty, no path
+/// separators or `..` traversal, and not starting with `-` (which `open` would
+/// interpret as a flag).
+pub fn validate_open_app(app: &str) -> Result<()> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() {
+        return Err(ComputerError::InvalidInput(
+            "`open_app` requires a non-empty `app`".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(ComputerError::InvalidInput(
+            "`open_app` app name must not start with `-`".into(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(ComputerError::InvalidInput(
+            "`open_app` app name must not contain path separators or `..`".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// JXA (JavaScript for Automation) helper that walks System Events' AX tree
 /// and returns the interactive elements as a JSON array.
@@ -213,6 +269,22 @@ impl MacOsRuntime {
         tokio::task::spawn_blocking(operation)
             .await
             .map_err(|error| runtime_err(format!("mouse input task failed: {error}")))?
+    }
+
+    /// Runs `/usr/bin/open` with the given arguments and maps a non-zero exit
+    /// to a typed runtime error carrying the tool's stderr.
+    #[cfg(target_os = "macos")]
+    async fn run_open(args: &[&str]) -> Result<()> {
+        let output = tokio::process::Command::new(OPEN)
+            .args(args)
+            .output()
+            .await
+            .map_err(|error| runtime_err(format!("failed to run open: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(runtime_err(format!("open failed: {}", stderr.trim())));
+        }
+        Ok(())
     }
 
     /// Runs an AppleScript snippet, optionally passing one argv payload.
@@ -380,6 +452,24 @@ impl DesktopRuntime for MacOsRuntime {
                             .await?;
                     }
                 }
+            }
+            ComputerAction::OpenUrl { url } => {
+                validate_open_url(url)?;
+                #[cfg(target_os = "macos")]
+                Self::run_open(&[url.trim()]).await?;
+                #[cfg(not(target_os = "macos"))]
+                return Err(ComputerError::Runtime(
+                    "`open_url` is only supported on macOS".into(),
+                ));
+            }
+            ComputerAction::OpenApp { app } => {
+                validate_open_app(app)?;
+                #[cfg(target_os = "macos")]
+                Self::run_open(&["-a", app.trim()]).await?;
+                #[cfg(not(target_os = "macos"))]
+                return Err(ComputerError::Runtime(
+                    "`open_app` is only supported on macOS".into(),
+                ));
             }
             ComputerAction::Wait { ms } => {
                 tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
@@ -1231,5 +1321,56 @@ mod tests {
         assert!(format_key_combo_script(&keys(&[])).is_err());
         let error = format_key_combo_script(&keys(&["cmd", "notakey"])).unwrap_err();
         assert!(error.to_string().contains("unsupported key `notakey`"));
+    }
+
+    #[test]
+    fn open_url_accepts_only_http_and_https() {
+        assert!(validate_open_url("http://example.com").is_ok());
+        assert!(validate_open_url("https://example.com/path?q=1").is_ok());
+        assert!(validate_open_url("  https://example.com  ").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "app://foo",
+            "http://",
+            "https://",
+            "-a Calculator",
+        ] {
+            let error = validate_open_url(bad).unwrap_err();
+            assert!(
+                matches!(error, ComputerError::InvalidInput(_)),
+                "expected InvalidInput for {bad:?}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_app_rejects_blank_flags_and_paths() {
+        assert!(validate_open_app("Safari").is_ok());
+        assert!(validate_open_app("  Visual Studio Code  ").is_ok());
+        assert!(validate_open_app("Notes").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "-a",
+            "--args",
+            "Safari/../../evil",
+            "../Safari",
+            "A/B",
+            "A\\B",
+            "..",
+        ] {
+            let error = validate_open_app(bad).unwrap_err();
+            assert!(
+                matches!(error, ComputerError::InvalidInput(_)),
+                "expected InvalidInput for {bad:?}, got {error:?}"
+            );
+        }
     }
 }
