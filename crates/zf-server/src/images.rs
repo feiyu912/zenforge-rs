@@ -102,26 +102,25 @@ fn resolve_one(
 ) -> Option<ImageAttachment> {
     let store = state.artifacts.as_deref();
 
-    if let Some(id) = input.trimmed_artifact_id() {
-        if let Some(store) = store
-            && let Ok(Some((meta, bytes))) = store.read_bytes(id)
-        {
-            return Some(ImageAttachment {
-                media_type: input
-                    .trimmed_media_type()
-                    .map(str::to_string)
-                    .unwrap_or(meta.mime_type),
-                data_base64: BASE64.encode(&bytes),
-                artifact_id: Some(id.to_string()),
-                filename: input
-                    .trimmed_filename()
-                    .map(str::to_string)
-                    .or(Some(meta.filename)),
-            });
-        }
-        // Without a store (or for an unknown id) an inline payload can still
-        // carry the bytes alongside the id.
+    if let Some(id) = input.trimmed_artifact_id()
+        && let Some(store) = store
+        && let Ok(Some((meta, bytes))) = store.read_bytes(id)
+    {
+        return Some(ImageAttachment {
+            media_type: input
+                .trimmed_media_type()
+                .map(str::to_string)
+                .unwrap_or(meta.mime_type),
+            data_base64: BASE64.encode(&bytes),
+            artifact_id: Some(id.to_string()),
+            filename: input
+                .trimmed_filename()
+                .map(str::to_string)
+                .or(Some(meta.filename)),
+        });
     }
+    // Without a store (or for an unknown id) an inline payload can still
+    // carry the bytes alongside the id.
 
     let raw = input.trimmed_data()?;
     let (detected_media_type, data) = split_data_url(raw);
