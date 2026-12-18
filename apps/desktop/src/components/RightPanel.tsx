@@ -1,17 +1,32 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  Bot,
   Camera,
   FileText,
   GitBranch,
   Image as ImageIcon,
   RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
-import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerStatus, type WorkspaceDiff } from '../api';
+import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
+import { Markdown } from './Markdown';
 
-export type RightTab = 'changes' | 'approvals' | 'artifacts' | 'desktop';
+export type RightTab = 'changes' | 'approvals' | 'artifacts' | 'desktop' | 'agents';
+
+/** Subagent the user asked to inspect from a ChatView card. When it carries
+ * an inline prompt/output preview but no `runId`, the Agents tab renders the
+ * preview instead of loading a persisted transcript. */
+export interface InspectedAgent {
+  runId?: string;
+  role: string;
+  title?: string;
+  prompt?: string;
+  output?: string;
+}
 
 const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
 
@@ -56,6 +71,438 @@ interface Props {
   onUnreadArtifacts?: () => void;
   /** Closes the panel (used by the mobile overlay close button). */
   onClose?: () => void;
+  /** Parent conversation whose persistent subagents are listed in Agents. */
+  activeRunId?: string | null;
+  /** Subagent the user clicked in ChatView to inspect. */
+  inspectedAgent?: InspectedAgent | null;
+}
+
+/** One row of the Agents list: a persisted child run, or an inline preview
+ * surfaced from ChatView (no `runId` means inline preview only). */
+interface AgentRow {
+  key: string;
+  runId?: string;
+  role: string;
+  kind?: string;
+  title?: string;
+  status?: string;
+  turnCount?: number;
+  inlinePrompt?: string;
+  inlineOutput?: string;
+}
+
+function statusColor(status?: string | null): string {
+  switch ((status ?? '').toLowerCase()) {
+    case 'completed':
+    case 'succeeded':
+      return 'var(--diff-add-text)';
+    case 'failed':
+    case 'interrupted':
+      return 'var(--diff-del-text)';
+    case 'running':
+      return 'var(--accent)';
+    default:
+      return 'var(--text-muted)';
+  }
+}
+
+/** Renders a persisted child run's transcript turns with Markdown, reusing the
+ * `/runs/{id}/history` shape: each turn has its user prompt, thinking, tool
+ * steps, and final answer. */
+function AgentTranscript({ history }: { history: HistoryEvent }) {
+  const turns = history.turns ?? [];
+  if (turns.length === 0) {
+    const messages = history.messages ?? [];
+    if (messages.length === 0) {
+      return (
+        <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: '6px 2px' }}>
+          This subagent has no recorded messages yet.
+        </div>
+      );
+    }
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {messages.map((msg, i) => (
+          <div key={`m-${i}`} style={{ fontSize: 12.5 }}>
+            <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 3 }}>
+              {msg.role}
+            </div>
+            {msg.role === 'assistant' ? (
+              <Markdown content={msg.content} />
+            ) : (
+              <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: 'var(--text-primary)' }}>
+                {msg.content}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {turns.map((turn, i) => (
+        <div key={`t-${i}`} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div
+            style={{
+              alignSelf: 'flex-end',
+              maxWidth: '92%',
+              padding: '6px 10px',
+              borderRadius: 12,
+              background: 'var(--surface-bg)',
+              border: '1px solid var(--border-color)',
+              fontSize: 12,
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            {turn.user}
+          </div>
+          {(turn.thinking || (turn.steps ?? []).length > 0 || turn.answer) && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {(turn.steps ?? []).map((step) => (
+                <div
+                  key={step.id || `${step.name}-${step.output ?? ''}`}
+                  style={{
+                    border: '1px solid var(--border-color)',
+                    borderRadius: 8,
+                    padding: '5px 8px',
+                    fontSize: 11.5,
+                    background: step.is_error ? 'rgba(239, 68, 68, 0.06)' : 'transparent',
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: step.is_error ? 'var(--diff-del-text)' : 'var(--text-secondary)' }}>
+                    {step.name}
+                  </div>
+                  {step.output && (
+                    <pre style={{ margin: '3px 0 0', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 11, color: 'var(--text-muted)' }}>
+                      {step.output}
+                    </pre>
+                  )}
+                </div>
+              ))}
+              {turn.answer && <Markdown content={turn.answer} />}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** `Agents` tab: lists persistent subagents of the active conversation and
+ * lets the user read a selected subagent's full transcript and continue it
+ * with a direct follow-up message. */
+function AgentsTab({
+  activeRunId,
+  inspectedAgent,
+}: {
+  activeRunId?: string | null;
+  inspectedAgent?: InspectedAgent | null;
+}) {
+  const [subagents, setSubagents] = useState<SubagentRunSummary[]>([]);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const [transcript, setTranscript] = useState<HistoryEvent | null>(null);
+  const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+
+  const [followUp, setFollowUp] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const loadSubagents = useCallback(async () => {
+    if (!activeRunId) {
+      setSubagents([]);
+      return;
+    }
+    setListLoading(true);
+    setListError(null);
+    try {
+      const res = await api.runSubagents(activeRunId);
+      setSubagents(res.subagents ?? []);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setListLoading(false);
+    }
+  }, [activeRunId]);
+
+  useEffect(() => {
+    void loadSubagents();
+  }, [loadSubagents, refreshKey]);
+
+  // Opening an agent from a ChatView card selects it (and switches the list
+  // here to a persisted row when the card already carried its run id).
+  useEffect(() => {
+    if (inspectedAgent?.runId) setSelectedId(inspectedAgent.runId);
+    else if (inspectedAgent && !inspectedAgent.runId) setSelectedId(null);
+  }, [inspectedAgent]);
+
+  // Build the row list: persisted subagents plus any inline-only inspection
+  // that has no run id yet (it cannot be listed server-side).
+  const rows = useMemo<AgentRow[]>(() => {
+    const fromServer: AgentRow[] = subagents.map((s) => ({
+      key: s.run_id,
+      runId: s.run_id,
+      role: s.role,
+      kind: s.kind,
+      title: s.title,
+      status: s.status,
+      turnCount: s.turn_count,
+    }));
+    if (inspectedAgent && !inspectedAgent.runId) {
+      fromServer.unshift({
+        key: 'inline',
+        role: inspectedAgent.role,
+        title: inspectedAgent.title,
+        inlinePrompt: inspectedAgent.prompt,
+        inlineOutput: inspectedAgent.output,
+      });
+    }
+    return fromServer;
+  }, [subagents, inspectedAgent]);
+
+  const selected = useMemo(() => {
+    if (selectedId) {
+      const found = rows.find((r) => r.runId === selectedId);
+      if (found) return found;
+    }
+    if (inspectedAgent && !inspectedAgent.runId) {
+      return rows.find((r) => r.key === 'inline') ?? null;
+    }
+    return rows[0] ?? null;
+  }, [rows, selectedId, inspectedAgent]);
+
+  const selectedRunId = selected?.runId;
+
+  const loadTranscript = useCallback(async (runId: string) => {
+    setTranscriptLoading(true);
+    setTranscriptError(null);
+    try {
+      const history = await api.runHistory(runId);
+      setTranscript(history);
+    } catch (err) {
+      setTranscript(null);
+      setTranscriptError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranscriptLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setTranscript(null);
+    setSendError(null);
+    if (selectedRunId) void loadTranscript(selectedRunId);
+    else if (selected && !selected.runId) {
+      // Inline-only preview: synthesize a one-turn transcript from the card.
+      setTranscript({
+        seq: 0,
+        title: selected.title ?? selected.role,
+        status: selected.status ?? 'done',
+        turns: [
+          {
+            user: selected.inlinePrompt ?? '',
+            steps: [],
+            answer: selected.inlineOutput ?? '',
+          },
+        ],
+      });
+    }
+  }, [selectedRunId, selected, loadTranscript]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [transcript, selectedRunId]);
+
+  const sendFollowUp = async () => {
+    const text = followUp.trim();
+    if (!text || !selectedRunId || sending) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      await api.continueRun(selectedRunId, text);
+      setFollowUp('');
+      // Give the run a moment to record its first checkpoint, then refresh.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await loadTranscript(selectedRunId);
+      setRefreshKey((k) => k + 1);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 4px 0' }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+          Subagents
+        </span>
+        <div style={{ flex: 1 }} />
+        <button
+          type="button"
+          className="zf-icon-btn"
+          onClick={() => {
+            setRefreshKey((k) => k + 1);
+            if (selectedRunId) void loadTranscript(selectedRunId);
+          }}
+          title="Refresh subagents"
+          aria-label="Refresh subagents"
+        >
+          <RefreshCw size={14} style={listLoading || transcriptLoading ? spinStyle : undefined} />
+        </button>
+      </div>
+
+      {!activeRunId && (
+        <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: '8px 4px' }}>
+          Select a conversation to see its subagents.
+        </div>
+      )}
+      {listError && <div style={{ fontSize: 12, color: 'var(--diff-del-text)', padding: '0 4px' }}>{listError}</div>}
+
+      {rows.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {rows.map((row) => {
+            const active = selected?.key === row.key;
+            return (
+              <button
+                key={row.key}
+                type="button"
+                onClick={() => {
+                  setSelectedId(row.runId ?? null);
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  textAlign: 'left',
+                  padding: '7px 9px',
+                  borderRadius: 8,
+                  background: active ? 'var(--surface-active)' : undefined,
+                  border: '1px solid var(--border-color)',
+                  color: 'var(--text-primary)',
+                  fontSize: 12.5,
+                }}
+              >
+                <Sparkles size={13} color="#6366f1" />
+                <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
+                  <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {row.role || 'agent'}
+                    {row.kind ? <span style={{ fontWeight: 500, color: 'var(--text-muted)' }}> · {row.kind}</span> : null}
+                  </span>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {row.title || row.runId || 'inline'}
+                  </span>
+                </span>
+                {row.status && (
+                  <span style={{ fontSize: 10.5, fontWeight: 600, color: statusColor(row.status) }}>
+                    {row.status}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {!listLoading && rows.length === 0 && activeRunId && !inspectedAgent && (
+        <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: '8px 4px' }}>
+          No subagents yet. When the assistant delegates with the `task` tool, they appear here.
+        </div>
+      )}
+
+      {selected && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '0 2px' }}>
+            <Bot size={14} color="var(--text-muted)" />
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {selected.role || 'agent'}
+            </span>
+            {selected.runId && (
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)', fontFamily: '"SF Mono", ui-monospace, monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={selected.runId}>
+                {selected.runId}
+              </span>
+            )}
+          </div>
+
+          <div
+            ref={scrollRef}
+            style={{
+              border: '1px solid var(--border-color)',
+              borderRadius: 10,
+              background: 'var(--surface-bg)',
+              padding: 10,
+              maxHeight: 340,
+              overflowY: 'auto',
+            }}
+          >
+            {transcriptLoading && !transcript && (
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Loading transcript…</div>
+            )}
+            {transcriptError && (
+              <div style={{ fontSize: 12, color: 'var(--diff-del-text)' }}>{transcriptError}</div>
+            )}
+            {transcript && <AgentTranscript history={transcript} />}
+          </div>
+
+          {selected.runId ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <textarea
+                  value={followUp}
+                  onChange={(e) => setFollowUp(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void sendFollowUp();
+                    }
+                  }}
+                  rows={2}
+                  placeholder={`Continue this ${selected.role || 'subagent'}…`}
+                  disabled={sending}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    resize: 'vertical',
+                    padding: '7px 9px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--canvas-bg)',
+                    color: 'var(--text-primary)',
+                    fontSize: 12.5,
+                    fontFamily: 'inherit',
+                  }}
+                />
+                <button
+                  type="button"
+                  className="zf-btn primary"
+                  disabled={sending || !followUp.trim()}
+                  onClick={() => void sendFollowUp()}
+                  style={{ alignSelf: 'flex-end', padding: '7px 10px' }}
+                  title="Send follow-up to this subagent"
+                  aria-label="Send follow-up to this subagent"
+                >
+                  <Send size={14} />
+                </button>
+              </div>
+              {sendError && <div style={{ fontSize: 12, color: 'var(--diff-del-text)' }}>{sendError}</div>}
+            </div>
+          ) : (
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              This preview is from a task card; follow-up requires a persisted subagent.
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
 }
 
 function formatBytes(bytes: number): string {
@@ -900,12 +1347,22 @@ function DesktopTab() {
   );
 }
 
-export function RightPanel({ activeTab, onTabChange, approvals, onResolveApproval, onUnreadArtifacts, onClose }: Props) {
+export function RightPanel({
+  activeTab,
+  onTabChange,
+  approvals,
+  onResolveApproval,
+  onUnreadArtifacts,
+  onClose,
+  activeRunId,
+  inspectedAgent,
+}: Props) {
   const tabs: Array<{ id: RightTab; label: string; badge?: number }> = [
     { id: 'changes', label: 'Changes' },
     { id: 'approvals', label: 'Approvals', badge: approvals.length },
     { id: 'artifacts', label: 'Artifacts' },
     { id: 'desktop', label: 'Desktop' },
+    { id: 'agents', label: 'Agents' },
   ];
 
   return (
@@ -988,6 +1445,9 @@ export function RightPanel({ activeTab, onTabChange, approvals, onResolveApprova
         {activeTab === 'approvals' && <ApprovalsTab approvals={approvals} onResolveApproval={onResolveApproval} />}
         {activeTab === 'artifacts' && <ArtifactsTab onUnreadArtifacts={onUnreadArtifacts} />}
         {activeTab === 'desktop' && <DesktopTab />}
+        {activeTab === 'agents' && (
+          <AgentsTab activeRunId={activeRunId} inspectedAgent={inspectedAgent} />
+        )}
       </div>
     </div>
   );

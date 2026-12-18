@@ -209,6 +209,7 @@ async fn run_task(
         .run_one(SubagentTask {
             spec: TeamRunTool::spec_for(&spec.role),
             task: prompt,
+            kind: Some("team".to_string()),
         })
         .await;
     let lease = lease;

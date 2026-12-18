@@ -17,7 +17,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zf_compaction::{Estimator, HeuristicEstimator, SUMMARY_PREFIX};
 use zf_core::{Event, EventRecord, Message, Role, RunId};
 use zf_model::{CompletionRequest, ModelClient};
@@ -28,23 +28,45 @@ use crate::{AppState, ProviderKind, RunStatus};
 
 /// File name of the `run_id -> workspace_root` bindings inside the data dir.
 pub const SESSION_META_FILE: &str = "session-meta.json";
+/// File name of the child-run linkage records beside `session-meta.json`:
+/// a flat `{ child_run_id: ChildMeta }` map kept in its own document so the
+/// workspace-binding file stays its original `BTreeMap<String, String>`.
+pub const SESSION_CHILDREN_FILE: &str = "session-children.json";
+
+/// Linkage record of a child run spawned by a parent conversation: which
+/// parent owns it, which subagent role it plays, and whether it came from the
+/// `task` tool (`"subagent"`) or a `team_run` DAG (`"team"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildMeta {
+    pub parent_run_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub kind: String,
+}
 
 /// Durable bindings from each conversation to the workspace it was created
-/// in, so `GET /runs` can group sessions by workspace across restarts.
+/// in, so `GET /runs` can group sessions by workspace across restarts, plus
+/// the child-run linkage records that keep subagents attached to their parent.
 ///
-/// The document is a flat `{ run_id: workspace_root }` map persisted to
-/// `<data-dir>/session-meta.json`. Values are never replaced once recorded,
-/// so a session started before a workspace switch keeps its original root.
+/// The workspace map is a flat `{ run_id: workspace_root }` document persisted
+/// to `<data-dir>/session-meta.json`; values are never replaced once recorded,
+/// so a session started before a workspace switch keeps its original root. The
+/// child map lives in `<data-dir>/session-children.json` so existing
+/// `session-meta.json` files stay readable unchanged.
 #[derive(Clone, Debug)]
 pub struct SessionMetaStore {
     bindings: Arc<RwLock<BTreeMap<String, String>>>,
+    children: Arc<RwLock<BTreeMap<String, ChildMeta>>>,
     path: PathBuf,
+    children_path: PathBuf,
 }
 
 impl SessionMetaStore {
     /// Opens the store under `data_dir`; a missing file starts empty.
     pub fn open(data_dir: impl Into<PathBuf>) -> std::io::Result<Self> {
-        let path = data_dir.into().join(SESSION_META_FILE);
+        let dir: PathBuf = data_dir.into();
+        let path = dir.join(SESSION_META_FILE);
         let bindings = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
                 std::io::Error::new(
@@ -55,9 +77,22 @@ impl SessionMetaStore {
             Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error),
         };
+        let children_path = dir.join(SESSION_CHILDREN_FILE);
+        let children = match std::fs::read(&children_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("parse {}: {error}", children_path.display()),
+                )
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             bindings: Arc::new(RwLock::new(bindings)),
+            children: Arc::new(RwLock::new(children)),
             path,
+            children_path,
         })
     }
 
@@ -65,7 +100,9 @@ impl SessionMetaStore {
     pub fn in_memory() -> Self {
         Self {
             bindings: Arc::new(RwLock::new(BTreeMap::new())),
+            children: Arc::new(RwLock::new(BTreeMap::new())),
             path: PathBuf::new(),
+            children_path: PathBuf::new(),
         }
     }
 
@@ -108,11 +145,55 @@ impl SessionMetaStore {
             .cloned()
             .collect()
     }
+
+    /// Records the parent/role/kind linkage of child run `child_run_id`.
+    ///
+    /// An existing record is kept (so a resumed child does not lose its
+    /// original parent when a later turn runs outside the parent's task) and
+    /// the file is only rewritten when something changed.
+    pub fn bind_child(&self, child_run_id: &str, meta: ChildMeta) {
+        let snapshot = {
+            let mut children = self
+                .children
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if children.contains_key(child_run_id) {
+                return;
+            }
+            children.insert(child_run_id.to_string(), meta);
+            if self.children_path.as_os_str().is_empty() {
+                return;
+            }
+            children.clone()
+        };
+        let _ = persist(&self.children_path, &snapshot);
+    }
+
+    /// The linkage record of `child_run_id`, if it is a child run.
+    pub fn child_of(&self, child_run_id: &str) -> Option<ChildMeta> {
+        self.children
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(child_run_id)
+            .cloned()
+    }
+
+    /// Every `(child_run_id, meta)` whose parent is `parent_run_id`, in
+    /// ascending run-id order.
+    pub fn children_of(&self, parent_run_id: &str) -> Vec<(String, ChildMeta)> {
+        self.children
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, meta)| meta.parent_run_id == parent_run_id)
+            .map(|(id, meta)| (id.clone(), meta.clone()))
+            .collect()
+    }
 }
 
-/// Writes `bindings` to `path` atomically (temp file + rename).
-fn persist(path: &Path, bindings: &BTreeMap<String, String>) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(bindings).map_err(std::io::Error::other)?;
+/// Writes `value` to `path` atomically (temp file + rename).
+fn persist<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -121,6 +202,20 @@ fn persist(path: &Path, bindings: &BTreeMap<String, String>) -> std::io::Result<
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, bytes)?;
     std::fs::rename(&temp, path)
+}
+
+/// Whether `title` looks like a subagent prompt written before child-run
+/// linkage existed: the built-in `helper` spec opens with "You are a
+/// general-purpose", every other built-in role with "You are the `<role>`".
+fn is_legacy_subagent_title(title: &str) -> bool {
+    title.starts_with("You are the `") || title.starts_with("You are a general-purpose")
+}
+
+/// Whether `run_id` must stay out of the main sidebar because it is a child
+/// subagent run: either it has a persisted parent linkage, or its title
+/// carries the legacy child-prompt marker.
+fn is_child_run(state: &AppState, run_id: &str, title: &str) -> bool {
+    state.session_meta.child_of(run_id).is_some() || is_legacy_subagent_title(title)
 }
 
 /// Short directory name shown in the sidebar (`/a/zenforge-rs` ->
@@ -238,6 +333,44 @@ fn title_of(checkpoint: &Checkpoint) -> String {
     let first_line = text.lines().next().unwrap_or(text).trim();
     let mut title: String = first_line.chars().take(TITLE_LIMIT).collect();
     if first_line.chars().count() > TITLE_LIMIT {
+        title.push('…');
+    }
+    title
+}
+
+/// Shortest title kept for a child subagent row: the task prompt itself is
+/// usually longer than a sidebar title.
+const SUBAGENT_TITLE_LIMIT: usize = 200;
+
+/// Title of a child subagent run. Built-in child prompts start with the
+/// spec's instructions ("You are the `coder`..."), which makes a poor label,
+/// so the last line carrying a `Task:` marker wins; everything else falls
+/// back to a wider slice of the first user message.
+fn subagent_title_of(checkpoint: &Checkpoint) -> String {
+    let text = checkpoint
+        .messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty());
+    let Some(text) = text else {
+        return UNTITLED.to_string();
+    };
+    let task = text
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("Task:").map(str::trim))
+        .filter(|task| !task.is_empty())
+        .or_else(|| {
+            let first_line = text.lines().next().unwrap_or(text).trim();
+            (!is_legacy_subagent_title(first_line)).then_some(text)
+        });
+    let Some(label) = task else {
+        return UNTITLED.to_string();
+    };
+    let single_line = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title: String = single_line.chars().take(SUBAGENT_TITLE_LIMIT).collect();
+    if single_line.chars().count() > SUBAGENT_TITLE_LIMIT {
         title.push('…');
     }
     title
@@ -366,9 +499,11 @@ fn turns_of(checkpoint: &Checkpoint) -> Vec<HistoryTurn> {
 
 /// Per-turn reasoning and session usage derived from the persisted event log.
 #[derive(Debug, Default)]
-struct EventInsights {
+pub(crate) struct EventInsights {
     thinking: Vec<String>,
     usage: HistoryUsage,
+    /// Error of the latest `RunFailed`, cleared by a later `RunCompleted`.
+    pub(crate) error: Option<String>,
 }
 
 /// Reads `events.jsonl` for `run_id` and splits its `ReasoningDelta` stream
@@ -379,9 +514,10 @@ async fn event_insights(state: &AppState, run_id: &str) -> EventInsights {
     insights_from_records(&records)
 }
 
-fn insights_from_records(records: &[EventRecord]) -> EventInsights {
+pub(crate) fn insights_from_records(records: &[EventRecord]) -> EventInsights {
     let mut thinking: Vec<String> = Vec::new();
     let mut usage = HistoryUsage::default();
+    let mut error: Option<String> = None;
 
     for record in records {
         match &record.event {
@@ -407,11 +543,21 @@ fn insights_from_records(records: &[EventRecord]) -> EventInsights {
                     .output_tokens
                     .saturating_add(provider_usage.output_tokens);
             }
+            Event::RunFailed { error: message } => {
+                error = Some(message.clone());
+            }
+            Event::RunCompleted { .. } => {
+                error = None;
+            }
             _ => {}
         }
     }
     usage.total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-    EventInsights { thinking, usage }
+    EventInsights {
+        thinking,
+        usage,
+        error,
+    }
 }
 
 /// Applies `events.jsonl` insights to the checkpoint turns: per-turn thinking
@@ -810,7 +956,9 @@ pub(crate) async fn compact(
 }
 
 /// Lists every conversation: durable checkpoints first, newest first, then
-/// any in-memory run that has no checkpoint yet.
+/// any in-memory run that has no checkpoint yet. Child subagent runs are
+/// hidden from the main list; they surface under their parent via
+/// `GET /runs/{run_id}/subagents`.
 pub(crate) async fn list(State(state): State<AppState>) -> Response {
     let persisted = match state.checkpoints.list().await {
         Ok(checkpoints) => checkpoints,
@@ -828,13 +976,17 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     for checkpoint in &persisted {
         let run_id = checkpoint.run_id.0.clone();
         seen.push(run_id.clone());
+        let title = title_of(checkpoint);
+        if is_child_run(&state, &run_id, &title) {
+            continue;
+        }
         let workspace = workspace_of(&state, &run_id);
         let updated_at = updated_at_of(&state, &run_id, Some(Utc::now()));
         runs.push(RunSummary {
             workspace_name: workspace.as_deref().map(workspace_name),
             workspace,
             run_id,
-            title: title_of(checkpoint),
+            title,
             status: status_of(&state, checkpoint).to_string(),
             seq: checkpoint.seq,
             turn_count: turn_count_of(checkpoint),
@@ -843,7 +995,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     }
 
     for (run_id, status) in state.listed_runs() {
-        if seen.contains(&run_id) {
+        if seen.contains(&run_id) || state.session_meta.child_of(&run_id).is_some() {
             continue;
         }
         let label = match status {
@@ -866,6 +1018,102 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     }
 
     Json(serde_json::json!({ "runs": runs })).into_response()
+}
+
+/// One row of `GET /runs/{run_id}/subagents`: a persistent child teammate
+/// linked to its parent conversation.
+#[derive(Clone, Debug, Serialize)]
+pub struct SubagentRunSummary {
+    pub run_id: String,
+    pub role: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub turn_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// `GET /runs/{run_id}/subagents`: lists every child run spawned by
+/// `run_id`, whether it came from the `task` tool or a `team_run` DAG.
+pub(crate) async fn subagents(
+    State(state): State<AppState>,
+    UrlPath(parent_run_id): UrlPath<String>,
+) -> Response {
+    let mut rows: Vec<SubagentRunSummary> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (child_id, meta) in state.session_meta.children_of(&parent_run_id) {
+        seen.push(child_id.clone());
+        let checkpoint = state
+            .checkpoints
+            .load(&RunId(child_id.clone()))
+            .await
+            .ok()
+            .flatten();
+        rows.push(subagent_summary(
+            &state,
+            &child_id,
+            &meta,
+            checkpoint.as_ref(),
+        ));
+    }
+    // A child whose linkage has not yet been flushed to disk can still be
+    // recovered from the live checkpoint table by matching its parent.
+    if let Ok(checkpoints) = state.checkpoints.list().await {
+        for checkpoint in checkpoints {
+            let child_id = checkpoint.run_id.0.clone();
+            if seen.contains(&child_id) {
+                continue;
+            }
+            let Some(meta) = state.session_meta.child_of(&child_id) else {
+                continue;
+            };
+            if meta.parent_run_id != parent_run_id {
+                continue;
+            }
+            rows.push(subagent_summary(
+                &state,
+                &child_id,
+                &meta,
+                Some(&checkpoint),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+    Json(serde_json::json!({ "subagents": rows })).into_response()
+}
+
+fn subagent_summary(
+    state: &AppState,
+    child_id: &str,
+    meta: &ChildMeta,
+    checkpoint: Option<&Checkpoint>,
+) -> SubagentRunSummary {
+    let turn_count = checkpoint.map_or(0, turn_count_of);
+    let status = match checkpoint {
+        Some(checkpoint) => status_of(state, checkpoint).to_string(),
+        None => match state.run_status(child_id) {
+            Some(live) => live.label().to_string(),
+            None => "interrupted".to_string(),
+        },
+    };
+    let title = match checkpoint {
+        Some(checkpoint) => subagent_title_of(checkpoint),
+        None => UNTITLED.to_string(),
+    };
+    SubagentRunSummary {
+        run_id: child_id.to_string(),
+        role: meta.role.clone(),
+        kind: if meta.kind.is_empty() {
+            "subagent".to_string()
+        } else {
+            meta.kind.clone()
+        },
+        title,
+        status,
+        turn_count,
+        updated_at: updated_at_of(state, child_id, checkpoint.map(|_| Utc::now())),
+    }
 }
 
 /// Returns the full multi-turn transcript of one conversation.
@@ -912,6 +1160,7 @@ pub(crate) async fn history(
         "turns": turns,
         "usage": insights.usage,
         "context": context,
+        "error": insights.error,
     }))
     .into_response()
 }

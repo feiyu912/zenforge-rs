@@ -74,6 +74,19 @@ export interface HistoryEvent {
   turns?: HistoryTurn[];
   usage?: HistoryUsage;
   context?: ContextBreakdown;
+  /** Error of the latest `RunFailed` event in `events.jsonl`, cleared by completion. */
+  error?: string | null;
+}
+
+/** One persistent child subagent linked to a parent conversation run. */
+export interface SubagentRunSummary {
+  run_id: string;
+  role: string;
+  kind: string;
+  title: string;
+  status: string;
+  turn_count: number;
+  updated_at?: string | null;
 }
 
 export interface ApprovalItem {
@@ -488,6 +501,8 @@ export const api = {
   runs: () => get<{ runs: RunSummary[] }>('/runs'),
   createRun: (prompt: string) => post<{ run_id: string; content?: string; job_id?: string }>('/runs', { prompt }),
   runHistory: (id: string) => get<HistoryEvent>(`/runs/${encodeURIComponent(id)}/history`),
+  runSubagents: (id: string) =>
+    get<{ subagents: SubagentRunSummary[] }>(`/runs/${encodeURIComponent(id)}/subagents`),
   compactRun: (id: string) =>
     post<CompactResponse>(`/runs/${encodeURIComponent(id)}/compact`),
   continueRun: (id: string, prompt: string) =>

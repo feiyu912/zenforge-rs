@@ -39,6 +39,15 @@ import {
 
 export type SandboxMode = 'default' | 'read-only' | 'workspace-write' | 'full-access';
 
+/** Info surfaced when the user clicks a subagent card to inspect it. */
+export interface InspectAgentInfo {
+  runId?: string;
+  role: string;
+  title?: string;
+  prompt?: string;
+  output?: string;
+}
+
 interface Props {
   runs: RunSummary[];
   activeRunId: string | null;
@@ -65,6 +74,10 @@ interface Props {
   pendingApprovals: number;
   /** Opens the conversation drawer on mobile (`< 768px`). */
   onOpenMobileMenu?: () => void;
+  /** Opens the Right Panel straight to an agent's full transcript. */
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  /** Opens the Right Panel straight to the Desktop tab. */
+  onInspectDesktop?: () => void;
 }
 
 const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -608,37 +621,79 @@ function subagentSummary(args: unknown): string {
   return truncate(asText(parsed.task ?? parsed.prompt ?? parsed.spec ?? parsed.role).replace(/\s+/g, ' ').trim(), 120);
 }
 
+/** Extracts the persistent child run id a `task` card's result carries. */
+function subagentRunIdFromOutput(output: string): string | undefined {
+  const match = output.match(/subagent_run_id=([^\s]+)/);
+  return match ? match[1] : undefined;
+}
+
 function SubagentCard({
   name,
   args,
   output,
   status,
+  onInspectAgent,
 }: {
   name: string;
   args: unknown;
   output?: string;
   status: NormalizedStatus;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
 }) {
   const [open, setOpen] = useState(false);
   const outputText = output ?? '';
   const argsText = useMemo(() => formatArgsText(args), [args]);
   const parsed = useMemo(() => parseArgs(args), [args]);
   const taskPrompt = parsed ? asText(parsed.task ?? parsed.prompt).trim() : '';
+  const role = parsed ? asText(parsed.spec ?? parsed.role).trim() || name : name;
+  const childRunId = subagentRunIdFromOutput(outputText);
   const summaryText =
     subagentSummary(args) || truncate(outputText.replace(/\s+/g, ' ').trim(), 120);
   const showCollapsedSummary = !open && Boolean(summaryText);
 
+  const inspect = () => {
+    onInspectAgent?.({
+      runId: childRunId,
+      role,
+      title: taskPrompt || role,
+      prompt: taskPrompt || undefined,
+      output: outputText || undefined,
+    });
+  };
+
   return (
     <div className="zf-card zf-subagent-card">
-      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        <Sparkles size={14} color="#6366f1" />
-        <span className="zf-card-title" title={name}>
-          {name}
-        </span>
-        <SubagentIdentity args={args} />
-        <StatusBadge status={status} />
-      </button>
+      <div style={{ display: 'flex', alignItems: 'stretch' }}>
+        <button
+          type="button"
+          className="zf-card-head"
+          style={{ flex: 1, minWidth: 0 }}
+          onClick={() => {
+            setOpen((v) => !v);
+            if (onInspectAgent) inspect();
+          }}
+        >
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <Sparkles size={14} color="#6366f1" />
+          <span className="zf-card-title" title={name}>
+            {name}
+          </span>
+          <SubagentIdentity args={args} />
+          <StatusBadge status={status} />
+        </button>
+        {onInspectAgent && (
+          <button
+            type="button"
+            className="zf-icon-btn"
+            onClick={inspect}
+            title="Inspect subagent transcript"
+            aria-label="Inspect subagent transcript"
+            style={{ flexShrink: 0, alignSelf: 'center', marginRight: 6 }}
+          >
+            <PanelRight size={14} />
+          </button>
+        )}
+      </div>
       {showCollapsedSummary && <div className="zf-card-summary">{summaryText}</div>}
       {open && (
         <div className="zf-card-body">
@@ -671,6 +726,14 @@ function SubagentCard({
               <ArtifactImages text={outputText} />
             </div>
           )}
+          {onInspectAgent && (
+            <div style={{ marginTop: 8 }}>
+              <button type="button" className="zf-btn" onClick={inspect} style={{ fontSize: 11.5, padding: '4px 9px' }}>
+                <PanelRight size={12} />
+                Open in Right Panel
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -685,7 +748,13 @@ function NodeStatusGlyph({ status }: { status: string }) {
 }
 
 /** One node row in the Team DAG: role, status glyph, duration, summary. */
-function DagNode({ node }: { node: JsonRecord }) {
+function DagNode({
+  node,
+  onInspectAgent,
+}: {
+  node: JsonRecord;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+}) {
   const role = asText(node.role ?? node.task_id ?? node.id) || 'task';
   const status = asText(node.status) || 'done';
   const normalized = normalizeStatus(status);
@@ -698,8 +767,10 @@ function DagNode({ node }: { node: JsonRecord }) {
     ? node.depends_on.map(asText).filter(Boolean)
     : [];
   const tooltip = [status, summary].filter(Boolean).join(' · ');
-  return (
-    <div className={`zf-dag-node ${normalized}`} title={tooltip || undefined}>
+  const runId = asText(node.run_id).trim() || undefined;
+  const prompt = asText(node.prompt).trim() || undefined;
+  const row = (
+    <>
       <span className={`zf-dag-status ${normalized}`}>
         <NodeStatusGlyph status={status} />
       </span>
@@ -712,7 +783,33 @@ function DagNode({ node }: { node: JsonRecord }) {
       {!summary && <span className="zf-dag-summary" />}
       <span className="zf-dag-summary">{summary}</span>
       {duration && <span className="zf-dag-duration">{duration}</span>}
-    </div>
+    </>
+  );
+  if (!onInspectAgent) {
+    return (
+      <div className={`zf-dag-node ${normalized}`} title={tooltip || undefined}>
+        {row}
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={`zf-dag-node ${normalized}`}
+      title={tooltip ? `${tooltip} · click to inspect` : 'Inspect agent'}
+      style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+      onClick={() =>
+        onInspectAgent({
+          runId,
+          role,
+          title: role,
+          prompt,
+          output: asText(node.summary ?? node.error ?? node.output) || undefined,
+        })
+      }
+    >
+      {row}
+    </button>
   );
 }
 
@@ -751,11 +848,13 @@ function TeamCard({
   args,
   output,
   status,
+  onInspectAgent,
 }: {
   name: string;
   args: unknown;
   output?: string;
   status: NormalizedStatus;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
 }) {
   const [open, setOpen] = useState(false);
   const outputText = output ?? '';
@@ -817,7 +916,11 @@ function TeamCard({
   let body: React.ReactNode;
   if (tasks.length > 0) {
     body = tasks.map((node, i) => (
-      <DagNode key={`${asText(node.task_id ?? node.id) || asText(node.role) || i}-${i}`} node={node} />
+      <DagNode
+        key={`${asText(node.task_id ?? node.id) || asText(node.role) || i}-${i}`}
+        node={node}
+        onInspectAgent={onInspectAgent}
+      />
     ));
   } else if (!outputText.trim()) {
     body = <div className="zf-dag-node rollup">No tasks reported yet…</div>;
@@ -863,11 +966,20 @@ function TeamCard({
   );
 }
 
-function ToolCard({ item }: { item: WorkItem }) {
+function ToolCard({
+  item,
+  onInspectAgent,
+  onInspectDesktop,
+}: {
+  item: WorkItem;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const output = item.output ?? '';
   const hasDiff = isDiffText(output);
   const kind = toolCardKind(item.name);
+  const desktop = isDesktopTool(item.name);
   const argsText = useMemo(() => {
     if (item.args === undefined || item.args === null) return '';
     if (typeof item.args === 'string') return item.args;
@@ -879,20 +991,58 @@ function ToolCard({ item }: { item: WorkItem }) {
   }, [item.args]);
 
   if (kind === 'task') {
-    return <SubagentCard name={item.name} args={item.args} output={output} status={normalizeStatus(item.status)} />;
+    return (
+      <SubagentCard
+        name={item.name}
+        args={item.args}
+        output={output}
+        status={normalizeStatus(item.status)}
+        onInspectAgent={onInspectAgent}
+      />
+    );
   }
   if (kind === 'team') {
-    return <TeamCard name={item.name} args={item.args} output={output} status={normalizeStatus(item.status)} />;
+    return (
+      <TeamCard
+        name={item.name}
+        args={item.args}
+        output={output}
+        status={normalizeStatus(item.status)}
+        onInspectAgent={onInspectAgent}
+      />
+    );
   }
 
   return (
     <div className="zf-card">
-      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        <ToolIcon name={item.name} />
-        <span className="zf-card-title">{item.name}</span>
-        <StatusBadge status={normalizeStatus(item.status)} />
-      </button>
+      <div style={{ display: 'flex', alignItems: 'stretch' }}>
+        <button
+          type="button"
+          className="zf-card-head"
+          style={{ flex: 1, minWidth: 0 }}
+          onClick={() => {
+            setOpen((v) => !v);
+            if (desktop && onInspectDesktop) onInspectDesktop();
+          }}
+        >
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <ToolIcon name={item.name} />
+          <span className="zf-card-title">{item.name}</span>
+          <StatusBadge status={normalizeStatus(item.status)} />
+        </button>
+        {desktop && onInspectDesktop && (
+          <button
+            type="button"
+            className="zf-icon-btn"
+            onClick={() => onInspectDesktop()}
+            title="Open Desktop panel"
+            aria-label="Open Desktop panel"
+            style={{ flexShrink: 0, alignSelf: 'center', marginRight: 6 }}
+          >
+            <PanelRight size={14} />
+          </button>
+        )}
+      </div>
       {open && (
         <div className="zf-card-body">
           {argsText && (
@@ -923,6 +1073,19 @@ function toolCardKind(name: string): 'task' | 'team' | 'plain' {
   if (normalized === 'team_run') return 'team';
   if (normalized === 'task' || normalized === 'subagent') return 'task';
   return 'plain';
+}
+
+/** Whether `name` is one of the desktop computer-use tools: clicking its
+ * card opens the Right Panel's Desktop tab. */
+function isDesktopTool(name: string): boolean {
+  const normalized = name.toLowerCase().replace(/^[a-z0-9_-]+\./, '');
+  return (
+    normalized === 'desktop_screenshot' ||
+    normalized === 'desktop_ax_tree' ||
+    normalized === 'desktop_background_action' ||
+    normalized === 'desktop_vla_task' ||
+    normalized === 'desktop_action'
+  );
 }
 
 function ThinkingBlock({ text, active }: { text: string; active: boolean }) {
@@ -973,11 +1136,20 @@ function ThinkingBlock({ text, active }: { text: string; active: boolean }) {
   );
 }
 
-function HistoryStepCard({ step }: { step: HistoryToolStep }) {
+function HistoryStepCard({
+  step,
+  onInspectAgent,
+  onInspectDesktop,
+}: {
+  step: HistoryToolStep;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const output = step.output ?? '';
   const hasDiff = isDiffText(output);
   const kind = toolCardKind(step.name);
+  const desktop = isDesktopTool(step.name);
   const status: NormalizedStatus = step.is_error ? 'error' : 'done';
   const argsText = useMemo(() => {
     if (step.args === undefined || step.args === null) return '';
@@ -992,26 +1164,60 @@ function HistoryStepCard({ step }: { step: HistoryToolStep }) {
   if (kind === 'task') {
     return (
       <div style={{ marginBottom: 8 }}>
-        <SubagentCard name={step.name} args={step.args} output={output} status={status} />
+        <SubagentCard
+          name={step.name}
+          args={step.args}
+          output={output}
+          status={status}
+          onInspectAgent={onInspectAgent}
+        />
       </div>
     );
   }
   if (kind === 'team') {
     return (
       <div style={{ marginBottom: 8 }}>
-        <TeamCard name={step.name} args={step.args} output={output} status={status} />
+        <TeamCard
+          name={step.name}
+          args={step.args}
+          output={output}
+          status={status}
+          onInspectAgent={onInspectAgent}
+        />
       </div>
     );
   }
 
   return (
     <div className="zf-card" style={{ marginBottom: 8 }}>
-      <button type="button" className="zf-card-head" onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        <ToolIcon name={step.name} />
-        <span className="zf-card-title">{step.name}</span>
-        <StatusBadge status={status} />
-      </button>
+      <div style={{ display: 'flex', alignItems: 'stretch' }}>
+        <button
+          type="button"
+          className="zf-card-head"
+          style={{ flex: 1, minWidth: 0 }}
+          onClick={() => {
+            setOpen((v) => !v);
+            if (desktop && onInspectDesktop) onInspectDesktop();
+          }}
+        >
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <ToolIcon name={step.name} />
+          <span className="zf-card-title">{step.name}</span>
+          <StatusBadge status={status} />
+        </button>
+        {desktop && onInspectDesktop && (
+          <button
+            type="button"
+            className="zf-icon-btn"
+            onClick={() => onInspectDesktop()}
+            title="Open Desktop panel"
+            aria-label="Open Desktop panel"
+            style={{ flexShrink: 0, alignSelf: 'center', marginRight: 6 }}
+          >
+            <PanelRight size={14} />
+          </button>
+        )}
+      </div>
       {step.preamble && (
         <div
           style={{
@@ -1054,7 +1260,15 @@ function HistoryStepCard({ step }: { step: HistoryToolStep }) {
   );
 }
 
-function StreamingBody({ liveState }: { liveState: LiveRunState }) {
+function StreamingBody({
+  liveState,
+  onInspectAgent,
+  onInspectDesktop,
+}: {
+  liveState: LiveRunState;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
+}) {
   const liveText = liveState.streamingText;
   return (
     <>
@@ -1062,7 +1276,12 @@ function StreamingBody({ liveState }: { liveState: LiveRunState }) {
       {liveState.workItems.length > 0 && (
         <div className="zf-work">
           {liveState.workItems.map((item) => (
-            <ToolCard key={item.id} item={item} />
+            <ToolCard
+              key={item.id}
+              item={item}
+              onInspectAgent={onInspectAgent}
+              onInspectDesktop={onInspectDesktop}
+            />
           ))}
         </div>
       )}
@@ -1081,10 +1300,14 @@ function HistoryTurnBlock({
   turn,
   liveState,
   streaming,
+  onInspectAgent,
+  onInspectDesktop,
 }: {
   turn: HistoryTurn;
   liveState: LiveRunState;
   streaming: boolean;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
 }) {
   const steps = turn.steps ?? [];
   const hasLive =
@@ -1111,13 +1334,48 @@ function HistoryTurnBlock({
         {steps.length > 0 && (
           <div className="zf-work">
             {steps.map((step) => (
-              <HistoryStepCard key={step.id || `${step.name}-${step.output ?? ''}`} step={step} />
+              <HistoryStepCard
+                key={step.id || `${step.name}-${step.output ?? ''}`}
+                step={step}
+                onInspectAgent={onInspectAgent}
+                onInspectDesktop={onInspectDesktop}
+              />
             ))}
           </div>
         )}
-        {hasLive && <StreamingBody liveState={liveState} />}
+        {hasLive && (
+          <StreamingBody
+            liveState={liveState}
+            onInspectAgent={onInspectAgent}
+            onInspectDesktop={onInspectDesktop}
+          />
+        )}
         {turn.answer && <Markdown content={turn.answer} />}
       </div>
+    </div>
+  );
+}
+
+/** Red callout shown when a run ended in `RunFailed` (or the live stream reported
+ * an error) and nothing is currently streaming — so failures are never silent. */
+function RunErrorBanner({ message }: { message: string }) {
+  return (
+    <div
+      role="alert"
+      style={{
+        marginTop: 12,
+        padding: '9px 12px',
+        borderRadius: 10,
+        border: '1px solid var(--diff-del-text)',
+        background: 'rgba(239, 68, 68, 0.08)',
+        color: 'var(--diff-del-text)',
+        fontSize: 12.5,
+        fontWeight: 550,
+        whiteSpace: 'pre-wrap',
+        overflowWrap: 'anywhere',
+      }}
+    >
+      Run failed: {message}
     </div>
   );
 }
@@ -1126,13 +1384,19 @@ function Transcript({
   history,
   liveState,
   isStreaming,
+  onInspectAgent,
+  onInspectDesktop,
 }: {
   history: HistoryEvent | null;
   liveState: LiveRunState;
   isStreaming: boolean;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
 }) {
   const streaming = isStreaming || liveState.isStreaming;
   const errorText = liveState.error && !streaming ? liveState.error : null;
+  const historyError = history?.error && !streaming ? history.error : null;
+  const bannerError = errorText || historyError;
 
   const turns = useMemo<HistoryTurn[] | null>(() => {
     if (!history) return null;
@@ -1179,6 +1443,8 @@ function Transcript({
                 turn={turn}
                 liveState={liveState}
                 streaming={isActiveTurn}
+                onInspectAgent={onInspectAgent}
+                onInspectDesktop={onInspectDesktop}
               />
               {isActiveTurn && errorText && (
                 <div style={{ fontSize: 12.5, color: 'var(--diff-del-text)' }}>{errorText}</div>
@@ -1191,25 +1457,42 @@ function Transcript({
           <div className="zf-msg">
             <div className="zf-msg-avatar">Z</div>
             <div className="zf-msg-body">
-              <StreamingBody liveState={liveState} />
+              <StreamingBody
+                liveState={liveState}
+                onInspectAgent={onInspectAgent}
+                onInspectDesktop={onInspectDesktop}
+              />
             </div>
           </div>
         )}
+        {bannerError && <RunErrorBanner message={bannerError} />}
       </>
     );
   }
 
-  return <LegacyTranscript history={history} liveState={liveState} isStreaming={isStreaming} />;
+  return (
+    <LegacyTranscript
+      history={history}
+      liveState={liveState}
+      isStreaming={isStreaming}
+      onInspectAgent={onInspectAgent}
+      onInspectDesktop={onInspectDesktop}
+    />
+  );
 }
 
 function LegacyTranscript({
   history,
   liveState,
   isStreaming,
+  onInspectAgent,
+  onInspectDesktop,
 }: {
   history: HistoryEvent | null;
   liveState: LiveRunState;
   isStreaming: boolean;
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
 }) {
   const messages = history?.messages ?? [];
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -1228,6 +1511,8 @@ function LegacyTranscript({
   const showLiveBlock = showLiveAssistant && !lastAssistantIsLive;
 
   const errorText = liveState.error && !isStreaming ? liveState.error : null;
+  const historyError = history?.error && !isStreaming ? history.error : null;
+  const bannerError = errorText || historyError;
 
   return (
     <>
@@ -1263,7 +1548,12 @@ function LegacyTranscript({
               {streaming && liveWork.length > 0 && (
                 <div className="zf-work">
                   {liveWork.map((item) => (
-                    <ToolCard key={item.id} item={item} />
+                    <ToolCard
+                      key={item.id}
+                      item={item}
+                      onInspectAgent={onInspectAgent}
+                      onInspectDesktop={onInspectDesktop}
+                    />
                   ))}
                 </div>
               )}
@@ -1284,7 +1574,12 @@ function LegacyTranscript({
             {liveWork.length > 0 && (
               <div className="zf-work">
                 {liveWork.map((item) => (
-                  <ToolCard key={item.id} item={item} />
+                  <ToolCard
+                    key={item.id}
+                    item={item}
+                    onInspectAgent={onInspectAgent}
+                    onInspectDesktop={onInspectDesktop}
+                  />
                 ))}
               </div>
             )}
@@ -1301,6 +1596,7 @@ function LegacyTranscript({
           </div>
         </div>
       )}
+      {bannerError && <RunErrorBanner message={bannerError} />}
     </>
   );
 }
@@ -1954,6 +2250,8 @@ export function ChatView(props: Props) {
     onToggleRight,
     pendingApprovals,
     onOpenMobileMenu,
+    onInspectAgent,
+    onInspectDesktop,
   } = props;
 
   const [input, setInput] = useState('');
@@ -2314,7 +2612,13 @@ export function ChatView(props: Props) {
               Loading conversation…
             </div>
           )}
-          <Transcript history={history} liveState={liveState} isStreaming={isStreaming} />
+          <Transcript
+            history={history}
+            liveState={liveState}
+            isStreaming={isStreaming}
+            onInspectAgent={onInspectAgent}
+            onInspectDesktop={onInspectDesktop}
+          />
           <div className="zf-chat-sentinel" aria-hidden />
         </div>
       </div>

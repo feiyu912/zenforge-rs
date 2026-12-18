@@ -484,22 +484,24 @@ async fn register_mcp_servers(
 ///
 /// The returned registry holds a copy of every tool already in `tools` plus
 /// `task`, so the parent run can still reach the originals. Subagent runs use
-/// the pre-`task` registry, which keeps delegation one level deep.
+/// the pre-`task` registry, which keeps delegation one level deep. The
+/// orchestrator's child-spawned hook links every child run to the active
+/// parent conversation when `state` carries a session-meta store.
 fn install_task_tool(
     tools: ToolRegistry,
     model: Arc<dyn ModelClient>,
     event_log: Arc<dyn EventLog>,
     checkpoints: Arc<dyn CheckpointStore>,
     config: Config,
+    child_hook: Option<zf_subagent::ChildSpawnedHook>,
 ) -> std::io::Result<ToolRegistry> {
     let base = Arc::new(tools);
-    let orchestrator = Arc::new(SubagentOrchestrator::new(
-        model,
-        event_log,
-        checkpoints,
-        Arc::clone(&base),
-        config,
-    ));
+    let mut orchestrator =
+        SubagentOrchestrator::new(model, event_log, checkpoints, Arc::clone(&base), config);
+    if let Some(hook) = child_hook {
+        orchestrator = orchestrator.with_child_spawned_hook(hook);
+    }
+    let orchestrator = Arc::new(orchestrator);
     let team_tool = TeamRunTool::new(Arc::clone(&orchestrator));
     let task_tool = TaskTool::new(orchestrator, builtin_specs()).map_err(std::io::Error::other)?;
 
@@ -685,6 +687,10 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
             event_log.clone(),
             checkpoints.clone(),
             config.clone(),
+            Some(zf_server::child_spawned_hook(
+                &session_meta,
+                Some(&workspace.to_string_lossy()),
+            )),
         )?;
     }
 
@@ -1014,6 +1020,7 @@ done
                 max_steps: 2,
                 workspace_root: dir.path().to_path_buf(),
             },
+            None,
         )
         .unwrap();
 

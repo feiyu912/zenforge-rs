@@ -73,14 +73,17 @@ fn task_call(call_id: &str) -> ToolCall {
     }
 }
 
-/// Splits `[<spec>] run <run_id>: <output>` back into its parts.
+/// Splits `[<spec>] subagent_run_id=<run_id> run <run_id>: <output>` back into
+/// its parts.
 fn split_task_output(output: &str, spec: &str) -> (RunId, String) {
     let rest = output
-        .strip_prefix(&format!("[{spec}] run "))
+        .strip_prefix(&format!("[{spec}] subagent_run_id="))
         .unwrap_or_else(|| panic!("unexpected task output: {output}"));
     let (run_id, child_output) = rest
         .split_once(": ")
         .unwrap_or_else(|| panic!("unexpected task output: {output}"));
+    // `rest` starts with `<run_id> run <run_id>`; the id is the first token.
+    let run_id = run_id.split_whitespace().next().unwrap_or(run_id);
     (RunId(run_id.to_string()), child_output.to_string())
 }
 

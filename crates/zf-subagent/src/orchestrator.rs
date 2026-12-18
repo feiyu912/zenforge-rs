@@ -30,6 +30,10 @@ enum TaskJoinError {
     Join(#[from] tokio::task::JoinError),
 }
 
+/// Callback invoked by [`SubagentOrchestrator`] once a child run has been
+/// allocated and bound to its pre-created run id, before the child drives.
+pub type ChildSpawnedHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 /// Runs [`SubagentTask`]s, each in a fresh [`Runner`] with its own tool
 /// registry filtered down to the spec's `allowed_tools`.
 ///
@@ -42,6 +46,8 @@ pub struct SubagentOrchestrator {
     checkpoints: Arc<dyn CheckpointStore>,
     base_tools: Arc<ToolRegistry>,
     config: Config,
+    on_child_spawned: Option<ChildSpawnedHook>,
+    child_kind: Option<String>,
 }
 
 impl SubagentOrchestrator {
@@ -58,7 +64,46 @@ impl SubagentOrchestrator {
             checkpoints,
             base_tools,
             config,
+            on_child_spawned: None,
+            child_kind: None,
         }
+    }
+
+    /// Installs a callback fired for every child run the orchestrator starts,
+    /// receiving `(child_run_id, role, kind)` where `kind` is `"subagent"` or
+    /// `"team"`. The server uses it to link children to the active parent run.
+    pub fn with_child_spawned_hook(mut self, hook: ChildSpawnedHook) -> Self {
+        self.on_child_spawned = Some(hook);
+        self
+    }
+
+    /// Tags this orchestrator with the delegation kind its children report to
+    /// the spawn hook when their task does not override it.
+    pub fn with_child_kind(mut self, kind: &str) -> Self {
+        self.child_kind = Some(kind.to_string());
+        self
+    }
+
+    fn notify_child_spawned(&self, run_id: &zf_core::RunId, task: &SubagentTask) {
+        if let Some(hook) = &self.on_child_spawned {
+            let kind = task
+                .kind
+                .as_deref()
+                .or(self.child_kind.as_deref())
+                .unwrap_or("subagent");
+            hook(&run_id.0, &task.spec.name, kind);
+        }
+    }
+
+    fn runner_for(&self, task: &SubagentTask) -> Runner {
+        let tools = filter_tools(&self.base_tools, &task.spec.allowed_tools);
+        Runner::new(
+            Arc::clone(&self.model),
+            tools,
+            Arc::clone(&self.event_log),
+            Arc::clone(&self.checkpoints),
+            self.config.clone(),
+        )
     }
 
     /// The workspace root child runs are configured with.
@@ -72,16 +117,30 @@ impl SubagentOrchestrator {
     /// `Task: <task>`, so the role instructions and the work item travel
     /// together in the child's user message.
     pub async fn run_one(&self, task: SubagentTask) -> Result<SubagentResult> {
-        let tools = filter_tools(&self.base_tools, &task.spec.allowed_tools);
-        let runner = Runner::new(
-            Arc::clone(&self.model),
-            tools,
-            Arc::clone(&self.event_log),
-            Arc::clone(&self.checkpoints),
-            self.config.clone(),
-        );
+        let runner = self.runner_for(&task);
         let prompt = format!("{}\n\nTask: {}", task.spec.system_prompt, task.task);
-        let outcome = runner.run(&prompt).await?;
+        let child_id = zf_core::RunId::new();
+        self.notify_child_spawned(&child_id, &task);
+        let outcome = runner.run_with_id(child_id, &prompt).await?;
+        Ok(SubagentResult {
+            name: task.spec.name,
+            run_id: outcome.run_id,
+            output: outcome.content,
+        })
+    }
+
+    /// Continues an existing persistent child run with a new task, keeping its
+    /// checkpoint history and tool registry intake. The resumed child is
+    /// announced again so its parent linkage survives restarts.
+    pub async fn continue_one(
+        &self,
+        run_id: zf_core::RunId,
+        task: SubagentTask,
+    ) -> Result<SubagentResult> {
+        let runner = self.runner_for(&task);
+        let prompt = format!("{}\n\nTask: {}", task.spec.system_prompt, task.task);
+        self.notify_child_spawned(&run_id, &task);
+        let outcome = runner.continue_run(&run_id, &prompt).await?;
         Ok(SubagentResult {
             name: task.spec.name,
             run_id: outcome.run_id,
@@ -103,6 +162,8 @@ impl SubagentOrchestrator {
                 checkpoints: Arc::clone(&self.checkpoints),
                 base_tools: Arc::clone(&self.base_tools),
                 config: self.config.clone(),
+                on_child_spawned: self.on_child_spawned.clone(),
+                child_kind: self.child_kind.clone(),
             };
             handles.push(tokio::spawn(
                 async move { orchestrator.run_one(task).await },
@@ -254,6 +315,7 @@ mod tests {
                 allowed_tools: vec![],
             },
             task: task.into(),
+            kind: None,
         }
     }
 
@@ -323,6 +385,7 @@ mod tests {
                     allowed_tools: vec!["read_file".into()],
                 },
                 task: "read hello.txt".into(),
+                kind: None,
             })
             .await
             .unwrap();
@@ -376,6 +439,41 @@ mod tests {
             2,
             "both subagent model calls must be in flight at the same time"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_hook_reports_every_child_with_role_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let spawned: Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&spawned);
+        let orchestrator = SubagentOrchestrator::new(
+            Arc::new(EchoModel),
+            event_log,
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(ToolRegistry::new()),
+            Config::new(dir.path()),
+        )
+        .with_child_spawned_hook(Arc::new(move |run_id, role, kind| {
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((run_id.to_string(), role.to_string(), kind.to_string()));
+        }));
+
+        let result = orchestrator
+            .run_one(task("reviewer", "You review.", "look"))
+            .await
+            .unwrap();
+
+        let entries = spawned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, result.run_id.0);
+        assert_eq!(entries[0].1, "reviewer");
+        assert_eq!(entries[0].2, "subagent");
     }
 
     #[tokio::test]
