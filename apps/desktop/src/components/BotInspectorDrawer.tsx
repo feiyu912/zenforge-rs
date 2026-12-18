@@ -3,15 +3,17 @@ import {
   Bell,
   Brain,
   Check,
+  Eye,
   History,
   Loader2,
   Monitor,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
-import { api, type BotActivity, type BotInfo, type BotMemory } from '../api';
+import { api, type BotActivity, type BotInfo, type BotMemory, type BotWatcher } from '../api';
 import {
   AVATAR_PRESETS,
   REASONING_EFFORTS,
@@ -19,7 +21,15 @@ import {
   TOOL_PRESETS,
 } from './botUtils';
 
-export type InspectorTab = 'equipment' | 'activity' | 'memory';
+export type InspectorTab = 'equipment' | 'watchers' | 'activity' | 'memory';
+
+const WATCHER_KINDS: Array<{ id: BotWatcher['kind']; label: string; placeholder: string }> = [
+  { id: 'git', label: 'git', placeholder: '/path/to/repo — watches HEAD + status' },
+  { id: 'path', label: 'path', placeholder: '/path/to/file-or-dir' },
+  { id: 'web', label: 'web', placeholder: 'https://example.com/page' },
+];
+
+const DEFAULT_WATCHER_INTERVAL = 300;
 
 interface Props {
   bot: BotInfo;
@@ -62,6 +72,7 @@ function toForm(bot: BotInfo): EquipmentForm {
 
 const TABS: Array<{ id: InspectorTab; label: string; icon: typeof SlidersHorizontal }> = [
   { id: 'equipment', label: 'Equipment', icon: SlidersHorizontal },
+  { id: 'watchers', label: 'Watchers', icon: Eye },
   { id: 'activity', label: 'Activity', icon: History },
   { id: 'memory', label: 'Memory', icon: Brain },
 ];
@@ -80,11 +91,82 @@ export function BotInspectorDrawer({ bot, onClose, onUpdated, onDeleted }: Props
   const [memories, setMemories] = useState<BotMemory[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
 
+  const [newWatcherKind, setNewWatcherKind] = useState<BotWatcher['kind']>('git');
+  const [newWatcherTarget, setNewWatcherTarget] = useState('');
+  const [newWatcherInterval, setNewWatcherInterval] = useState(String(DEFAULT_WATCHER_INTERVAL));
+  const [watcherBusy, setWatcherBusy] = useState(false);
+  const [watcherStatus, setWatcherStatus] = useState<string | null>(null);
+  const [watcherError, setWatcherError] = useState<string | null>(null);
+
+  const watchers = useMemo<BotWatcher[]>(() => (Array.isArray(bot.watchers) ? bot.watchers : []), [bot.watchers]);
+
   useEffect(() => {
     setForm(toForm(bot));
     setError(null);
     setSavedFlash(false);
   }, [bot.id, bot.updated_at]);
+
+  useEffect(() => {
+    setWatcherStatus(null);
+    setWatcherError(null);
+  }, [bot.id]);
+
+  const persistWatchers = async (next: BotWatcher[]) => {
+    if (watcherBusy) return;
+    setWatcherBusy(true);
+    setWatcherError(null);
+    setWatcherStatus(null);
+    try {
+      const updated = await api.updateBot(bot.id, { watchers: next } as Partial<BotInfo>);
+      onUpdated(updated);
+    } catch (err) {
+      setWatcherError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWatcherBusy(false);
+    }
+  };
+
+  const addWatcher = async () => {
+    const target = newWatcherTarget.trim();
+    if (!target || watcherBusy) return;
+    const parsed = Number.parseInt(newWatcherInterval, 10);
+    const interval = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_WATCHER_INTERVAL;
+    const next: BotWatcher[] = [
+      ...watchers,
+      { kind: newWatcherKind, target, interval_secs: interval, enabled: true },
+    ];
+    await persistWatchers(next);
+    setNewWatcherTarget('');
+    setNewWatcherInterval(String(DEFAULT_WATCHER_INTERVAL));
+  };
+
+  const toggleWatcher = async (id: string, enabled: boolean) => {
+    await persistWatchers(watchers.map((w) => (w.id === id ? { ...w, enabled } : w)));
+  };
+
+  const removeWatcher = async (id: string) => {
+    await persistWatchers(watchers.filter((w) => w.id !== id));
+  };
+
+  const checkWatchers = async () => {
+    if (watcherBusy) return;
+    setWatcherBusy(true);
+    setWatcherError(null);
+    setWatcherStatus(null);
+    try {
+      const report = await api.checkBotWatchers(bot.id);
+      const base = `Checked ${report.checked} watcher${report.checked === 1 ? '' : 's'}`;
+      if (report.triggered && (report.changes?.length ?? 0) > 0) {
+        setWatcherStatus(`${base} — triggered: ${report.changes.join('; ')}`);
+      } else {
+        setWatcherStatus(base);
+      }
+    } catch (err) {
+      setWatcherError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWatcherBusy(false);
+    }
+  };
 
   const loadActivity = async () => {
     try {
@@ -408,6 +490,148 @@ export function BotInspectorDrawer({ bot, onClose, onUpdated, onDeleted }: Props
               <Trash2 size={13} />
               {deleting ? 'Deleting…' : 'Delete Bot'}
             </button>
+          </>
+        )}
+
+        {tab === 'watchers' && (
+          <>
+            <div className="zf-bot-section-head">
+              <span className="zf-bot-section-label" style={{ margin: 0 }}>
+                Condition watchers ({watchers.length})
+              </span>
+              <button
+                type="button"
+                className="zf-btn"
+                disabled={watcherBusy || watchers.length === 0}
+                onClick={() => void checkWatchers()}
+                style={{ fontSize: 11.5, padding: '4px 9px' }}
+              >
+                {watcherBusy ? (
+                  <Loader2 size={12} style={spinStyle} />
+                ) : (
+                  <RefreshCw size={12} />
+                )}
+                Check Now
+              </button>
+            </div>
+            <div className="zf-bot-optin-sub" style={{ marginBottom: 8 }}>
+              Trigger this bot when a git repo, file path or web page changes. The first check
+              records a baseline without triggering.
+            </div>
+
+            {watcherError && <div className="zf-bot-error">{watcherError}</div>}
+            {watcherStatus && <div className="zf-bot-watcher-status">{watcherStatus}</div>}
+
+            {watchers.length === 0 ? (
+              <div className="zf-bot-empty-note">No watchers yet. Add one below.</div>
+            ) : (
+              <div className="zf-bot-list">
+                {watchers.map((watcher, index) => {
+                  const id = watcher.id || `${watcher.kind}-${watcher.target}-${index}`;
+                  const kind = (watcher.kind || 'path').toLowerCase();
+                  return (
+                    <div key={id} className="zf-bot-list-card">
+                      <div className="zf-bot-list-row">
+                        <span className={`zf-bot-pill watcher-${kind}`}>{kind}</span>
+                        <span
+                          className="zf-bot-watcher-target"
+                          title={watcher.target}
+                        >
+                          {watcher.target}
+                        </span>
+                        <label
+                          className="zf-bot-watcher-toggle"
+                          title={watcher.enabled === false ? 'Enable watcher' : 'Disable watcher'}
+                        >
+                          <input
+                            type="checkbox"
+                            className="zf-bot-checkbox"
+                            checked={watcher.enabled !== false}
+                            disabled={watcherBusy || !watcher.id}
+                            onChange={(e) => {
+                              if (watcher.id) void toggleWatcher(watcher.id, e.target.checked);
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="zf-icon-btn"
+                          style={{ width: 22, height: 22, flexShrink: 0 }}
+                          disabled={watcherBusy || !watcher.id}
+                          onClick={() => {
+                            if (watcher.id) void removeWatcher(watcher.id);
+                          }}
+                          title="Delete watcher"
+                          aria-label="Delete watcher"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                      <div className="zf-bot-muted" style={{ marginTop: 4 }}>
+                        every {watcher.interval_secs ?? DEFAULT_WATCHER_INTERVAL}s
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="zf-bot-section-label">+ Add Watcher</div>
+            <div className="zf-bot-watcher-form">
+              <div style={{ display: 'flex', gap: 6 }}>
+                <select
+                  className="zf-bot-watcher-select"
+                  value={newWatcherKind}
+                  onChange={(e) => setNewWatcherKind(e.target.value as BotWatcher['kind'])}
+                  aria-label="Watcher kind"
+                  style={{ cursor: 'pointer' }}
+                >
+                  {WATCHER_KINDS.map((k) => (
+                    <option key={k.id} value={k.id}>
+                      {k.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="zf-bot-watcher-interval"
+                  value={newWatcherInterval}
+                  onChange={(e) => setNewWatcherInterval(e.target.value.replace(/[^0-9]/g, ''))}
+                  placeholder="300"
+                  inputMode="numeric"
+                  aria-label="Interval seconds"
+                />
+                <span className="zf-bot-muted" style={{ alignSelf: 'center' }}>
+                  sec
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                <input
+                  className="zf-bot-watcher-target-input"
+                  value={newWatcherTarget}
+                  onChange={(e) => setNewWatcherTarget(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void addWatcher();
+                    }
+                  }}
+                  placeholder={
+                    WATCHER_KINDS.find((k) => k.id === newWatcherKind)?.placeholder ?? 'target'
+                  }
+                  aria-label="Watcher target"
+                />
+                <button
+                  type="button"
+                  className="zf-btn primary"
+                  disabled={!newWatcherTarget.trim() || watcherBusy}
+                  onClick={() => void addWatcher()}
+                  style={{ flexShrink: 0 }}
+                >
+                  <Plus size={13} />
+                  Add
+                </button>
+              </div>
+            </div>
           </>
         )}
 

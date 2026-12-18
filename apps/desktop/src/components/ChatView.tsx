@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  Bot as BotIcon,
   Brain,
   Check,
   ChevronDown,
@@ -22,10 +23,12 @@ import {
 } from 'lucide-react';
 import { Markdown } from './Markdown';
 import { VoiceButton } from './VoiceButton';
+import { displayHandle, liveStatusLabel, liveStatusOf } from './botUtils';
 import {
   api,
   effortLabel,
   modelProfileLabel,
+  type BotInfo,
   type ContextBreakdown,
   type HistoryEvent,
   type HistoryToolStep,
@@ -78,6 +81,9 @@ interface Props {
   onInspectAgent?: (info: InspectAgentInfo) => void;
   /** Opens the Right Panel straight to the Desktop tab. */
   onInspectDesktop?: () => void;
+  /** Called when the user asks to turn the active run into a bot routine. */
+  onSaveAsBot?: () => void;
+  savingAsBot?: boolean;
 }
 
 const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -597,6 +603,30 @@ function ToolIcon({ name }: { name: string }) {
   return <Wrench size={14} color="var(--text-muted)" />;
 }
 
+/** Chip + `@handle` describing which bot a `call_bot` handoff targeted. */
+function BotHandoffIdentity({ args }: { args: unknown }) {
+  const parsed = parseArgs(args);
+  const raw = parsed
+    ? asText(parsed.bot ?? parsed.handle ?? parsed.bot_id ?? parsed.target).trim()
+    : '';
+  const handle = raw ? (raw.startsWith('@') ? raw : `@${raw}`) : '';
+  return (
+    <>
+      <span className="zf-kind-pill handoff">BOT HANDOFF</span>
+      {handle && (
+        <span className="zf-role-tag" title={handle}>
+          · {handle}
+        </span>
+      )}
+    </>
+  );
+}
+
+/** Whether `name` is the `call_bot` handoff tool. */
+function isCallBotTool(name: string): boolean {
+  return name.toLowerCase().replace(/^[a-z0-9_-]+\./, '') === 'call_bot';
+}
+
 /** Chip + role label describing which subagent a `task` call dispatched. */
 function SubagentIdentity({ args }: { args: unknown }) {
   const parsed = parseArgs(args);
@@ -1028,6 +1058,7 @@ function ToolCard({
           {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           <ToolIcon name={item.name} />
           <span className="zf-card-title">{item.name}</span>
+          {isCallBotTool(item.name) && <BotHandoffIdentity args={item.args} />}
           <StatusBadge status={normalizeStatus(item.status)} />
         </button>
         {desktop && onInspectDesktop && (
@@ -1203,6 +1234,7 @@ function HistoryStepCard({
           {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           <ToolIcon name={step.name} />
           <span className="zf-card-title">{step.name}</span>
+          {isCallBotTool(step.name) && <BotHandoffIdentity args={step.args} />}
           <StatusBadge status={status} />
         </button>
         {desktop && onInspectDesktop && (
@@ -1619,6 +1651,7 @@ function PillComposer({
   context,
   activeRunId,
   onCompacted,
+  bots,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -1637,6 +1670,7 @@ function PillComposer({
   context: ContextBreakdown | null;
   activeRunId: string | null;
   onCompacted: (history: HistoryEvent | null) => void;
+  bots: BotInfo[];
 }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -1646,12 +1680,54 @@ function PillComposer({
   const [sandboxOpen, setSandboxOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionStart, setMentionStart] = useState(-1);
+  const [mentionIndex, setMentionIndex] = useState(0);
 
   const showSlash = slashOpen && value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
   const slashQuery = showSlash ? value.slice(1).toLowerCase() : '';
   const filteredCommands = showSlash
     ? SLASH_COMMANDS.filter((c) => c.cmd.slice(1).startsWith(slashQuery))
     : [];
+
+  const matchingBots = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return bots.filter((b) => {
+      if (b.enabled === false) return false;
+      const handle = (b.handle ?? '').toLowerCase();
+      const name = (b.name ?? '').toLowerCase();
+      return !q || handle.includes(q) || name.includes(q);
+    });
+  }, [mentionQuery, bots]);
+  const showMention = mentionQuery !== null && matchingBots.length > 0 && !showSlash;
+
+  const pickMention = (bot: BotInfo) => {
+    const handle = displayHandle(bot).replace(/^@/, '');
+    const start = mentionStart >= 0 ? mentionStart : value.length;
+    const before = value.slice(0, start);
+    const after = value.slice(start).replace(/^@[^\s]*/, '');
+    onChange(`${before}@${handle} ${after}`);
+    setMentionQuery(null);
+    setMentionStart(-1);
+    setMentionIndex(0);
+    window.requestAnimationFrame(() => taRef.current?.focus());
+  };
+
+  const syncMention = (next: string, caret: number) => {
+    const upto = next.slice(0, caret);
+    const match = /(^|\s)@([A-Za-z0-9_.-]*)$/.exec(upto);
+    if (match) {
+      // `match.index` points at the leading whitespace (or 0); the `@` is +1.
+      const atPos = match.index + match[1].length;
+      setMentionStart(atPos);
+      setMentionQuery(match[2]);
+      setMentionIndex(0);
+    } else {
+      setMentionStart(-1);
+      setMentionQuery(null);
+    }
+  };
 
   useEffect(() => {
     const ta = taRef.current;
@@ -1704,6 +1780,30 @@ function PillComposer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (showMention) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIndex((i) => (i + 1) % matchingBots.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIndex((i) => (i - 1 + matchingBots.length) % matchingBots.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const picked = matchingBots[Math.min(mentionIndex, matchingBots.length - 1)];
+        if (picked) pickMention(picked);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionQuery(null);
+        setMentionStart(-1);
+        return;
+      }
+    }
     if (showSlash && filteredCommands.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -1784,6 +1884,83 @@ function PillComposer({
             </div>
           )}
 
+          {showMention && (
+            <div
+              role="listbox"
+              aria-label="Mention a bot"
+              style={{
+                position: 'absolute',
+                zIndex: 50,
+                left: 12,
+                bottom: 'calc(100% + 8px)',
+                minWidth: 280,
+                maxHeight: 280,
+                overflowY: 'auto',
+                background: 'var(--canvas-bg)',
+                border: '1px solid var(--border-color)',
+                borderRadius: 12,
+                boxShadow: 'var(--shadow-pop)',
+                padding: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+              }}
+            >
+              <div className="zf-mention-hint">
+                <BotIcon size={11} /> Mention a bot to hand off this message
+              </div>
+              {matchingBots.map((bot, i) => {
+                const tone = liveStatusOf(bot);
+                return (
+                  <button
+                    key={bot.id}
+                    type="button"
+                    role="option"
+                    aria-selected={i === mentionIndex}
+                    onMouseEnter={() => setMentionIndex(i)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => pickMention(bot)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 9,
+                      textAlign: 'left',
+                      padding: '5px 8px',
+                      borderRadius: 8,
+                      background: i === mentionIndex ? 'var(--surface-active)' : undefined,
+                    }}
+                  >
+                    <span className="zf-bot-avatar sm">{bot.avatar || '🤖'}</span>
+                    <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          color: 'var(--text-primary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {bot.name}
+                      </span>
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        {displayHandle(bot)}
+                      </span>
+                    </span>
+                    <span
+                      className={`zf-mention-status ${tone}`}
+                      title={liveStatusLabel(tone)}
+                    >
+                      <span className={`zf-bot-dot ${tone}`} />
+                      {liveStatusLabel(tone)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="zf-composer" style={{ flexDirection: 'column', alignItems: 'stretch', borderRadius: 22, padding: '10px 12px 8px' }}>
             <textarea
               ref={taRef}
@@ -1799,6 +1976,7 @@ function PillComposer({
                 } else {
                   setSlashOpen(false);
                 }
+                syncMention(next, e.target.selectionStart ?? next.length);
               }}
               onKeyDown={handleKeyDown}
             />
@@ -2252,12 +2430,34 @@ export function ChatView(props: Props) {
     onOpenMobileMenu,
     onInspectAgent,
     onInspectDesktop,
+    onSaveAsBot,
+    savingAsBot,
   } = props;
 
   const [input, setInput] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [bots, setBots] = useState<BotInfo[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .bots()
+      .then((res) => {
+        if (!cancelled) setBots(res.bots ?? []);
+      })
+      .catch(() => {
+        /* bot mentions are optional */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const turnCount = history?.turns?.length ?? 0;
+  const messageCount = history?.messages?.length ?? 0;
+  const canSaveAsBot = Boolean(activeRunId) && (turnCount > 0 || messageCount > 0) && Boolean(onSaveAsBot);
 
   const activeRun = useMemo(
     () => runs.find((r) => r.run_id === activeRunId) ?? null,
@@ -2383,6 +2583,7 @@ export function ChatView(props: Props) {
       context={history?.context ?? null}
       activeRunId={activeRunId}
       onCompacted={handleCompacted}
+      bots={bots}
     />
   );
 
@@ -2570,6 +2771,19 @@ export function ChatView(props: Props) {
         </div>
 
         <div className="zf-topbar-actions">
+          {canSaveAsBot && (
+            <button
+              type="button"
+              className="zf-icon-btn zf-save-as-bot-btn"
+              onClick={onSaveAsBot}
+              disabled={savingAsBot}
+              title="Save this conversation as a Bot routine"
+              aria-label="Save as Bot"
+            >
+              {savingAsBot ? <Loader2 size={15} style={spinStyle} /> : <Sparkles size={15} />}
+              <span className="zf-save-as-bot-label">Save as Bot</span>
+            </button>
+          )}
           <button
             type="button"
             className={`zf-icon-btn${rightOpen ? ' active' : ''}`}

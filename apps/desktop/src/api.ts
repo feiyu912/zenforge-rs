@@ -114,6 +114,8 @@ export interface BotInfo {
   max_wall_time_secs?: number | null;
   allow_overlap: boolean;
   enabled: boolean;
+  /** Condition watchers that trigger the bot when their observed state changes. */
+  watchers?: BotWatcher[];
   last_scheduled_at?: string | null;
   /** URL-style handle auto-slugged from `name` when empty. */
   handle: string;
@@ -136,6 +138,39 @@ export interface BotInfo {
   activity?: BotActivity[];
   memories?: BotMemory[];
 }
+
+/** One proactive inbox entry: a bot report, error, approval prompt or alert. */
+/** One condition watcher attached to a bot (`git`, `path` or `web`). */
+export interface BotWatcher {
+  id?: string;
+  kind: 'git' | 'path' | 'web';
+  target: string;
+  interval_secs?: number;
+  enabled?: boolean;
+}
+
+/** Result of `POST /bots/{id}/watchers/check`. */
+export interface WatcherCheckReport {
+  checked: number;
+  triggered: boolean;
+  changes: string[];
+}
+
+/** The bot-shaped routine draft distilled from a run by `POST /runs/{id}/save-as-bot`. */
+export interface BotRoutineDraft {
+  name: string;
+  handle: string;
+  avatar: string;
+  description: string;
+  instructions: string;
+  workspace?: string | null;
+  allow_computer_use: boolean;
+  schedule_spec?: string | null;
+}
+
+export type SaveAsBotResponse =
+  | { created: false; draft: BotRoutineDraft }
+  | { created: true; bot: BotInfo };
 
 /** One proactive inbox entry: a bot report, error, approval prompt or alert. */
 export interface BotInboxItem {
@@ -172,13 +207,14 @@ export interface BotTemplate {
   notify_on_approval: boolean;
 }
 
-/** The draft produced by `POST /bots/parse-natural`. */
+/** The draft produced by `POST /bots/parse-natural` (also the shape of a save-as-bot routine draft). */
 export interface ParsedBotDraft {
   name: string;
   handle: string;
   avatar: string;
   description: string;
   instructions: string;
+  workspace?: string | null;
   schedule_spec?: string | null;
   allow_computer_use: boolean;
 }
@@ -575,6 +611,10 @@ export const api = {
     get<{ subagents: SubagentRunSummary[] }>(`/runs/${encodeURIComponent(id)}/subagents`),
   compactRun: (id: string) =>
     post<CompactResponse>(`/runs/${encodeURIComponent(id)}/compact`),
+  saveRunAsBot: (
+    runId: string,
+    body: { name?: string; schedule_spec?: string; create?: boolean } = { create: false },
+  ) => post<SaveAsBotResponse>(`/runs/${encodeURIComponent(runId)}/save-as-bot`, body),
   continueRun: (id: string, prompt: string) =>
     post<{ run_id: string; content?: string }>(`/runs/${encodeURIComponent(id)}/messages`, { prompt }),
   cancelRun: (id: string) => post<{ ok: boolean }>(`/runs/${encodeURIComponent(id)}/cancel`),
@@ -595,6 +635,8 @@ export const api = {
       `/bots/${encodeURIComponent(id)}/trigger`,
       prompt ? { prompt } : {},
     ),
+  checkBotWatchers: (id: string) =>
+    post<WatcherCheckReport>(`/bots/${encodeURIComponent(id)}/watchers/check`),
   botActivity: (id: string) =>
     get<{ activity: BotActivity[] }>(`/bots/${encodeURIComponent(id)}/activity`),
   botMemories: (namespace: string) =>

@@ -539,6 +539,10 @@ a:hover {
   color: #0f766e;
   background: rgba(20, 184, 166, 0.16);
 }
+.zf-kind-pill.handoff {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 [data-theme='dark'] .zf-kind-pill.subagent {
   color: #a5b4fc;
   background: rgba(129, 140, 248, 0.2);
@@ -2485,6 +2489,149 @@ a:hover {
 .zf-bot-pill.muted {
   background: var(--surface-active);
   color: var(--text-muted);
+}
+.zf-bot-pill.watcher-git {
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.zf-bot-pill.watcher-path {
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.zf-bot-pill.watcher-web {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.zf-bot-watcher-target {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.zf-bot-watcher-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.zf-bot-watcher-status {
+  margin-bottom: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.zf-bot-watcher-form {
+  padding: 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+}
+.zf-bot-watcher-select,
+.zf-bot-watcher-interval,
+.zf-bot-watcher-target-input {
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+  min-width: 0;
+}
+.zf-bot-watcher-select {
+  flex: 0 0 auto;
+}
+.zf-bot-watcher-interval {
+  width: 64px;
+  flex: 0 0 auto;
+}
+.zf-bot-watcher-target-input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- ChatView: @bot mentions + Save as Bot ---------- */
+.zf-mention-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.zf-mention-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.zf-mention-status.working,
+.zf-mention-status.waiting_approval {
+  color: var(--accent);
+}
+.zf-save-as-bot-btn {
+  width: auto;
+  padding: 0 10px;
+  gap: 6px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+.zf-save-as-bot-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.zf-save-as-bot-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+@media (max-width: 640px) {
+  .zf-save-as-bot-label {
+    display: none;
+  }
+}
+
+.zf-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 200;
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-pop);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 /* ---------- Create modal ---------- */

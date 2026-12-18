@@ -21,6 +21,8 @@ interface Props {
   onClose: () => void;
   onCreated: (bot: BotInfo) => void;
   defaultWorkspace?: string;
+  /** Prefills the form (e.g. a routine draft distilled from a finished run). */
+  initialDraft?: ParsedBotDraft | null;
 }
 
 interface CreateForm {
@@ -53,7 +55,7 @@ const NL_EXAMPLES = [
 
 const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
 
-export function BotCreateModal({ open, onClose, onCreated, defaultWorkspace }: Props) {
+export function BotCreateModal({ open, onClose, onCreated, defaultWorkspace, initialDraft }: Props) {
   const [form, setForm] = useState<CreateForm>(EMPTY_CREATE);
   const [nlPrompt, setNlPrompt] = useState('');
   const [parsing, setParsing] = useState(false);
@@ -65,9 +67,27 @@ export function BotCreateModal({ open, onClose, onCreated, defaultWorkspace }: P
 
   useEffect(() => {
     if (!open) return;
-    setForm({ ...EMPTY_CREATE, workspace: defaultWorkspace ?? '', allow_computer_use: false });
+    const base: CreateForm = {
+      ...EMPTY_CREATE,
+      workspace: defaultWorkspace ?? '',
+      allow_computer_use: false,
+    };
+    const next = initialDraft
+      ? {
+          ...base,
+          name: initialDraft.name,
+          handle: initialDraft.handle,
+          avatar: initialDraft.avatar || '🤖',
+          description: initialDraft.description,
+          instructions: initialDraft.instructions,
+          schedule_spec: initialDraft.schedule_spec ?? '',
+          workspace: initialDraft.workspace ?? base.workspace,
+          allow_computer_use: initialDraft.allow_computer_use,
+        }
+      : base;
+    setForm(next);
     setNlPrompt('');
-    setParsed(false);
+    setParsed(Boolean(initialDraft));
     setActiveTemplate(null);
     setError(null);
     let cancelled = false;
@@ -82,7 +102,7 @@ export function BotCreateModal({ open, onClose, onCreated, defaultWorkspace }: P
     return () => {
       cancelled = true;
     };
-  }, [open, defaultWorkspace]);
+  }, [open, defaultWorkspace, initialDraft]);
 
   useEffect(() => {
     if (!open) return;
