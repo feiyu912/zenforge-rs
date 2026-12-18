@@ -35,6 +35,7 @@ interface Props {
   /** Whether the mobile conversation drawer is open (ignored on desktop). */
   mobileOpen?: boolean;
   onMobileClose?: () => void;
+  botUnreadCount?: number;
 }
 
 function basename(path: string): string {
@@ -75,6 +76,7 @@ export function Sidebar({
   width = 264,
   mobileOpen = false,
   onMobileClose,
+  botUnreadCount = 0,
 }: Props) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -187,24 +189,28 @@ export function Sidebar({
             <ChevronRight size={18} strokeWidth={1.8} />
           </button>
         )}
-        {navItems.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            className={`zf-rail-btn${section === id ? ' active' : ''}`}
-            onClick={() => {
-              if (id === 'chat' && collapsed) {
-                onToggleCollapse?.();
-              }
-              onSection(id);
-            }}
-            title={label}
-            aria-label={label}
-          >
-            <Icon size={18} strokeWidth={1.8} />
-            <span className="zf-rail-label">{label}</span>
-          </button>
-        ))}
+        {navItems.map(({ id, label, icon: Icon }) => {
+          const showBadge = id === 'automations' && botUnreadCount > 0;
+          return (
+            <button
+              key={id}
+              type="button"
+              className={`zf-rail-btn${section === id ? ' active' : ''}`}
+              onClick={() => {
+                if (id === 'chat' && collapsed) {
+                  onToggleCollapse?.();
+                }
+                onSection(id);
+              }}
+              title={showBadge ? `${label} (${botUnreadCount} unread)` : label}
+              aria-label={showBadge ? `${label}, ${botUnreadCount} unread` : label}
+            >
+              <Icon size={18} strokeWidth={1.8} />
+              {showBadge && <span className="zf-rail-badge">{botUnreadCount > 99 ? '99+' : botUnreadCount}</span>}
+              <span className="zf-rail-label">{label}</span>
+            </button>
+          );
+        })}
         <div className="zf-rail-spacer" />
         <button
           type="button"
