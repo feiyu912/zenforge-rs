@@ -630,6 +630,8 @@ pub fn build_router(state: AppState) -> Router {
             "/mcp/servers/{id}",
             axum::routing::delete(mcp_api::delete_server),
         )
+        .route("/mcp/import", post(mcp_api::import_mcp))
+        .route("/mcp/registry", get(mcp_api::mcp_registry))
         .route("/ws", get(ws_mux::handle))
         .route("/api/remote.mux", get(ws_mux::handle))
         .merge(bots::router());
