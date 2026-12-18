@@ -204,6 +204,17 @@ impl MacOsRuntime {
         }
     }
 
+    /// Runs one blocking CoreGraphics mouse/scroll operation on the blocking
+    /// thread pool so the async runtime is never stalled by synthetic event
+    /// pacing sleeps.
+    async fn run_mouse_blocking(
+        operation: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        tokio::task::spawn_blocking(operation)
+            .await
+            .map_err(|error| runtime_err(format!("mouse input task failed: {error}")))?
+    }
+
     /// Runs an AppleScript snippet, optionally passing one argv payload.
     async fn run_osascript(script: &str, payload: Option<&str>) -> Result<()> {
         let mut command = tokio::process::Command::new(OSASCRIPT);
@@ -222,31 +233,15 @@ impl MacOsRuntime {
         Ok(())
     }
 
-    /// Queries the current pointer position via AppleScript's System Events.
+    /// Queries the current pointer position from the CoreGraphics event
+    /// source. Falls back to the origin when the query fails so an otherwise
+    /// valid observation is never rejected over cursor telemetry.
     async fn query_cursor(&self) -> Result<(i32, i32)> {
-        let script = "tell application \"System Events\" to get position of mouse cursor";
-        let output = tokio::process::Command::new(OSASCRIPT)
-            .arg("-e")
-            .arg(script)
-            .output()
+        let position = tokio::task::spawn_blocking(cg_mouse::current_position)
             .await
-            .map_err(|error| runtime_err(format!("failed to query cursor: {error}")))?;
-        if !output.status.success() {
-            // Cursor position is best-effort; fall back to the origin rather
-            // than failing an otherwise-valid observation.
-            return Ok((0, 0));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut parts = text.split(',');
-        let x = parts
-            .next()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        let y = parts
-            .next()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        Ok((x, y))
+            .ok()
+            .and_then(|result| result.ok());
+        Ok(position.unwrap_or((0, 0)))
     }
 
     /// Whether the process currently holds Screen Recording permission.
@@ -319,58 +314,42 @@ impl DesktopRuntime for MacOsRuntime {
         let session_id = SessionId("macos".into());
         match action {
             ComputerAction::Move { x, y } => {
-                let script = format!(
-                    "tell application \"System Events\" to set position of mouse cursor to {{{x}, {y}}}"
-                );
-                Self::run_osascript(&script, None).await?;
+                let (x, y) = (*x, *y);
+                Self::run_mouse_blocking(move || cg_mouse::move_to(x, y)).await?;
             }
             ComputerAction::Click { x, y } => {
-                let script = format!("tell application \"System Events\" to click at {{{x}, {y}}}");
-                Self::run_osascript(&script, None).await?;
+                let (x, y) = (*x, *y);
+                Self::run_mouse_blocking(move || cg_mouse::click(x, y)).await?;
             }
             ComputerAction::DoubleClick { x, y } => {
-                let script =
-                    format!("tell application \"System Events\" to double click at {{{x}, {y}}}");
-                Self::run_osascript(&script, None).await?;
+                let (x, y) = (*x, *y);
+                Self::run_mouse_blocking(move || cg_mouse::double_click(x, y)).await?;
             }
             ComputerAction::RightClick { x, y } => {
-                let script = format!(
-                    "tell application \"System Events\" to click at {{{x}, {y}}} using right button"
-                );
-                Self::run_osascript(&script, None).await?;
+                let (x, y) = (*x, *y);
+                Self::run_mouse_blocking(move || cg_mouse::right_click(x, y)).await?;
             }
             ComputerAction::MouseDown { x, y } => {
-                let script = format!(
-                    "tell application \"System Events\" to set position of mouse cursor to {{{x}, {y}}}"
-                );
-                Self::run_osascript(&script, None).await?;
+                let (x, y) = (*x, *y);
+                Self::run_mouse_blocking(move || cg_mouse::mouse_down(x, y)).await?;
                 *self
                     .button_down
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = true;
             }
             ComputerAction::MouseUp { x, y } => {
-                let script = format!(
-                    "tell application \"System Events\" to set position of mouse cursor to {{{x}, {y}}}"
-                );
-                Self::run_osascript(&script, None).await?;
+                let (x, y) = (*x, *y);
+                Self::run_mouse_blocking(move || cg_mouse::mouse_up(x, y)).await?;
                 *self
                     .button_down
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = false;
             }
             ComputerAction::Drag { from, to, steps } => {
-                let steps = (*steps).max(1);
                 let (fx, fy) = *from;
                 let (tx, ty) = *to;
-                for step in 1..=steps {
-                    let px = fx + (tx - fx) * step as i32 / steps as i32;
-                    let py = fy + (ty - fy) * step as i32 / steps as i32;
-                    let script = format!(
-                        "tell application \"System Events\" to set position of mouse cursor to {{{px}, {py}}}"
-                    );
-                    Self::run_osascript(&script, None).await?;
-                }
+                let steps = (*steps).max(1);
+                Self::run_mouse_blocking(move || cg_mouse::drag(fx, fy, tx, ty, steps)).await?;
             }
             ComputerAction::Scroll { dx, dy } => {
                 if *dx == 0 && *dy == 0 {
@@ -378,15 +357,8 @@ impl DesktopRuntime for MacOsRuntime {
                         "`scroll` requires a non-zero `dx` or `dy`".into(),
                     ));
                 }
-                let (vertical, amount) = if *dy != 0 {
-                    ("vertical", dy.signum())
-                } else {
-                    ("horizontal", dx.signum())
-                };
-                let script = format!(
-                    "tell application \"System Events\" to scroll {amount} {vertical} units"
-                );
-                Self::run_osascript(&script, None).await?;
+                let (dx, dy) = (*dx, *dy);
+                Self::run_mouse_blocking(move || cg_mouse::scroll(dx, dy)).await?;
             }
             ComputerAction::TypeText { text } => {
                 if text.is_empty() {
@@ -398,24 +370,15 @@ impl DesktopRuntime for MacOsRuntime {
                 Self::run_osascript(script, Some(text)).await?;
             }
             ComputerAction::KeyCombo { keys } => {
-                let key = keys
-                    .last()
-                    .map(String::as_str)
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .ok_or_else(|| {
-                        ComputerError::InvalidInput("`key_combo` requires at least one key".into())
-                    })?;
-                if let Some(code) = named_key_code(key) {
-                    let script = format!("tell application \"System Events\" to key code {code}");
-                    Self::run_osascript(&script, None).await?;
-                } else if key.chars().count() == 1 {
-                    let script = "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv)\n  return \"ok\"\nend run";
-                    Self::run_osascript(script, Some(key)).await?;
-                } else {
-                    return Err(ComputerError::InvalidInput(format!(
-                        "unsupported key `{key}`"
-                    )));
+                let script = format_key_combo_script(keys)?;
+                match script {
+                    KeyComboScript::KeyCode { code, modifiers } => {
+                        Self::run_osascript(&apple_key_code_script(code, &modifiers), None).await?;
+                    }
+                    KeyComboScript::Keystroke { key, modifiers } => {
+                        Self::run_osascript(&apple_keystroke_script(&modifiers), Some(&key))
+                            .await?;
+                    }
                 }
             }
             ComputerAction::Wait { ms } => {
@@ -543,16 +506,432 @@ fn named_key_code(key: &str) -> Option<i32> {
         ("tab", 48),
         ("space", 49),
         ("delete", 51),
+        ("backspace", 51),
         ("escape", 53),
+        ("esc", 53),
         ("left", 123),
         ("right", 124),
         ("down", 125),
         ("up", 126),
+        ("home", 115),
+        ("end", 119),
+        ("pageup", 116),
+        ("page_up", 116),
+        ("pagedown", 121),
+        ("page_down", 121),
+        ("forwarddelete", 117),
+        ("forward_delete", 117),
     ];
     NAMED_KEYS
         .iter()
         .find(|(name, _)| *name == key.to_ascii_lowercase())
         .map(|(_, code)| *code)
+}
+
+/// Parsed shape of a [`ComputerAction::KeyCombo`] AppleScript statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyComboScript {
+    /// `key code <code> using {...}`.
+    KeyCode {
+        code: i32,
+        modifiers: Vec<&'static str>,
+    },
+    /// `keystroke <key> using {...}`.
+    Keystroke {
+        key: String,
+        modifiers: Vec<&'static str>,
+    },
+}
+
+/// Maps a leading modifier name to its AppleScript `using` clause.
+fn modifier_clause(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cmd" | "command" | "super" | "meta" => Some("command down"),
+        "ctrl" | "control" => Some("control down"),
+        "alt" | "opt" | "option" => Some("option down"),
+        "shift" => Some("shift down"),
+        _ => None,
+    }
+}
+
+/// Parses a key combo into the script target key or key code plus any leading
+/// modifier keys (`cmd`, `ctrl`, `alt`, `shift` and aliases).
+fn format_key_combo_script(keys: &[String]) -> Result<KeyComboScript> {
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    let mut target: Option<&str> = None;
+    for key in keys {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(clause) = modifier_clause(trimmed) {
+            if target.is_none() && !modifiers.contains(&clause) {
+                modifiers.push(clause);
+            }
+            continue;
+        }
+        target = Some(trimmed);
+    }
+    let key = target.ok_or_else(|| {
+        ComputerError::InvalidInput("`key_combo` requires at least one key".into())
+    })?;
+    if let Some(code) = named_key_code(key) {
+        Ok(KeyComboScript::KeyCode { code, modifiers })
+    } else if key.chars().count() == 1 {
+        Ok(KeyComboScript::Keystroke {
+            key: key.to_string(),
+            modifiers,
+        })
+    } else {
+        Err(ComputerError::InvalidInput(format!(
+            "unsupported key `{key}`"
+        )))
+    }
+}
+
+/// Builds the AppleScript `using {...}` suffix for `modifiers` (empty when
+/// none were supplied).
+fn apple_using_clause(modifiers: &[&str]) -> String {
+    if modifiers.is_empty() {
+        String::new()
+    } else {
+        format!(" using {{{}}}", modifiers.join(", "))
+    }
+}
+
+/// AppleScript statement pressing a virtual key code with optional modifiers.
+fn apple_key_code_script(code: i32, modifiers: &[&str]) -> String {
+    format!(
+        "tell application \"System Events\" to key code {code}{}",
+        apple_using_clause(modifiers)
+    )
+}
+
+/// AppleScript handler typing one character with optional modifiers, taking
+/// the character from argv so a crafted value can never break out of the
+/// script.
+fn apple_keystroke_script(modifiers: &[&str]) -> String {
+    let using = apple_using_clause(modifiers);
+    format!(
+        "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv){using}\n  return \"ok\"\nend run"
+    )
+}
+
+/// Native CoreGraphics mouse/scroll synthesis for macOS.
+///
+/// AppleScript's System Events has no working primitive for moving or clicking
+/// the pointer (`click at`, `set position of mouse cursor`, `double click at`
+/// and `using right button` all fail), so pointer actions are posted directly
+/// as HID events through CoreGraphics.
+#[cfg(target_os = "macos")]
+mod cg_mouse {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    use crate::types::{ComputerError, Result, runtime_err};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    type CGEventSourceRef = *mut c_void;
+    type CGEventRef = *mut c_void;
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+
+    const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        fn CGEventCreateScrollWheelEvent(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+        ) -> CGEventRef;
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: CGEventRef);
+        fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+        fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    fn hid_source() -> CGEventSourceRef {
+        // A null source (combined session state) is sufficient for posting.
+        std::ptr::null_mut()
+    }
+
+    fn post_mouse(
+        mouse_type: u32,
+        x: i32,
+        y: i32,
+        button: u32,
+        click_state: Option<i64>,
+    ) -> Result<()> {
+        let point = CGPoint {
+            x: x as f64,
+            y: y as f64,
+        };
+        unsafe {
+            let event = CGEventCreateMouseEvent(hid_source(), mouse_type, point, button);
+            if event.is_null() {
+                return Err(runtime_err("CGEventCreateMouseEvent returned null"));
+            }
+            if mouse_type != K_CG_EVENT_MOUSE_MOVED {
+                CGEventSetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER, button as i64);
+            }
+            if let Some(state) = click_state {
+                CGEventSetIntegerValueField(event, K_CG_MOUSE_EVENT_CLICK_STATE, state);
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, event);
+            CFRelease(event as *const c_void);
+        }
+        Ok(())
+    }
+
+    fn sleep_ms(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    pub(super) fn current_position() -> Result<(i32, i32)> {
+        unsafe {
+            let event = CGEventCreate(hid_source());
+            if event.is_null() {
+                return Ok((0, 0));
+            }
+            let point = CGEventGetLocation(event);
+            CFRelease(event as *const c_void);
+            Ok((point.x.round() as i32, point.y.round() as i32))
+        }
+    }
+
+    pub(super) fn move_to(x: i32, y: i32) -> Result<()> {
+        post_mouse(K_CG_EVENT_MOUSE_MOVED, x, y, K_CG_MOUSE_BUTTON_LEFT, None)
+    }
+
+    pub(super) fn click(x: i32, y: i32) -> Result<()> {
+        move_to(x, y)?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )?;
+        sleep_ms(15);
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )
+    }
+
+    pub(super) fn double_click(x: i32, y: i32) -> Result<()> {
+        move_to(x, y)?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )?;
+        sleep_ms(25);
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(2),
+        )?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(2),
+        )
+    }
+
+    pub(super) fn right_click(x: i32, y: i32) -> Result<()> {
+        move_to(x, y)?;
+        post_mouse(
+            K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_RIGHT,
+            Some(1),
+        )?;
+        sleep_ms(15);
+        post_mouse(
+            K_CG_EVENT_RIGHT_MOUSE_UP,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_RIGHT,
+            Some(1),
+        )
+    }
+
+    pub(super) fn mouse_down(x: i32, y: i32) -> Result<()> {
+        move_to(x, y)?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )
+    }
+
+    pub(super) fn mouse_up(x: i32, y: i32) -> Result<()> {
+        move_to(x, y)?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            x,
+            y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )
+    }
+
+    pub(super) fn drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32, steps: u32) -> Result<()> {
+        move_to(from_x, from_y)?;
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            from_x,
+            from_y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )?;
+        for step in 1..=steps {
+            let px = from_x + (to_x - from_x) * step as i32 / steps as i32;
+            let py = from_y + (to_y - from_y) * step as i32 / steps as i32;
+            post_mouse(
+                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                px,
+                py,
+                K_CG_MOUSE_BUTTON_LEFT,
+                Some(1),
+            )?;
+            sleep_ms(8);
+        }
+        post_mouse(
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            to_x,
+            to_y,
+            K_CG_MOUSE_BUTTON_LEFT,
+            Some(1),
+        )
+    }
+
+    pub(super) fn scroll(dx: i32, dy: i32) -> Result<()> {
+        if dx == 0 && dy == 0 {
+            return Err(ComputerError::InvalidInput(
+                "`scroll` requires a non-zero `dx` or `dy`".into(),
+            ));
+        }
+        unsafe {
+            let event =
+                CGEventCreateScrollWheelEvent(hid_source(), K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, dx);
+            if event.is_null() {
+                return Err(runtime_err("CGEventCreateScrollWheelEvent returned null"));
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, event);
+            CFRelease(event as *const c_void);
+        }
+        Ok(())
+    }
+}
+
+/// Non-macOS stub: CoreGraphics does not exist off macOS. The functions mirror
+/// the macOS signatures so `MacOsRuntime` still compiles on other targets;
+/// they report an explicit runtime error rather than silently no-op.
+#[cfg(not(target_os = "macos"))]
+mod cg_mouse {
+    use crate::types::{Result, runtime_err};
+
+    fn unsupported() -> Result<()> {
+        Err(runtime_err(
+            "native CoreGraphics mouse synthesis is only available on macOS",
+        ))
+    }
+
+    pub(super) fn current_position() -> Result<(i32, i32)> {
+        Ok((0, 0))
+    }
+
+    pub(super) fn move_to(_x: i32, _y: i32) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn click(_x: i32, _y: i32) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn double_click(_x: i32, _y: i32) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn right_click(_x: i32, _y: i32) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn mouse_down(_x: i32, _y: i32) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn mouse_up(_x: i32, _y: i32) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn drag(
+        _from_x: i32,
+        _from_y: i32,
+        _to_x: i32,
+        _to_y: i32,
+        _steps: u32,
+    ) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn scroll(_dx: i32, _dy: i32) -> Result<()> {
+        unsupported()
+    }
 }
 
 /// Parses PNG width/height from the IHDR chunk (bytes 16..24 after the
@@ -772,5 +1151,85 @@ mod tests {
         bytes.extend_from_slice(&1080u32.to_be_bytes());
         assert_eq!(png_dimensions(&bytes), Some((1920, 1080)));
         assert_eq!(png_dimensions(b"short"), None);
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn key_combo_parses_leading_modifiers_for_keystroke() {
+        let script = format_key_combo_script(&keys(&["cmd", "l"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "l".into(),
+                modifiers: vec!["command down"],
+            }
+        );
+        assert_eq!(
+            apple_keystroke_script(&["command down"]),
+            "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv) using {command down}\n  return \"ok\"\nend run"
+        );
+
+        // Aliases and multiple modifiers preserve declaration order.
+        let script = format_key_combo_script(&keys(&["command", "shift", "v"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "v".into(),
+                modifiers: vec!["command down", "shift down"],
+            }
+        );
+        let script = format_key_combo_script(&keys(&["ctrl", "alt", "t"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "t".into(),
+                modifiers: vec!["control down", "option down"],
+            }
+        );
+        let script = format_key_combo_script(&keys(&["super", "opt", "k"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "k".into(),
+                modifiers: vec!["command down", "option down"],
+            }
+        );
+    }
+
+    #[test]
+    fn key_combo_parses_named_keys_and_emits_using_clause() {
+        let script = format_key_combo_script(&keys(&["cmd", "tab"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::KeyCode {
+                code: 48,
+                modifiers: vec!["command down"],
+            }
+        );
+        assert_eq!(
+            apple_key_code_script(48, &["command down"]),
+            "tell application \"System Events\" to key code 48 using {command down}"
+        );
+        // No modifier emits a bare key code statement.
+        assert_eq!(
+            apple_key_code_script(36, &[]),
+            "tell application \"System Events\" to key code 36"
+        );
+        // A bare character without modifiers has no using clause.
+        assert_eq!(
+            apple_keystroke_script(&[]),
+            "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv)\n  return \"ok\"\nend run"
+        );
+    }
+
+    #[test]
+    fn key_combo_rejects_modifier_only_and_unknown_keys() {
+        assert!(format_key_combo_script(&keys(&["cmd", "shift"])).is_err());
+        assert!(format_key_combo_script(&keys(&[])).is_err());
+        let error = format_key_combo_script(&keys(&["cmd", "notakey"])).unwrap_err();
+        assert!(error.to_string().contains("unsupported key `notakey`"));
     }
 }
