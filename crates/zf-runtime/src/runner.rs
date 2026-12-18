@@ -447,6 +447,18 @@ impl Runner {
     /// Unlike [`Runner::resume`], this works on completed runs so a server or
     /// chat UI can hold multi-turn conversations under one stable [`RunId`].
     pub async fn continue_run(&self, run_id: &RunId, prompt: &str) -> Result<RunOutcome> {
+        self.continue_run_with_budget(run_id, prompt, self.budget.clone())
+            .await
+    }
+
+    /// Like [`Runner::continue_run`] but with a per-turn [`RunBudget`] that
+    /// overrides the runner-wide budget for this continuation only.
+    pub async fn continue_run_with_budget(
+        &self,
+        run_id: &RunId,
+        prompt: &str,
+        budget: RunBudget,
+    ) -> Result<RunOutcome> {
         let checkpoint = self
             .checkpoints
             .load(run_id)
@@ -474,13 +486,7 @@ impl Runner {
 
         let cancel = self.pre_register(run_id);
         let result = self
-            .drive(
-                run_id,
-                &mut seq,
-                &mut messages,
-                cancel.token(),
-                &self.budget,
-            )
+            .drive(run_id, &mut seq, &mut messages, cancel.token(), &budget)
             .await;
         self.trace_run_end(run_id, &result);
         let (content, usage) = result?;

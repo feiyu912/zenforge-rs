@@ -971,13 +971,20 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
         }
     };
 
+    let bot_threads: Vec<String> = state
+        .bots
+        .as_ref()
+        .map(|supervisor| supervisor.thread_run_ids())
+        .unwrap_or_default();
+    let is_bot_thread = |run_id: &str| bot_threads.iter().any(|thread| thread == run_id);
+
     let mut seen: Vec<String> = Vec::with_capacity(persisted.len());
     let mut runs: Vec<RunSummary> = Vec::with_capacity(persisted.len());
     for checkpoint in &persisted {
         let run_id = checkpoint.run_id.0.clone();
         seen.push(run_id.clone());
         let title = title_of(checkpoint);
-        if is_child_run(&state, &run_id, &title) {
+        if is_child_run(&state, &run_id, &title) || is_bot_thread(&run_id) {
             continue;
         }
         let workspace = workspace_of(&state, &run_id);
@@ -995,7 +1002,10 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     }
 
     for (run_id, status) in state.listed_runs() {
-        if seen.contains(&run_id) || state.session_meta.child_of(&run_id).is_some() {
+        if seen.contains(&run_id)
+            || state.session_meta.child_of(&run_id).is_some()
+            || is_bot_thread(&run_id)
+        {
             continue;
         }
         let label = match status {
@@ -1121,34 +1131,45 @@ pub(crate) async fn history(
     State(state): State<AppState>,
     UrlPath(run_id): UrlPath<String>,
 ) -> Response {
-    let id = RunId(run_id.clone());
+    match history_value(&state, &run_id).await {
+        Ok(value) => Json(value).into_response(),
+        Err((StatusCode::NOT_FOUND, error)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+        Err((status, error)) => {
+            (status, Json(serde_json::json!({ "error": error }))).into_response()
+        }
+    }
+}
+
+/// Builds the `GET /runs/{run_id}/history` JSON document for `run_id`, shared
+/// with the bot thread endpoint so both report the identical history shape.
+pub(crate) async fn history_value(
+    state: &AppState,
+    run_id: &str,
+) -> std::result::Result<serde_json::Value, (StatusCode, String)> {
+    let id = RunId(run_id.to_string());
     let checkpoint = match state.checkpoints.load(&id).await {
         Ok(Some(checkpoint)) => checkpoint,
         Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("unknown run `{run_id}`") })),
-            )
-                .into_response();
+            return Err((StatusCode::NOT_FOUND, format!("unknown run `{run_id}`")));
         }
         Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": error.to_string() })),
-            )
-                .into_response();
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
         }
     };
 
-    let status = status_of(&state, &checkpoint);
+    let status = status_of(state, &checkpoint).to_string();
 
-    let workspace = workspace_of(&state, &run_id);
-    let insights = event_insights(&state, &run_id).await;
-    let records = load_event_records(&state, &run_id).await;
-    let context = context_breakdown(&state, &checkpoint, latest_input_tokens(&records));
+    let workspace = workspace_of(state, run_id);
+    let insights = event_insights(state, run_id).await;
+    let records = load_event_records(state, run_id).await;
+    let context = context_breakdown(state, &checkpoint, latest_input_tokens(&records));
     let mut turns = turns_of(&checkpoint);
     merge_insights(&mut turns, &insights);
-    Json(serde_json::json!({
+    Ok(serde_json::json!({
         "run_id": run_id,
         "title": title_of(&checkpoint),
         "status": status,
@@ -1162,5 +1183,4 @@ pub(crate) async fn history(
         "context": context,
         "error": insights.error,
     }))
-    .into_response()
 }
