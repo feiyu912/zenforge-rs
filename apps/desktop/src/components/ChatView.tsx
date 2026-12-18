@@ -110,6 +110,7 @@ interface Props {
 
 const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const SANDBOX_MODES: SandboxMode[] = ['default', 'read-only', 'workspace-write', 'full-access'];
+const WEB_STEP_NAMES = new Set(['web_search', 'web_fetch', 'web_batch_fetch', 'web_find']);
 
 const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
 
@@ -1371,6 +1372,152 @@ function HistoryStepCard({
   );
 }
 
+/** A run of consecutive web-search/fetch steps collapsed into one card. */
+type StepTile<S> =
+  | { kind: 'step'; step: S }
+  | { kind: 'web-group'; steps: S[] };
+
+function isWebStepName(name: string): boolean {
+  const normalized = name.toLowerCase().replace(/^[a-z0-9_-]+\./, '');
+  return WEB_STEP_NAMES.has(normalized);
+}
+
+function groupStepTiles<S extends { name: string }>(steps: S[]): StepTile<S>[] {
+  const tiles: StepTile<S>[] = [];
+  let group: S[] = [];
+  const flush = () => {
+    if (group.length > 0) {
+      tiles.push({ kind: 'web-group', steps: group });
+      group = [];
+    }
+  };
+  for (const step of steps) {
+    if (isWebStepName(step.name)) {
+      group.push(step);
+    } else {
+      flush();
+      tiles.push({ kind: 'step', step });
+    }
+  }
+  flush();
+  return tiles;
+}
+
+type WebStepStatus = 'running' | 'done' | 'error';
+
+interface WebStepView {
+  id: string;
+  name: string;
+  args: unknown;
+  output?: string | null;
+  status: WebStepStatus;
+}
+
+/** Short human-readable hint for a web step: the query, or the target domain. */
+function webStepPreview(step: { name: string; args: unknown }): string {
+  const parsed = parseArgs(step.args);
+  const query = parsed
+    ? asText(parsed.query ?? parsed.q ?? parsed.pattern ?? parsed.text).trim()
+    : asText(step.args).trim();
+  if (query) return query;
+  const target = parsed ? asText(parsed.url ?? parsed.uri ?? parsed.href).trim() : '';
+  if (target) {
+    try {
+      return new URL(target).hostname;
+    } catch {
+      return target;
+    }
+  }
+  return '';
+}
+
+/** Query/domain preview snippets, deduplicated in order and capped. */
+function webGroupPreviews(steps: WebStepView[]): string[] {
+  const seen = new Set<string>();
+  const previews: string[] = [];
+  for (const step of steps) {
+    const raw = webStepPreview(step);
+    const key = raw.toLowerCase();
+    if (!raw || seen.has(key)) continue;
+    seen.add(key);
+    previews.push(raw);
+    if (previews.length >= 3) break;
+  }
+  return previews;
+}
+
+function WebStepGroupCard({
+  steps,
+  onInspectAgent,
+  onInspectDesktop,
+  onOpenPreview,
+}: {
+  steps: WebStepView[];
+  onInspectAgent?: (info: InspectAgentInfo) => void;
+  onInspectDesktop?: () => void;
+  onOpenPreview?: (url: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const running = steps.some((s) => s.status === 'running');
+  const failed = steps.filter((s) => s.status === 'error').length;
+  const succeeded = steps.length - failed;
+  const allFailed = !running && steps.length > 0 && succeeded === 0;
+  const previews = webGroupPreviews(steps);
+  const previewText = previews.map((p) => truncate(p, 36)).join(' · ');
+
+  return (
+    <div className={`zf-web-group${running ? ' is-running' : ''}`}>
+      <button
+        type="button"
+        className="zf-web-group-head"
+        onClick={() => setOpen((v) => !v)}
+        title={
+          previewText
+            ? `${previewText}\nClick to ${open ? 'collapse' : 'expand'} web steps`
+            : `Click to ${open ? 'collapse' : 'expand'} web steps`
+        }
+        aria-expanded={open}
+      >
+        <span className="zf-web-group-glyph" aria-hidden="true">
+          {running ? <Loader2 size={13} style={spinStyle} /> : <Globe size={13} />}
+        </span>
+        <span className="zf-web-group-label">
+          {running ? `Searching the web${steps.length > 1 ? ` (${steps.length} steps)` : ''}` : 'Searched the web'}
+          {running && <span className="zf-web-group-ellipsis" aria-hidden="true" />}
+        </span>
+        {!running && previewText && <span className="zf-web-group-preview">· {previewText}</span>}
+        {!running && allFailed && <span className="zf-web-group-note is-failed">{failed} failed</span>}
+        {!running && !allFailed && steps.length > 1 && (
+          <span className="zf-web-group-count">· {succeeded} steps</span>
+        )}
+        {running && steps.length > 1 && <span className="zf-web-group-count">· {steps.length}</span>}
+        <span className="zf-web-group-chevron" aria-hidden="true">
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        </span>
+      </button>
+      {open && (
+        <div className="zf-web-group-list">
+          {steps.map((step) => (
+            <HistoryStepCard
+              key={step.id}
+              step={{
+                id: step.id,
+                name: step.name,
+                args: step.args,
+                output: step.output ?? '',
+                is_error: step.status === 'error',
+              }}
+              onInspectAgent={onInspectAgent}
+              onInspectDesktop={onInspectDesktop}
+              onOpenPreview={onOpenPreview}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StreamingBody({
   liveState,
   onInspectAgent,
@@ -1384,20 +1531,41 @@ function StreamingBody({
 }) {
   const liveText = liveState.streamingText;
   const livePreviewUrls = useMemo(() => extractLocalPreviewUrls(liveText), [liveText]);
+  const tiles = groupStepTiles(liveState.workItems);
   return (
     <>
       {liveState.thinking && <ThinkingBlock text={liveState.thinking} active={liveState.isThinking} />}
       {liveState.workItems.length > 0 && (
         <div className="zf-work">
-          {liveState.workItems.map((item) => (
-            <ToolCard
-              key={item.id}
-              item={item}
-              onInspectAgent={onInspectAgent}
-              onInspectDesktop={onInspectDesktop}
-              onOpenPreview={onOpenPreview}
-            />
-          ))}
+          {tiles.map((tile) => {
+            if (tile.kind === 'web-group') {
+              const views: WebStepView[] = tile.steps.map((item) => ({
+                id: item.id,
+                name: item.name,
+                args: item.args,
+                output: item.output,
+                status: item.status,
+              }));
+              return (
+                <WebStepGroupCard
+                  key={`web-${tile.steps[0]?.id ?? 'group'}`}
+                  steps={views}
+                  onInspectAgent={onInspectAgent}
+                  onInspectDesktop={onInspectDesktop}
+                  onOpenPreview={onOpenPreview}
+                />
+              );
+            }
+            return (
+              <ToolCard
+                key={tile.step.id}
+                item={tile.step}
+                onInspectAgent={onInspectAgent}
+                onInspectDesktop={onInspectDesktop}
+                onOpenPreview={onOpenPreview}
+              />
+            );
+          })}
         </div>
       )}
       {liveText && <Markdown content={liveText} />}
@@ -1430,6 +1598,7 @@ function HistoryTurnBlock({
   onOpenPreview?: (url: string) => void;
 }) {
   const steps = turn.steps ?? [];
+  const tiles = useMemo(() => groupStepTiles(steps), [steps]);
   const answerPreviewUrls = useMemo(() => extractLocalPreviewUrls(turn.answer ?? ''), [turn.answer]);
   const hasLive =
     streaming &&
@@ -1454,15 +1623,36 @@ function HistoryTurnBlock({
         )}
         {steps.length > 0 && (
           <div className="zf-work">
-            {steps.map((step) => (
-              <HistoryStepCard
-                key={step.id || `${step.name}-${step.output ?? ''}`}
-                step={step}
-                onInspectAgent={onInspectAgent}
-                onInspectDesktop={onInspectDesktop}
-                onOpenPreview={onOpenPreview}
-              />
-            ))}
+            {tiles.map((tile) => {
+              if (tile.kind === 'web-group') {
+                const views: WebStepView[] = tile.steps.map((step, idx) => ({
+                  id: step.id || `${step.name}-${idx}`,
+                  name: step.name,
+                  args: step.args,
+                  output: step.output,
+                  status: step.is_error ? 'error' : 'done',
+                }));
+                return (
+                  <WebStepGroupCard
+                    key={`web-${views[0]?.id ?? 'group'}`}
+                    steps={views}
+                    onInspectAgent={onInspectAgent}
+                    onInspectDesktop={onInspectDesktop}
+                    onOpenPreview={onOpenPreview}
+                  />
+                );
+              }
+              const step = tile.step;
+              return (
+                <HistoryStepCard
+                  key={step.id || `${step.name}-${step.output ?? ''}`}
+                  step={step}
+                  onInspectAgent={onInspectAgent}
+                  onInspectDesktop={onInspectDesktop}
+                  onOpenPreview={onOpenPreview}
+                />
+              );
+            })}
           </div>
         )}
         {hasLive && (
@@ -1649,6 +1839,7 @@ function LegacyTranscript({
   const liveText = liveState.streamingText;
   const liveThinking = liveState.thinking;
   const liveWork = liveState.workItems;
+  const liveTiles = useMemo(() => groupStepTiles(liveWork), [liveWork]);
 
   const showLiveAssistant =
     Boolean(liveThinking) ||
@@ -1697,15 +1888,35 @@ function LegacyTranscript({
               {streaming && <ThinkingBlock text={liveThinking} active={liveState.isThinking} />}
               {streaming && liveWork.length > 0 && (
                 <div className="zf-work">
-                  {liveWork.map((item) => (
-                    <ToolCard
-                      key={item.id}
-                      item={item}
-                      onInspectAgent={onInspectAgent}
-                      onInspectDesktop={onInspectDesktop}
-                      onOpenPreview={onOpenPreview}
-                    />
-                  ))}
+                  {liveTiles.map((tile) => {
+                    if (tile.kind === 'web-group') {
+                      const views: WebStepView[] = tile.steps.map((item) => ({
+                        id: item.id,
+                        name: item.name,
+                        args: item.args,
+                        output: item.output,
+                        status: item.status,
+                      }));
+                      return (
+                        <WebStepGroupCard
+                          key={`web-${views[0]?.id ?? 'group'}`}
+                          steps={views}
+                          onInspectAgent={onInspectAgent}
+                          onInspectDesktop={onInspectDesktop}
+                          onOpenPreview={onOpenPreview}
+                        />
+                      );
+                    }
+                    return (
+                      <ToolCard
+                        key={tile.step.id}
+                        item={tile.step}
+                        onInspectAgent={onInspectAgent}
+                        onInspectDesktop={onInspectDesktop}
+                        onOpenPreview={onOpenPreview}
+                      />
+                    );
+                  })}
                 </div>
               )}
               {(msg.content || extraText) && <Markdown content={(msg.content ?? '') + extraText} />}
@@ -1724,15 +1935,35 @@ function LegacyTranscript({
             {liveThinking && <ThinkingBlock text={liveThinking} active={liveState.isThinking} />}
             {liveWork.length > 0 && (
               <div className="zf-work">
-                {liveWork.map((item) => (
-                  <ToolCard
-                    key={item.id}
-                    item={item}
-                    onInspectAgent={onInspectAgent}
-                    onInspectDesktop={onInspectDesktop}
-                    onOpenPreview={onOpenPreview}
-                  />
-                ))}
+                {liveTiles.map((tile) => {
+                  if (tile.kind === 'web-group') {
+                    const views: WebStepView[] = tile.steps.map((item) => ({
+                      id: item.id,
+                      name: item.name,
+                      args: item.args,
+                      output: item.output,
+                      status: item.status,
+                    }));
+                    return (
+                      <WebStepGroupCard
+                        key={`web-${views[0]?.id ?? 'group'}`}
+                        steps={views}
+                        onInspectAgent={onInspectAgent}
+                        onInspectDesktop={onInspectDesktop}
+                        onOpenPreview={onOpenPreview}
+                      />
+                    );
+                  }
+                  return (
+                    <ToolCard
+                      key={tile.step.id}
+                      item={tile.step}
+                      onInspectAgent={onInspectAgent}
+                      onInspectDesktop={onInspectDesktop}
+                      onOpenPreview={onOpenPreview}
+                    />
+                  );
+                })}
               </div>
             )}
             {liveText && <Markdown content={liveText} />}
@@ -2136,18 +2367,10 @@ function PillComposer({
               onKeyDown={handleKeyDown}
             />
 
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                flexWrap: 'wrap',
-                paddingTop: 6,
-                borderTop: '1px solid var(--border-color)',
-              }}
-            >
-              <div ref={popRef} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <div style={{ position: 'relative' }}>
+            <div className="zf-composer-toolbar">
+              <div className="zf-composer-tools-left">
+              <div ref={popRef} style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                <div style={{ position: 'relative', minWidth: 0, maxWidth: 190 }}>
                 <button
                   type="button"
                   onClick={() => {
@@ -2165,10 +2388,23 @@ function PillComposer({
                     background: 'var(--surface-bg)',
                     fontSize: 12,
                     color: 'var(--text-secondary)',
+                    maxWidth: '100%',
+                    minWidth: 0,
+                    whiteSpace: 'nowrap',
                   }}
                   title="Model"
                 >
-                  <span style={{ fontWeight: 600 }}>{activeLabel}</span>
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {activeLabel}
+                  </span>
                   {activeProfileObj && (
                     <span
                       style={{
@@ -2176,12 +2412,13 @@ function PillComposer({
                         textTransform: 'uppercase',
                         letterSpacing: '0.03em',
                         color: 'var(--text-muted)',
+                        flexShrink: 0,
                       }}
                     >
                       {activeProfileObj.provider}
                     </span>
                   )}
-                  <ChevronDown size={12} />
+                  <ChevronDown size={12} style={{ flexShrink: 0 }} />
                 </button>
 
                 {modelOpen && (
@@ -2489,60 +2726,61 @@ function PillComposer({
                   </div>
                 )}
               </div>
+              </div>
 
-              <div style={{ flex: 1 }} />
-
-              <input
-                ref={fileRef}
-                type="file"
-                accept="image/*"
-                multiple
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  const files = Array.from(e.target.files ?? []);
-                  if (files.length > 0) onAddImages(files);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                className="zf-icon-btn"
-                onClick={() => fileRef.current?.click()}
-                title="Attach image"
-                aria-label="Attach image"
-              >
-                <Camera size={15} />
-              </button>
-
-              <VoiceButton
-                onPartial={(text) => {
-                  const clean = text.trim();
-                  if (!clean) return;
-                  onChange(clean);
-                }}
-                onFinal={(text) => {
-                  const clean = text.trim();
-                  if (!clean) return;
-                  onChange(clean);
-                }}
-              />
-
-              {isStreaming ? (
-                <button type="button" className="zf-send-btn" onClick={onStop} title="Stop" aria-label="Stop">
-                  <Square size={14} fill="currentColor" />
-                </button>
-              ) : (
+              <div className="zf-composer-tools-right">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    if (files.length > 0) onAddImages(files);
+                    e.target.value = '';
+                  }}
+                />
                 <button
                   type="button"
-                  className="zf-send-btn"
-                  onClick={onSubmit}
-                  disabled={!value.trim() && pendingImages.length === 0}
-                  title="Send"
-                  aria-label="Send"
+                  className="zf-icon-btn"
+                  onClick={() => fileRef.current?.click()}
+                  title="Attach image"
+                  aria-label="Attach image"
                 >
-                  <Send size={15} />
+                  <Camera size={15} />
                 </button>
-              )}
+
+                <VoiceButton
+                  onPartial={(text) => {
+                    const clean = text.trim();
+                    if (!clean) return;
+                    onChange(clean);
+                  }}
+                  onFinal={(text) => {
+                    const clean = text.trim();
+                    if (!clean) return;
+                    onChange(clean);
+                  }}
+                />
+
+                {isStreaming ? (
+                  <button type="button" className="zf-send-btn" onClick={onStop} title="Stop" aria-label="Stop">
+                    <Square size={14} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="zf-send-btn"
+                    onClick={onSubmit}
+                    disabled={!value.trim() && pendingImages.length === 0}
+                    title="Send"
+                    aria-label="Send"
+                  >
+                    <Send size={15} />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
