@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 /// Default upper bound on model/tool turns per run — generous enough for
 /// long-running `/goal`, multi-file coding, and desktop computer-use sessions
 /// while still stopping true infinite loops.
-pub const DEFAULT_MAX_STEPS: u32 = 500;
+pub const DEFAULT_MAX_STEPS: u32 = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
