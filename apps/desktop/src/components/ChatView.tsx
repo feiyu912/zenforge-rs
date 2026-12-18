@@ -2369,8 +2369,8 @@ function PillComposer({
 
             <div className="zf-composer-toolbar">
               <div className="zf-composer-tools-left">
-              <div ref={popRef} style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                <div style={{ position: 'relative', minWidth: 0, maxWidth: 190 }}>
+              <div ref={popRef} style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', minWidth: 0 }}>
+                <div style={{ position: 'relative', minWidth: 0, maxWidth: 185 }}>
                 <button
                   type="button"
                   onClick={() => {

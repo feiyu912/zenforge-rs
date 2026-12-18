@@ -876,21 +876,21 @@ a:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: nowrap;
   padding-top: 6px;
   border-top: 1px solid var(--border-color);
+  overflow: visible;
 }
 .zf-composer-tools-left {
   display: flex;
   align-items: center;
   gap: 6px;
+  row-gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.zf-composer-tools-left::-webkit-scrollbar {
-  display: none;
+  flex-wrap: wrap;
+  overflow: visible;
 }
 .zf-composer-tools-right {
   display: flex;
