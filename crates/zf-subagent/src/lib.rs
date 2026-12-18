@@ -29,7 +29,7 @@ mod types;
 pub mod worktree;
 
 pub use board::{BoardMessage, MessageBoard, MessageKind};
-pub use builtin::builtin_specs;
+pub use builtin::{builtin_specs, spec_for_role};
 pub use orchestrator::{SubagentOrchestrator, filter_tools};
 pub use task_tool::{TASK_TOOL_NAME, TaskTool};
 pub use team::{
