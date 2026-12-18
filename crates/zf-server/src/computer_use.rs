@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use zf_computer_use::{
     BackgroundAction, ComputerAction, ComputerConfig, ComputerConfigUpdate, ComputerError,
-    SessionId, default_runtime, is_sensitive_action,
+    DesktopRuntime, SessionId, default_runtime, is_sensitive_action,
 };
 use zf_core::{Result, ZfError};
 use zf_store::LocalArtifactStore;
@@ -425,10 +425,6 @@ fn guard(controller: &ComputerUseController) -> Result<()> {
 
 /// Location of the macOS system capture utility.
 const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
-/// Location of the macOS AppleScript runner used for input synthesis.
-const OSASCRIPT: &str = "/usr/bin/osascript";
-/// Location of the macOS `open` launcher used for `open_url` / `open_app`.
-const OPEN: &str = "/usr/bin/open";
 
 /// Failure message for a `screencapture` call that exited non-zero, with the
 /// macOS permission step needed to make it succeed.
@@ -441,6 +437,7 @@ fn screencapture_error(stderr: &str) -> String {
 
 /// Failure message for an `osascript` call that exited non-zero, adding the
 /// Accessibility guidance when the script was denied permission.
+#[cfg(test)]
 fn osascript_error(stderr: &str) -> String {
     let detail = stderr.trim();
     let lower = detail.to_ascii_lowercase();
@@ -532,8 +529,9 @@ impl Tool for DesktopScreenshotTool {
     }
 }
 
-/// Synthesizes one desktop input action (click, type, key, scroll) through a
-/// fixed macOS `osascript` System Events helper.
+/// Synthesizes one desktop input action (click, type, key, scroll) through the
+/// shared [`zf_computer_use::MacOsRuntime`] (native CoreGraphics pointer/scroll
+/// events and System Events keyboard synthesis).
 pub struct DesktopActionTool {
     controller: Arc<ComputerUseController>,
     vla: Option<Arc<VlaRuntime>>,
@@ -582,56 +580,122 @@ impl DesktopActionTool {
         .to_string()
     }
 
-    /// Executes `open_url` or `open_app` through macOS `/usr/bin/open`.
-    ///
-    /// `open` launches GUI apps outside the `shell` Seatbelt sandbox, so the
-    /// model can open a browser URL or focus an app without hitting the
-    /// sandbox block that affects `/usr/bin/open` inside `shell`.
-    async fn call_open_action(&self, action: &str, args: &Value) -> Result<String> {
-        if std::env::consts::OS != "macos" {
-            return Err(ZfError::Tool(format!(
-                "`{action}` requires macOS (host is {})",
-                std::env::consts::OS
-            )));
+    /// Validates the `action` type and `args` into one [`ComputerAction`] for
+    /// the shared desktop runtime. Successful calls return the normalized
+    /// action name alongside the action.
+    fn build_computer_action<'a>(
+        &self,
+        action: &'a str,
+        args: &Value,
+    ) -> Result<(&'a str, ComputerAction)> {
+        let x = || required_int(args, "x").and_then(int_to_i32("x"));
+        let y = || required_int(args, "y").and_then(int_to_i32("y"));
+        match action {
+            "click" => Ok((action, ComputerAction::Click { x: x()?, y: y()? })),
+            "double_click" => Ok((action, ComputerAction::DoubleClick { x: x()?, y: y()? })),
+            "right_click" => Ok((action, ComputerAction::RightClick { x: x()?, y: y()? })),
+            "move" => Ok((action, ComputerAction::Move { x: x()?, y: y()? })),
+            "scroll" => {
+                let dx = optional_int(args, "dx")?.unwrap_or(0);
+                let dy = optional_int(args, "dy")?.unwrap_or(0);
+                if dx == 0 && dy == 0 {
+                    return Err(ZfError::Tool(
+                        "`scroll` requires a non-zero `dx` or `dy`".into(),
+                    ));
+                }
+                let dx = int_to_i32("dx")(dx)?;
+                let dy = int_to_i32("dy")(dy)?;
+                Ok((action, ComputerAction::Scroll { dx, dy }))
+            }
+            "type" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ZfError::Tool("`type` requires non-empty string field `text`".into())
+                    })?;
+                Ok((
+                    action,
+                    ComputerAction::TypeText {
+                        text: text.to_string(),
+                    },
+                ))
+            }
+            "key" => {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ZfError::Tool("`key` requires non-empty string field `key`".into())
+                    })?;
+                Ok((
+                    action,
+                    ComputerAction::KeyCombo {
+                        keys: vec![key.to_string()],
+                    },
+                ))
+            }
+            "open_url" => {
+                let url = args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ZfError::Tool("`open_url` requires non-empty string field `url`".into())
+                    })?;
+                zf_computer_use::validate_open_url(url)
+                    .map_err(|error| ZfError::Tool(error.to_string()))?;
+                Ok((
+                    action,
+                    ComputerAction::OpenUrl {
+                        url: url.to_string(),
+                    },
+                ))
+            }
+            "open_app" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ZfError::Tool("`open_app` requires non-empty string field `app`".into())
+                    })?;
+                zf_computer_use::validate_open_app(app)
+                    .map_err(|error| ZfError::Tool(error.to_string()))?;
+                Ok((
+                    action,
+                    ComputerAction::OpenApp {
+                        app: app.to_string(),
+                    },
+                ))
+            }
+            other => Err(ZfError::Tool(format!(
+                "unsupported desktop action `{other}` (expected click|double_click|right_click|\
+                 move|type|key|scroll|open_url|open_app)"
+            ))),
         }
-        let mut command = tokio::process::Command::new(OPEN);
-        if action == "open_url" {
-            let url = args
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ZfError::Tool("`open_url` requires non-empty string field `url`".into())
-                })?;
-            zf_computer_use::validate_open_url(url)
-                .map_err(|error| ZfError::Tool(error.to_string()))?;
-            command.arg(url);
-        } else {
-            let app = args
-                .get("app")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ZfError::Tool("`open_app` requires non-empty string field `app`".into())
-                })?;
-            zf_computer_use::validate_open_app(app)
-                .map_err(|error| ZfError::Tool(error.to_string()))?;
-            command.arg("-a").arg(app);
-        }
-        let output = command
-            .output()
+    }
+
+    /// Executes one validated action through the shared desktop runtime.
+    async fn execute_computer_action(
+        &self,
+        action: &str,
+        computer_action: &ComputerAction,
+    ) -> Result<String> {
+        let runtime = zf_computer_use::MacOsRuntime::new();
+        let receipt = runtime
+            .execute(computer_action)
             .await
-            .map_err(|error| ZfError::Tool(format!("failed to run open: {error}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ZfError::Tool(format!("open failed: {}", stderr.trim())));
-        }
+            .map_err(|error| ZfError::Tool(error.to_string()))?;
         Ok(json!({
             "ok": true,
             "action": action,
-            "platform": std::env::consts::OS,
+            "elapsed_ms": receipt.elapsed_ms,
         })
         .to_string())
     }
@@ -644,7 +708,8 @@ impl Tool for DesktopActionTool {
     }
 
     fn description(&self) -> &str {
-        "Send one desktop action: click, type, key, scroll, open_url, or open_app. \
+        "Send one desktop action: click, double_click, right_click, move, type, key, scroll, \
+         open_url, or open_app. Key combos use `+` (e.g. `cmd+l`, `cmd+shift+t`). \
          Use `open_url` or `open_app` to launch/focus a browser or desktop app instead of \
          `shell`, because `shell` is sandboxed."
     }
@@ -655,13 +720,23 @@ impl Tool for DesktopActionTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["click", "type", "key", "scroll", "open_url", "open_app"],
+                    "enum": [
+                        "click",
+                        "double_click",
+                        "right_click",
+                        "move",
+                        "type",
+                        "key",
+                        "scroll",
+                        "open_url",
+                        "open_app"
+                    ],
                     "description": "Input action to perform"
                 },
-                "x": { "type": "integer", "description": "Screen X coordinate (click)" },
-                "y": { "type": "integer", "description": "Screen Y coordinate (click)" },
+                "x": { "type": "integer", "description": "Screen X coordinate (click/double_click/right_click/move)" },
+                "y": { "type": "integer", "description": "Screen Y coordinate (click/double_click/right_click/move)" },
                 "text": { "type": "string", "description": "Text to type (type)" },
-                "key": { "type": "string", "description": "Key name or character to press (key)" },
+                "key": { "type": "string", "description": "Key name, character or `+`-delimited combo to press (key), e.g. `return`, `escape`, `cmd+l`, `cmd+shift+t`" },
                 "dx": { "type": "integer", "description": "Horizontal scroll delta (scroll)" },
                 "dy": { "type": "integer", "description": "Vertical scroll delta (scroll)" },
                 "url": { "type": "string", "description": "http:// or https:// URL to open in the default browser (open_url)" },
@@ -683,6 +758,11 @@ impl Tool for DesktopActionTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ZfError::Tool("missing string field `action`".into()))?;
+        if !self.controller.is_enabled() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is disabled; start the server with --computer-use".into(),
+            ));
+        }
         let confirmed = args
             .get("confirmed")
             .and_then(Value::as_bool)
@@ -714,113 +794,17 @@ impl Tool for DesktopActionTool {
             )));
         }
 
+        // Validate the action arguments before the dry-run shortcut so a
+        // malformed request is rejected the same way in both modes.
+        let (normalized, computer_action) = self.build_computer_action(action, &args)?;
+
         // Dry-run mode previews the action without touching the OS.
         if self.dry_run() {
-            return Ok(self.preview(action, &args));
+            return Ok(self.preview(normalized, &args));
         }
 
-        // `open_url` / `open_app` launch macOS apps through `/usr/bin/open`
-        // instead of AppleScript, so they run without Accessibility permission
-        // and are unaffected by the `shell` Seatbelt sandbox.
-        if action == "open_url" || action == "open_app" {
-            return self.call_open_action(action, &args).await;
-        }
-
-        // User-supplied text and key names are passed as argv items and read
-        // through `item 2 of argv`, never interpolated into the AppleScript,
-        // so a crafted value cannot break out of the script.
-        let (script, payload): (String, Option<String>) = match action {
-            "click" => {
-                let x = required_int(&args, "x")?;
-                let y = required_int(&args, "y")?;
-                (
-                    format!("tell application \"System Events\" to click at {{{x}, {y}}}"),
-                    None,
-                )
-            }
-            "type" => {
-                let text = args
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ZfError::Tool("`type` requires non-empty string field `text`".into())
-                    })?;
-                (
-                    "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv)\n  return \"ok\"\nend run".to_string(),
-                    Some(text.to_string()),
-                )
-            }
-            "key" => {
-                let key = args
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ZfError::Tool("`key` requires non-empty string field `key`".into())
-                    })?;
-                match key_code(key)? {
-                    Some(code) => (
-                        format!("tell application \"System Events\" to key code {code}"),
-                        None,
-                    ),
-                    None => (
-                        "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv)\n  return \"ok\"\nend run".to_string(),
-                        Some(key.to_string()),
-                    ),
-                }
-            }
-            "scroll" => {
-                let dx = optional_int(&args, "dx")?.unwrap_or(0);
-                let dy = optional_int(&args, "dy")?.unwrap_or(0);
-                if dx == 0 && dy == 0 {
-                    return Err(ZfError::Tool(
-                        "`scroll` requires a non-zero `dx` or `dy`".into(),
-                    ));
-                }
-                let (vertical, amount) = if dy != 0 {
-                    ("vertical", dy.signum())
-                } else {
-                    ("horizontal", dx.signum())
-                };
-                (
-                    format!(
-                        "tell application \"System Events\" to scroll {amount} {vertical} units"
-                    ),
-                    None,
-                )
-            }
-            other => {
-                return Err(ZfError::Tool(format!(
-                    "unsupported desktop action `{other}` \
-                     (expected click|type|key|scroll|open_url|open_app)"
-                )));
-            }
-        };
-
-        let mut command = tokio::process::Command::new(OSASCRIPT);
-        command.arg("-e").arg(&script);
-        if let Some(payload) = &payload {
-            // `osascript -e <script> <arg>` exposes the argument as `item 1 of argv`.
-            command.arg("--");
-            command.arg(payload);
-        }
-        let output = command
-            .output()
+        self.execute_computer_action(normalized, &computer_action)
             .await
-            .map_err(|error| ZfError::Tool(format!("failed to run osascript: {error}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ZfError::Tool(osascript_error(&stderr)));
-        }
-
-        Ok(json!({
-            "ok": true,
-            "action": action,
-            "platform": std::env::consts::OS,
-        })
-        .to_string())
     }
 }
 
@@ -1193,33 +1177,13 @@ fn optional_int(args: &Value, field: &str) -> Result<Option<i64>> {
     }
 }
 
-/// Key names accepted by the `key` action, mapped to macOS virtual key codes.
-const NAMED_KEYS: &[(&str, i32)] = &[
-    ("return", 36),
-    ("enter", 36),
-    ("tab", 48),
-    ("space", 49),
-    ("delete", 51),
-    ("escape", 53),
-    ("left", 123),
-    ("right", 124),
-    ("down", 125),
-    ("up", 126),
-];
-
-/// Virtual key code for a validated `key`; `None` for single characters, which
-/// the caller passes as `keystroke` text instead. Rejects anything else.
-fn key_code(key: &str) -> Result<Option<i32>> {
-    if let Some((_, code)) = NAMED_KEYS.iter().find(|(name, _)| *name == key) {
-        return Ok(Some(*code));
+/// Narrows a validated JSON integer to the `i32` coordinates/deltas used by
+/// [`ComputerAction`].
+fn int_to_i32(field: &'static str) -> impl Fn(i64) -> Result<i32> {
+    move |value| {
+        i32::try_from(value)
+            .map_err(|_| ZfError::Tool(format!("field `{field}` is out of range for i32")))
     }
-    if key.chars().count() == 1 {
-        return Ok(None);
-    }
-    Err(ZfError::Tool(format!(
-        "unsupported key `{key}` (expected a single character or one of: return, enter, tab, space, \
-         delete, escape, left, right, down, up)"
-    )))
 }
 
 #[cfg(test)]
@@ -1293,14 +1257,20 @@ mod tests {
 
     #[tokio::test]
     async fn action_tool_rejects_invalid_action_and_arguments() {
-        let (_dir, _store, controller) = tool_env();
-        let tool = DesktopActionTool::new(controller);
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let legacy = Arc::clone(&state.computer_use);
+        let tool = DesktopActionTool::new(legacy).with_vla(Arc::clone(&vla));
 
         for args in [
             json!({}),
             json!({ "action": "bogus" }),
             json!({ "action": "click", "x": 1 }),
             json!({ "action": "click", "x": "1", "y": 2 }),
+            json!({ "action": "double_click", "x": 1 }),
+            json!({ "action": "right_click", "y": 2 }),
+            json!({ "action": "move", "x": 1 }),
             json!({ "action": "type" }),
             json!({ "action": "type", "text": "" }),
             json!({ "action": "key" }),
@@ -1312,6 +1282,67 @@ mod tests {
                 tool.call(args.clone()).await.is_err(),
                 "expected rejection for {args}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn action_tool_previews_key_combo_combos_in_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let legacy = Arc::clone(&state.computer_use);
+        let tool = DesktopActionTool::new(legacy).with_vla(Arc::clone(&vla));
+
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = tool
+            .call(json!({ "action": "key", "key": "cmd+l" }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["planned_action"], json!("key"));
+        assert_eq!(preview["executed"], json!(false));
+        assert_eq!(preview["target"]["key"], json!("cmd+l"));
+
+        // The sensitive-action guard recognizes `cmd+backspace` and requires
+        // explicit confirmation before previewing.
+        let error = tool
+            .call(json!({ "action": "key", "key": "cmd+backspace" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("confirmation"), "{error}");
+
+        // Validation still runs before the dry-run preview.
+        assert!(
+            tool.call(json!({ "action": "click", "x": 1 }))
+                .await
+                .is_err()
+        );
+
+        // All declared actions round-trip through the action builder.
+        for args in [
+            json!({ "action": "click", "x": 5, "y": 6 }),
+            json!({ "action": "double_click", "x": 5, "y": 6 }),
+            json!({ "action": "right_click", "x": 5, "y": 6 }),
+            json!({ "action": "move", "x": 5, "y": 6 }),
+            json!({ "action": "type", "text": "hello" }),
+            json!({ "action": "key", "key": "return" }),
+            json!({ "action": "key", "key": "cmd+shift+t" }),
+            json!({ "action": "scroll", "dx": 0, "dy": 3 }),
+            json!({ "action": "open_url", "url": "https://example.com" }),
+            json!({ "action": "open_app", "app": "Safari" }),
+        ] {
+            let output = tool.call(args.clone()).await.unwrap();
+            let preview: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(preview["dry_run"], json!(true), "{args}");
+            assert_eq!(preview["executed"], json!(false), "{args}");
         }
     }
 
@@ -1726,7 +1757,17 @@ mod tests {
 
         let schema = tool.parameters_schema();
         let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        for action in ["click", "type", "key", "scroll", "open_url", "open_app"] {
+        for action in [
+            "click",
+            "double_click",
+            "right_click",
+            "move",
+            "type",
+            "key",
+            "scroll",
+            "open_url",
+            "open_app",
+        ] {
             assert!(
                 actions.iter().any(|value| value == action),
                 "missing action `{action}` in {schema}"
@@ -1734,6 +1775,13 @@ mod tests {
         }
         assert!(schema["properties"]["url"]["type"] == json!("string"));
         assert!(schema["properties"]["app"]["type"] == json!("string"));
+        assert!(
+            schema["properties"]["key"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("cmd+l"),
+            "{schema}"
+        );
 
         let description = tool.description();
         assert!(description.contains("open_url"), "{description}");

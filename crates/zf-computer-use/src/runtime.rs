@@ -646,32 +646,45 @@ fn modifier_clause(name: &str) -> Option<&'static str> {
 
 /// Parses a key combo into the script target key or key code plus any leading
 /// modifier keys (`cmd`, `ctrl`, `alt`, `shift` and aliases).
+///
+/// Any element containing `+` (and longer than a lone `"+"`) is expanded by
+/// splitting on `+`, so `["cmd+l"]` and `["cmd+shift+t"]` behave the same as
+/// `["cmd", "l"]` and `["cmd", "shift", "t"]`. A lone `"+"` stays a literal
+/// key.
 fn format_key_combo_script(keys: &[String]) -> Result<KeyComboScript> {
     let mut modifiers: Vec<&'static str> = Vec::new();
-    let mut target: Option<&str> = None;
+    let mut target: Option<String> = None;
     for key in keys {
         let trimmed = key.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(clause) = modifier_clause(trimmed) {
-            if target.is_none() && !modifiers.contains(&clause) {
-                modifiers.push(clause);
+        let parts: Vec<&str> = if trimmed.len() > 1 && trimmed.contains('+') {
+            trimmed.split('+').collect()
+        } else {
+            vec![trimmed]
+        };
+        for part in parts {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
             }
-            continue;
+            if let Some(clause) = modifier_clause(part) {
+                if target.is_none() && !modifiers.contains(&clause) {
+                    modifiers.push(clause);
+                }
+                continue;
+            }
+            target = Some(part.to_string());
         }
-        target = Some(trimmed);
     }
     let key = target.ok_or_else(|| {
         ComputerError::InvalidInput("`key_combo` requires at least one key".into())
     })?;
-    if let Some(code) = named_key_code(key) {
+    if let Some(code) = named_key_code(&key) {
         Ok(KeyComboScript::KeyCode { code, modifiers })
     } else if key.chars().count() == 1 {
-        Ok(KeyComboScript::Keystroke {
-            key: key.to_string(),
-            modifiers,
-        })
+        Ok(KeyComboScript::Keystroke { key, modifiers })
     } else {
         Err(ComputerError::InvalidInput(format!(
             "unsupported key `{key}`"
@@ -1312,6 +1325,53 @@ mod tests {
         assert_eq!(
             apple_keystroke_script(&[]),
             "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv)\n  return \"ok\"\nend run"
+        );
+    }
+
+    #[test]
+    fn key_combo_expands_plus_delimited_combos() {
+        let script = format_key_combo_script(&keys(&["cmd+l"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "l".into(),
+                modifiers: vec!["command down"],
+            }
+        );
+        assert_eq!(
+            apple_keystroke_script(&["command down"]),
+            "on run argv\n  tell application \"System Events\" to keystroke (item 1 of argv) using {command down}\n  return \"ok\"\nend run"
+        );
+
+        let script = format_key_combo_script(&keys(&["cmd+shift+return"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::KeyCode {
+                code: 36,
+                modifiers: vec!["command down", "shift down"],
+            }
+        );
+        assert_eq!(
+            apple_key_code_script(36, &["command down", "shift down"]),
+            "tell application \"System Events\" to key code 36 using {command down, shift down}"
+        );
+
+        // Mixed forms and a lone literal `+` still parse.
+        let script = format_key_combo_script(&keys(&["cmd+shift", "t"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "t".into(),
+                modifiers: vec!["command down", "shift down"],
+            }
+        );
+        let script = format_key_combo_script(&keys(&["cmd", "+"])).unwrap();
+        assert_eq!(
+            script,
+            KeyComboScript::Keystroke {
+                key: "+".into(),
+                modifiers: vec!["command down"],
+            }
         );
     }
 
