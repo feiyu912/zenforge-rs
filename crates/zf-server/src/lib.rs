@@ -118,19 +118,87 @@ pub fn child_spawned_hook(
     let session_meta = session_meta.clone();
     let workspace = workspace.map(str::to_string);
     Arc::new(move |child_run_id, role, kind| {
-        let parent = active_parent_run_id().unwrap_or_default();
-        session_meta.bind_child(
+        record_child_spawned(
+            &session_meta,
+            workspace.as_deref(),
             child_run_id,
-            sessions::ChildMeta {
-                parent_run_id: parent,
-                role: role.to_string(),
-                kind: kind.to_string(),
-            },
+            role,
+            kind,
         );
-        if let Some(workspace) = workspace.as_deref() {
-            session_meta.bind(child_run_id, workspace);
-        }
     })
+}
+
+/// Builds the `SubagentOrchestrator` child-spawned and child-finished hooks
+/// backed by the shared `runs` status table [`AppState`] reads: a spawned
+/// child is recorded as [`RunStatus::Running`] while it drives and moved to
+/// [`RunStatus::Completed`] / [`RunStatus::Failed`] when it returns, so
+/// `GET /runs/{parent}/subagents` reports a live child as `running` instead of
+/// mistaking its non-terminal checkpoint for an `interrupted` zombie.
+pub fn child_status_hooks(
+    session_meta: &sessions::SessionMetaStore,
+    workspace: Option<&str>,
+    runs: &RunStatusTable,
+) -> (
+    zf_subagent::ChildSpawnedHook,
+    zf_subagent::ChildFinishedHook,
+) {
+    let session_meta = session_meta.clone();
+    let workspace = workspace.map(str::to_string);
+    let spawn_runs = Arc::clone(runs);
+    let spawned: zf_subagent::ChildSpawnedHook = Arc::new(move |child_run_id, role, kind| {
+        record_child_spawned(
+            &session_meta,
+            workspace.as_deref(),
+            child_run_id,
+            role,
+            kind,
+        );
+        set_table_status(&spawn_runs, child_run_id, RunStatus::Running);
+    });
+    let finish_runs = Arc::clone(runs);
+    let finished: zf_subagent::ChildFinishedHook = Arc::new(move |child_run_id, succeeded| {
+        let status = if succeeded {
+            RunStatus::Completed {
+                content: String::new(),
+            }
+        } else {
+            RunStatus::Failed {
+                error: String::new(),
+            }
+        };
+        set_table_status(&finish_runs, child_run_id, status);
+    });
+    (spawned, finished)
+}
+
+/// Persists the parent/workspace linkage of a freshly spawned child run.
+fn record_child_spawned(
+    session_meta: &sessions::SessionMetaStore,
+    workspace: Option<&str>,
+    child_run_id: &str,
+    role: &str,
+    kind: &str,
+) {
+    let parent = active_parent_run_id().unwrap_or_default();
+    session_meta.bind_child(
+        child_run_id,
+        sessions::ChildMeta {
+            parent_run_id: parent,
+            role: role.to_string(),
+            kind: kind.to_string(),
+        },
+    );
+    if let Some(workspace) = workspace {
+        session_meta.bind(child_run_id, workspace);
+    }
+}
+
+/// Records `status` for `run_id` in a shared run-status table.
+pub(crate) fn set_table_status(table: &RunStatusTable, run_id: &str, status: RunStatus) {
+    table
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(run_id.to_string(), status);
 }
 
 /// Lifecycle state of a run as tracked by this server process.
@@ -143,6 +211,10 @@ pub enum RunStatus {
     Completed { content: String },
     Failed { error: String },
 }
+
+/// Shared in-memory table of run statuses held by [`AppState`] and the child
+/// subagent hooks.
+pub type RunStatusTable = Arc<Mutex<HashMap<String, RunStatus>>>;
 
 impl RunStatus {
     /// Wire name used in status responses.
@@ -220,7 +292,7 @@ pub struct AppState {
     /// `GET /` and `GET /assets/{*path}` are served from it instead of the
     /// embedded console.
     pub ui_dir: Option<PathBuf>,
-    runs: Arc<Mutex<HashMap<String, RunStatus>>>,
+    runs: RunStatusTable,
 }
 
 impl AppState {
@@ -395,6 +467,19 @@ impl AppState {
     pub fn with_optional_ui_dir(mut self, ui_dir: Option<PathBuf>) -> Self {
         self.ui_dir = ui_dir;
         self
+    }
+
+    /// Shares an existing run-status table: the child subagent hooks record
+    /// their child runs here so `GET /runs/{id}/subagents` sees a live child
+    /// as `running` instead of `interrupted`.
+    pub fn with_runs(mut self, runs: RunStatusTable) -> Self {
+        self.runs = runs;
+        self
+    }
+
+    /// The shared in-memory run-status table, for wiring child hooks.
+    pub fn run_status_table(&self) -> RunStatusTable {
+        Arc::clone(&self.runs)
     }
 
     /// Returns the tracked status of `run_id`, if this process started it.

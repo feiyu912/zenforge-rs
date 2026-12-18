@@ -494,12 +494,16 @@ fn install_task_tool(
     checkpoints: Arc<dyn CheckpointStore>,
     config: Config,
     child_hook: Option<zf_subagent::ChildSpawnedHook>,
+    child_finished_hook: Option<zf_subagent::ChildFinishedHook>,
 ) -> std::io::Result<ToolRegistry> {
     let base = Arc::new(tools);
     let mut orchestrator =
         SubagentOrchestrator::new(model, event_log, checkpoints, Arc::clone(&base), config);
     if let Some(hook) = child_hook {
         orchestrator = orchestrator.with_child_spawned_hook(hook);
+    }
+    if let Some(hook) = child_finished_hook {
+        orchestrator = orchestrator.with_child_finished_hook(hook);
     }
     let orchestrator = Arc::new(orchestrator);
     let team_tool = TeamRunTool::new(Arc::clone(&orchestrator));
@@ -680,17 +684,18 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     };
 
     // Subagents get the registry without `task`, so delegation cannot recurse.
+    let runs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     if args.subagents {
+        let (spawned, finished) =
+            zf_server::child_status_hooks(&session_meta, Some(&workspace.to_string_lossy()), &runs);
         tools = install_task_tool(
             tools,
             Arc::clone(&model),
             event_log.clone(),
             checkpoints.clone(),
             config.clone(),
-            Some(zf_server::child_spawned_hook(
-                &session_meta,
-                Some(&workspace.to_string_lossy()),
-            )),
+            Some(spawned),
+            Some(finished),
         )?;
     }
 
@@ -789,7 +794,8 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_devices(devices)
     .with_auth(args.require_auth)
     .with_checkpoints(checkpoints)
-    .with_optional_ui_dir(args.ui_dir.clone()))
+    .with_optional_ui_dir(args.ui_dir.clone())
+    .with_runs(runs))
 }
 
 #[cfg(test)]
@@ -1020,6 +1026,7 @@ done
                 max_steps: 2,
                 workspace_root: dir.path().to_path_buf(),
             },
+            None,
             None,
         )
         .unwrap();

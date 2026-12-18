@@ -193,6 +193,69 @@ function AgentTranscript({ history }: { history: HistoryEvent }) {
 /** `Agents` tab: lists persistent subagents of the active conversation and
  * lets the user read a selected subagent's full transcript and continue it
  * with a direct follow-up message. */
+
+/** Lowercased, whitespace-collapsed text used to compare an inspected card
+ * against the server's persisted subagent rows. */
+function normalizeAgentText(text?: string | null): string {
+  return (text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/** Minimum leading characters that must agree between a card's prompt/title
+ * and a persisted child's title to treat them as the same task. */
+const AGENT_MATCH_PREFIX = 20;
+
+function agentTextMatches(cardText: string | undefined, title: string): boolean {
+  const a = normalizeAgentText(cardText);
+  if (!a || !title) return false;
+  if (a === title) return true;
+  const shared = Math.min(a.length, title.length);
+  if (shared < AGENT_MATCH_PREFIX) return false;
+  const prefixLength = Math.min(AGENT_MATCH_PREFIX, shared);
+  return a.slice(0, prefixLength) === title.slice(0, prefixLength);
+}
+
+/** Finds the persisted child run an inline card looks at: same `role`
+ * (case-insensitive) and a matching prompt/title prefix. When the card has no
+ * prompt text of its own, falls back to a running (else the most recently
+ * updated) child with the same role. */
+function matchInspectedAgent(
+  inspected: InspectedAgent,
+  subagents: SubagentRunSummary[],
+): SubagentRunSummary | null {
+  const role = normalizeAgentText(inspected.role);
+  const candidates = subagents.filter((s) => normalizeAgentText(s.role) === role);
+  if (candidates.length === 0) return null;
+  const prompt = normalizeAgentText(inspected.prompt);
+  const title = normalizeAgentText(inspected.title);
+  const hasPromptText = prompt.length > 0 && prompt !== role;
+  const hasTitleText = title.length > 0 && title !== role;
+  const textMatches = candidates.filter((s) => {
+    const childTitle = normalizeAgentText(s.title);
+    return (
+      (hasPromptText && agentTextMatches(inspected.prompt, childTitle)) ||
+      (hasTitleText && agentTextMatches(inspected.title, childTitle))
+    );
+  });
+  // A card that names its work item only matches a child whose title agrees;
+  // a card with no text (just a role) may still adopt the role's live child.
+  const pool = textMatches.length > 0 ? textMatches : hasPromptText || hasTitleText ? [] : candidates;
+  if (pool.length === 0) return null;
+  const ranked = [...pool].sort((a, b) => {
+    const runningDiff =
+      Number((b.status ?? '').toLowerCase() === 'running') -
+      Number((a.status ?? '').toLowerCase() === 'running');
+    if (runningDiff !== 0) return runningDiff;
+    const timeA = a.updated_at ? Date.parse(a.updated_at) : 0;
+    const timeB = b.updated_at ? Date.parse(b.updated_at) : 0;
+    return (Number.isFinite(timeB) ? timeB : 0) - (Number.isFinite(timeA) ? timeA : 0);
+  });
+  return ranked[0] ?? null;
+}
+
+/** Poll cadence while a subagent is live or the inspected card is still
+ * waiting for its persisted row to appear. */
+const SUBAGENT_POLL_MS = 2000;
+
 function AgentsTab({
   activeRunId,
   inspectedAgent,
@@ -236,15 +299,36 @@ function AgentsTab({
     void loadSubagents();
   }, [loadSubagents, refreshKey]);
 
+  // The persisted row an inline card (no run id yet) belongs to, if the
+  // server already listed it. Prevents duplicating the preview beside it.
+  const matchedSubagent = useMemo(
+    () =>
+      inspectedAgent && !inspectedAgent.runId
+        ? matchInspectedAgent(inspectedAgent, subagents)
+        : null,
+    [inspectedAgent, subagents],
+  );
+
   // Opening an agent from a ChatView card selects it (and switches the list
-  // here to a persisted row when the card already carried its run id).
+  // here to a persisted row when the card already carried its run id, or when
+  // its persisted child is already listed).
   useEffect(() => {
     if (inspectedAgent?.runId) setSelectedId(inspectedAgent.runId);
-    else if (inspectedAgent && !inspectedAgent.runId) setSelectedId(null);
+    else if (inspectedAgent && !inspectedAgent.runId)
+      setSelectedId(matchedSubagent?.run_id ?? null);
+    // Only react to a new inspection target; a later match arrives via the
+    // dedicated effect below.
   }, [inspectedAgent]);
 
+  // When a persisted child appears for the currently inspected inline card,
+  // adopt it so the user sees its real transcript and follow-up composer.
+  useEffect(() => {
+    if (!inspectedAgent || inspectedAgent.runId || !matchedSubagent) return;
+    setSelectedId((prev) => (prev === null ? matchedSubagent.run_id : prev));
+  }, [inspectedAgent, matchedSubagent]);
+
   // Build the row list: persisted subagents plus any inline-only inspection
-  // that has no run id yet (it cannot be listed server-side).
+  // that has no run id yet and no matching persisted child.
   const rows = useMemo<AgentRow[]>(() => {
     const fromServer: AgentRow[] = subagents.map((s) => ({
       key: s.run_id,
@@ -255,7 +339,7 @@ function AgentsTab({
       status: s.status,
       turnCount: s.turn_count,
     }));
-    if (inspectedAgent && !inspectedAgent.runId) {
+    if (inspectedAgent && !inspectedAgent.runId && !matchedSubagent) {
       fromServer.unshift({
         key: 'inline',
         role: inspectedAgent.role,
@@ -265,18 +349,25 @@ function AgentsTab({
       });
     }
     return fromServer;
-  }, [subagents, inspectedAgent]);
+  }, [subagents, inspectedAgent, matchedSubagent]);
 
   const selected = useMemo(() => {
     if (selectedId) {
       const found = rows.find((r) => r.runId === selectedId);
       if (found) return found;
+      // An inspected run id that the server has not listed yet is waited for
+      // (and polled) instead of falling through to an unrelated row.
+      if (inspectedAgent?.runId === selectedId) return null;
     }
     if (inspectedAgent && !inspectedAgent.runId) {
-      return rows.find((r) => r.key === 'inline') ?? null;
+      const inline = rows.find((r) => r.key === 'inline');
+      if (inline) return inline;
+      if (matchedSubagent) {
+        return rows.find((r) => r.runId === matchedSubagent.run_id) ?? null;
+      }
     }
     return rows[0] ?? null;
-  }, [rows, selectedId, inspectedAgent]);
+  }, [rows, selectedId, inspectedAgent, matchedSubagent]);
 
   const selectedRunId = selected?.runId;
 
@@ -294,26 +385,66 @@ function AgentsTab({
     }
   }, []);
 
+  const inlinePreview = selected && !selected.runId ? selected : null;
+  const inlineActive = Boolean(inlinePreview);
+  const inlinePrompt = inlinePreview?.inlinePrompt;
+  const inlineOutput = inlinePreview?.inlineOutput;
+  const inlineTitle = inlinePreview?.title;
+  const inlineRole = inlinePreview?.role;
+  const inlineStatus = inlinePreview?.status;
+
   useEffect(() => {
     setTranscript(null);
     setSendError(null);
     if (selectedRunId) void loadTranscript(selectedRunId);
-    else if (selected && !selected.runId) {
+    else if (inlineActive) {
       // Inline-only preview: synthesize a one-turn transcript from the card.
       setTranscript({
         seq: 0,
-        title: selected.title ?? selected.role,
-        status: selected.status ?? 'done',
+        title: inlineTitle ?? inlineRole,
+        status: inlineStatus ?? 'done',
         turns: [
           {
-            user: selected.inlinePrompt ?? '',
+            user: inlinePrompt ?? '',
             steps: [],
-            answer: selected.inlineOutput ?? '',
+            answer: inlineOutput ?? '',
           },
         ],
       });
     }
-  }, [selectedRunId, selected, loadTranscript]);
+  }, [
+    selectedRunId,
+    inlineActive,
+    inlinePrompt,
+    inlineOutput,
+    inlineTitle,
+    inlineRole,
+    inlineStatus,
+    loadTranscript,
+  ]);
+
+  // Keep the panel live while a child subagent is running or an inspected
+  // card is still waiting for its persisted row to show up.
+  const hasRunningSubagent = useMemo(
+    () => subagents.some((s) => (s.status ?? '').toLowerCase() === 'running'),
+    [subagents],
+  );
+  const selectedIsRunning = (selected?.status ?? '').toLowerCase() === 'running';
+  const inspectedRunId = inspectedAgent?.runId ?? matchedSubagent?.run_id ?? null;
+  const inspectedListed = inspectedRunId
+    ? subagents.some((s) => s.run_id === inspectedRunId)
+    : false;
+  const waitingForMatch = Boolean(inspectedAgent) && !inspectedListed;
+  const shouldPoll = Boolean(activeRunId) && (hasRunningSubagent || waitingForMatch);
+
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => {
+      void loadSubagents();
+      if (selectedRunId && selectedIsRunning) void loadTranscript(selectedRunId);
+    }, SUBAGENT_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [shouldPoll, selectedRunId, selectedIsRunning, loadSubagents, loadTranscript]);
 
   useEffect(() => {
     const el = scrollRef.current;
