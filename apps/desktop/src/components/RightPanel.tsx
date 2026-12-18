@@ -972,20 +972,33 @@ function ApprovalsTab({
   );
 }
 
-function ArtifactsTab({ onUnreadArtifacts }: { onUnreadArtifacts?: () => void }) {
+function ArtifactsTab({
+  activeRunId,
+  onUnreadArtifacts,
+}: {
+  activeRunId?: string | null;
+  onUnreadArtifacts?: () => void;
+}) {
   const [artifacts, setArtifacts] = useState<ArtifactInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<ArtifactInfo | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [scope, setScope] = useState<'session' | 'all'>('session');
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
+      if (scope === 'session' && !activeRunId) {
+        setArtifacts([]);
+        setError(null);
+        setLoading(false);
+        return;
+      }
       setLoading(true);
       setError(null);
       try {
-        const { artifacts: list } = await api.artifacts();
+        const { artifacts: list } = await api.artifacts(scope === 'session' ? (activeRunId ?? undefined) : undefined);
         if (!cancelled) setArtifacts(list);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -997,7 +1010,7 @@ function ArtifactsTab({ onUnreadArtifacts }: { onUnreadArtifacts?: () => void })
     return () => {
       cancelled = true;
     };
-  }, [refreshKey]);
+  }, [refreshKey, activeRunId, scope]);
 
   useEffect(() => {
     const handler = () => setRefreshKey((k) => k + 1);
@@ -1016,6 +1029,35 @@ function ArtifactsTab({ onUnreadArtifacts }: { onUnreadArtifacts?: () => void })
           Artifacts
         </span>
         <div style={{ flex: 1 }} />
+        <div
+          style={{
+            display: 'inline-flex',
+            borderRadius: 999,
+            border: '1px solid var(--border-color)',
+            padding: 2,
+            gap: 2,
+          }}
+        >
+          {(['session', 'all'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setScope(mode)}
+              style={{
+                border: 'none',
+                borderRadius: 999,
+                padding: '2px 8px',
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: scope === mode ? 'var(--surface-active)' : 'transparent',
+                color: scope === mode ? 'var(--text-primary)' : 'var(--text-muted)',
+              }}
+            >
+              {mode === 'session' ? 'This chat' : 'All'}
+            </button>
+          ))}
+        </div>
         <button
           type="button"
           className="zf-icon-btn"
@@ -1590,7 +1632,9 @@ export function RightPanel({
           />
         )}
         {activeTab === 'approvals' && <ApprovalsTab approvals={approvals} onResolveApproval={onResolveApproval} />}
-        {activeTab === 'artifacts' && <ArtifactsTab onUnreadArtifacts={onUnreadArtifacts} />}
+        {activeTab === 'artifacts' && (
+          <ArtifactsTab activeRunId={activeRunId} onUnreadArtifacts={onUnreadArtifacts} />
+        )}
         {activeTab === 'desktop' && <DesktopTab />}
         {activeTab === 'agents' && (
           <AgentsTab activeRunId={activeRunId} inspectedAgent={inspectedAgent} />

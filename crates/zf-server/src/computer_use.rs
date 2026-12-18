@@ -516,9 +516,15 @@ impl Tool for DesktopScreenshotTool {
             .map_err(|error| ZfError::Tool(format!("failed to read screenshot: {error}")))?;
         let _ = std::fs::remove_file(&tmp);
 
+        let active_run_id = crate::active_parent_run_id();
         let meta = self
             .artifacts
-            .put(&bytes, "image/png", "desktop-screenshot.png", None)
+            .put(
+                &bytes,
+                "image/png",
+                "desktop-screenshot.png",
+                active_run_id.as_deref(),
+            )
             .map_err(|error| ZfError::Tool(format!("failed to store screenshot: {error}")))?;
         Ok(format!(
             "[artifact:image id={} url=/artifacts/{} mime=image/png bytes={}]",
