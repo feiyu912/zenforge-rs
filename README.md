@@ -1,7 +1,6 @@
 # zenforge-rs
 
 > 📚 **新手源码导读 · Rust/Go 对照 · Codex CLI / DSH 对标指南**：[docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md)
-> 🎓 **交互式可视化学习站**：`cd apps/learning-studio && npm run dev`（架构拓扑动画 · Rust/Go 双栏实验室 · 12 维度对比看板 · 7 天打卡）
 
 **ZenForge (`zenforge-rs`)** 是一个用 **Rust (Edition 2024)** 从零构建的现代化多端 AI Agent 底座与桌面工作台——以原生单二进制内核、可插拔工具与安全闸门为核心，对标 [openai/codex](https://github.com/openai/codex) 与 DSH/Qoder 桌面体验，并包含独立打包的 **20 MB 原生 macOS 桌面应用（`ZenForge.app`）** 与 **局域网扫码即用的移动端 PWA**。
 
@@ -51,7 +50,6 @@ zenforge-rs/
 ├── apps/
 │   ├── desktop/            # React + TypeScript + Vite 桌面与移动端 PWA 前端
 │   ├── macos-shell/        # 原生 Swift WKWebView 启动壳（内置语音桥 + 双击 Esc 急停）
-│   ├── learning-studio/    # 交互式可视化源码学习与 Rust/Go 对照站
 │   └── apple/              # 原生 SwiftUI Mac / iOS 客户端源码（含扫码配对）
 ├── scripts/
 │   └── package-macos-app.sh # 一键打包、签名并安装 /Applications/ZenForge.app
@@ -94,16 +92,7 @@ cargo run --release --bin zf-server -- \
   --computer-use
 ```
 
-### 3. 启动交互式学习站（Learning Studio）
-
-```bash
-cd apps/learning-studio
-npm install
-npm run dev
-# 访问 http://127.0.0.1:5174
-```
-
-### 4. CLI 与 IDE ACP 协议
+### 3. CLI 与 IDE ACP 协议
 
 ```bash
 cargo run --bin zenforge-rs -- run "Inspect this workspace"
