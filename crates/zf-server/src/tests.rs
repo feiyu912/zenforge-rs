@@ -3939,3 +3939,158 @@ async fn blank_prompt_without_images_is_a_bad_request() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+// ---- conversation deletion ------------------------------------------------
+
+fn delete_request(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn delete_run_removes_conversation_and_linked_child_subagents() {
+    use crate::sessions::{ChildMeta, SessionMetaStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store) = sqlite_session_state(dir.path());
+    let meta = SessionMetaStore::open(dir.path()).unwrap();
+    let state = state.with_session_meta(meta.clone());
+    let app = build_router(state.clone());
+
+    let response = app
+        .clone()
+        .oneshot(run_request("/runs?wait=true", "read hello.txt"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let parent_id = response_json(response).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let child_id = RunId("child-subagent-delete-1".to_string());
+    save_checkpoint(
+        &store,
+        &child_id,
+        "You are the `coder` teammate.\n\nTask: add a test",
+        zf_store::CheckpointState::Completed,
+    )
+    .await;
+    meta.bind_child(
+        &child_id.0,
+        ChildMeta {
+            parent_run_id: parent_id.clone(),
+            role: "coder".to_string(),
+            kind: "subagent".to_string(),
+        },
+    );
+    meta.bind(&parent_id, "/tmp/parent-workspace");
+    meta.bind(&child_id.0, "/tmp/parent-workspace");
+
+    let session_dir = dir.path().join("sessions").join(&parent_id);
+    assert!(
+        session_dir.join("events.jsonl").exists(),
+        "run should have written a session directory before delete"
+    );
+
+    // The parent conversation is readable before deletion.
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{parent_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(delete_request(&format!("/runs/{parent_id}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let deleted = response_json(response).await;
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert_eq!(deleted["run_id"], parent_id.as_str());
+    assert_eq!(deleted["deleted_children"], 1, "{deleted}");
+
+    // Neither run remains in the listing, history, subagents or checkpoint store.
+    let response = app.clone().oneshot(get_request("/runs")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response_json(response).await;
+    let run_ids: Vec<&str> = value["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["run_id"].as_str().unwrap())
+        .collect();
+    assert!(!run_ids.contains(&parent_id.as_str()), "{value}");
+    assert!(!run_ids.contains(&child_id.0.as_str()), "{value}");
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{parent_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{child_id}/history")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(get_request(&format!("/runs/{parent_id}/subagents")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["subagents"],
+        serde_json::json!([])
+    );
+
+    assert!(state.run_status(&parent_id).is_none());
+    assert!(state.session_meta.workspace_of(&parent_id).is_none());
+    assert!(state.session_meta.child_of(&child_id.0).is_none());
+    assert!(
+        !session_dir.exists(),
+        "session directory should be removed with the run"
+    );
+
+    // Deleting the same run again reports it as unknown.
+    let response = app
+        .oneshot(delete_request(&format!("/runs/{parent_id}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn delete_run_rejects_traversal_and_unknown_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(delete_request("/runs/unknown-run-id"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    for bad in ["%2e%2e", "a%2Fb"] {
+        let response = app
+            .clone()
+            .oneshot(delete_request(&format!("/runs/{bad}")))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "run id `{bad}` must be rejected"
+        );
+    }
+}

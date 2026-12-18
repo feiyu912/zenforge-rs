@@ -515,6 +515,15 @@ impl AppState {
             .insert(run_id, status);
     }
 
+    /// Drops the tracked status of `run_id`, returning `true` when it existed.
+    fn remove_run_status(&self, run_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(run_id)
+            .is_some()
+    }
+
     /// Records `status` for a run driven outside the HTTP handler path (the
     /// `call_bot` handoff tool).
     pub(crate) fn mark_run_status(&self, run_id: String, status: RunStatus) {
@@ -554,7 +563,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/{*path}", get(ui_asset))
         .route("/health", get(health))
         .route("/runs", post(create_run).get(sessions::list))
-        .route("/runs/{run_id}", get(get_run))
+        .route("/runs/{run_id}", get(get_run).delete(sessions::delete_run))
         .route("/runs/{run_id}/history", get(sessions::history))
         .route("/runs/{run_id}/subagents", get(sessions::subagents))
         .route("/runs/{run_id}/compact", post(sessions::compact))

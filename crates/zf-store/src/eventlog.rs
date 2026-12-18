@@ -54,6 +54,11 @@ impl JsonlEventLog {
     pub fn events_path(&self, run_id: &RunId) -> PathBuf {
         self.run_dir(run_id).join("events.jsonl")
     }
+
+    /// The directory holding one subdirectory per run.
+    pub fn sessions_root(&self) -> &std::path::Path {
+        &self.root
+    }
 }
 
 #[async_trait]
