@@ -10,6 +10,7 @@ import {
   Puzzle,
   Search,
   Settings,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ interface Props {
   mobileOpen?: boolean;
   onMobileClose?: () => void;
   botUnreadCount?: number;
+  onDeleteRun?: (runId: string) => void | Promise<void>;
 }
 
 function basename(path: string): string {
@@ -77,7 +79,14 @@ export function Sidebar({
   mobileOpen = false,
   onMobileClose,
   botUnreadCount = 0,
+  onDeleteRun,
 }: Props) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const timer = window.setTimeout(() => setConfirmDeleteId(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteId]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -479,36 +488,74 @@ export function Sidebar({
                 {!isCollapsed && items.map((run) => {
                   const active = run.run_id === activeRunId;
                   const live = run.run_id === streamingRunId;
+                  const confirming = confirmDeleteId === run.run_id;
                   return (
-                    <button
+                    <div
                       key={run.run_id}
-                      type="button"
-                      className={`zf-sidebar-item${active ? ' active' : ''}`}
-                      onClick={() => onSelectRun(run.run_id)}
-                      title={run.title}
+                      className={`zf-sidebar-row${confirming ? ' confirming' : ''}`}
+                      style={{ position: 'relative', display: 'flex' }}
                     >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        {live && (
-                          <span
-                            style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: '50%',
-                              background: '#22c55e',
-                              flexShrink: 0,
-                              boxShadow: '0 0 0 3px rgba(34, 197, 94, 0.18)',
-                            }}
-                          />
-                        )}
-                        <span className="zf-sidebar-item-title" style={{ flex: 1 }}>{run.title || 'Untitled'}</span>
-                        {run.updated_at && (
-                          <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>
-                            {relativeTime(run.updated_at)}
-                          </span>
-                        )}
-                      </span>
-                      <span className="zf-sidebar-item-meta">{run.status}</span>
-                    </button>
+                      <button
+                        type="button"
+                        className={`zf-sidebar-item${active ? ' active' : ''}`}
+                        style={{ flex: 1, minWidth: 0 }}
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          onSelectRun(run.run_id);
+                        }}
+                        title={run.title}
+                      >
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {live && (
+                            <span
+                              style={{
+                                width: 7,
+                                height: 7,
+                                borderRadius: '50%',
+                                background: '#22c55e',
+                                flexShrink: 0,
+                                boxShadow: '0 0 0 3px rgba(34, 197, 94, 0.18)',
+                              }}
+                            />
+                          )}
+                          <span className="zf-sidebar-item-title" style={{ flex: 1 }}>{run.title || 'Untitled'}</span>
+                          {run.updated_at && (
+                            <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                              {relativeTime(run.updated_at)}
+                            </span>
+                          )}
+                        </span>
+                        <span className="zf-sidebar-item-meta">{run.status}</span>
+                      </button>
+                      {onDeleteRun && (confirming ? (
+                        <button
+                          type="button"
+                          className="zf-sidebar-delete-confirm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(null);
+                            void onDeleteRun(run.run_id);
+                          }}
+                          title="Confirm delete"
+                          aria-label={`Confirm delete ${run.title || 'Untitled'}`}
+                        >
+                          Delete?
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="zf-sidebar-delete"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(run.run_id);
+                          }}
+                          title="Delete conversation"
+                          aria-label={`Delete ${run.title || 'Untitled'}`}
+                        >
+                          <Trash2 size={13} strokeWidth={1.8} />
+                        </button>
+                      ))}
+                    </div>
                   );
                 })}
               </div>

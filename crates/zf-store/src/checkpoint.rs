@@ -35,6 +35,13 @@ pub trait CheckpointStore: Send + Sync {
     async fn list(&self) -> Result<Vec<Checkpoint>> {
         Ok(Vec::new())
     }
+
+    /// Removes every checkpoint stored for `run_id`, returning `true` when a
+    /// checkpoint existed. Stores that cannot delete keep the default of
+    /// `false`.
+    async fn delete_run(&self, _run_id: &RunId) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +69,10 @@ impl CheckpointStore for MemoryCheckpointStore {
         let mut checkpoints: Vec<Checkpoint> = self.inner.lock().await.values().cloned().collect();
         checkpoints.sort_by(|a, b| b.run_id.0.cmp(&a.run_id.0));
         Ok(checkpoints)
+    }
+
+    async fn delete_run(&self, run_id: &RunId) -> Result<bool> {
+        Ok(self.inner.lock().await.remove(run_id).is_some())
     }
 }
 
@@ -92,5 +103,28 @@ mod tests {
         store.save(&second).await.unwrap();
         assert_eq!(store.load(&run_id).await.unwrap(), Some(second));
         assert_eq!(store.load(&RunId::new()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn delete_run_removes_only_that_run() {
+        let store = MemoryCheckpointStore::default();
+        let kept = RunId::new();
+        let removed = RunId::new();
+        for run_id in [&kept, &removed] {
+            store
+                .save(&Checkpoint {
+                    run_id: run_id.clone(),
+                    seq: 1,
+                    state: CheckpointState::Completed,
+                    messages: vec![Message::user("hi")],
+                })
+                .await
+                .unwrap();
+        }
+
+        assert!(store.delete_run(&removed).await.unwrap());
+        assert_eq!(store.load(&removed).await.unwrap(), None);
+        assert!(store.load(&kept).await.unwrap().is_some());
+        assert!(!store.delete_run(&removed).await.unwrap());
     }
 }

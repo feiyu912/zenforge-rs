@@ -45,6 +45,14 @@ pub struct ChildMeta {
     pub kind: String,
 }
 
+/// What one [`SessionMetaStore::remove_run`] call removed: whether any record
+/// mentioned the run itself, plus the child run ids unlinked from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemovedRun {
+    pub had_record: bool,
+    pub children: Vec<String>,
+}
+
 /// Durable bindings from each conversation to the workspace it was created
 /// in, so `GET /runs` can group sessions by workspace across restarts, plus
 /// the child-run linkage records that keep subagents attached to their parent.
@@ -188,6 +196,55 @@ impl SessionMetaStore {
             .filter(|(_, meta)| meta.parent_run_id == parent_run_id)
             .map(|(id, meta)| (id.clone(), meta.clone()))
             .collect()
+    }
+
+    /// Removes `run_id` from the workspace bindings and child linkage records,
+    /// together with every child linked to it, persists both documents, and
+    /// returns the removed child run ids in ascending order.
+    ///
+    /// Both in-memory maps are updated before persisting, so a failed write
+    /// only loses the pruning across restarts; the in-memory state stays
+    /// authoritative for this process.
+    pub fn remove_run(&self, run_id: &str) -> RemovedRun {
+        let (removed_children, had_parent_record, children_snapshot) = {
+            let mut children = self
+                .children
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let had_parent_record = children.remove(run_id).is_some();
+            let mut orphaned: Vec<String> = children
+                .iter()
+                .filter(|(_, meta)| meta.parent_run_id == run_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            orphaned.sort();
+            children.retain(|id, _| !orphaned.contains(id));
+            let snapshot = (!self.children_path.as_os_str().is_empty()).then(|| children.clone());
+            (orphaned, had_parent_record, snapshot)
+        };
+        let (had_parent_record, bindings_snapshot) = {
+            let mut bindings = self
+                .bindings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut had_parent_record = had_parent_record;
+            had_parent_record |= bindings.remove(run_id).is_some();
+            for child in &removed_children {
+                had_parent_record |= bindings.remove(child).is_some();
+            }
+            let snapshot = (!self.path.as_os_str().is_empty()).then(|| bindings.clone());
+            (had_parent_record, snapshot)
+        };
+        if let Some(children) = children_snapshot {
+            let _ = persist(&self.children_path, &children);
+        }
+        if let Some(bindings) = bindings_snapshot {
+            let _ = persist(&self.path, &bindings);
+        }
+        RemovedRun {
+            had_record: had_parent_record,
+            children: removed_children,
+        }
     }
 }
 
@@ -1189,6 +1246,107 @@ pub(crate) async fn history(
             (status, Json(serde_json::json!({ "error": error }))).into_response()
         }
     }
+}
+
+/// Longest accepted run id; generated ids are 32 hex chars, child ids may
+/// carry a readable suffix like `child-subagent-1`.
+const MAX_RUN_ID_LEN: usize = 128;
+
+/// A `run_id` usable as one path segment inside the sessions root: non-empty,
+/// bounded, and free of separators or `..` so it can never escape the root.
+fn is_safe_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= MAX_RUN_ID_LEN
+        && run_id != "."
+        && run_id != ".."
+        && !run_id.contains(['/', '\\', '\0'])
+}
+
+/// Removes `run_id`'s session directory under the event log's sessions root,
+/// refusing anything that is not a direct child directory of that root.
+async fn remove_session_dir(state: &AppState, run_id: &str) -> bool {
+    if !is_safe_run_id(run_id) {
+        return false;
+    }
+    let root = state.event_log.sessions_root();
+    let dir = root.join(run_id);
+    let Ok(metadata) = tokio::fs::symlink_metadata(&dir).await else {
+        return false;
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    // `run_id` has no separators or dot segments, so `dir` is a direct child;
+    // still verify the parent after resolution so a symlinked root or a race
+    // can never delete outside the sessions root.
+    if dir.parent() != Some(root) {
+        return false;
+    }
+    tokio::fs::remove_dir_all(&dir).await.is_ok()
+}
+
+/// `DELETE /runs/{run_id}`: cancels the run when it is live, then
+/// cascade-deletes the conversation and any linked child subagent runs from
+/// the checkpoint store, the in-memory status table, the session bindings and
+/// their session directories.
+///
+/// `200 { "deleted": true, "run_id": ..., "deleted_children": n }` when the
+/// run existed anywhere, `404` when nothing knew about it.
+pub(crate) async fn delete_run(
+    State(state): State<AppState>,
+    UrlPath(run_id): UrlPath<String>,
+) -> Response {
+    if !is_safe_run_id(&run_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid run id `{run_id}`") })),
+        )
+            .into_response();
+    }
+
+    // Stop a live run before its records disappear, so it cannot append new
+    // checkpoints or events after the delete below.
+    if state.run_status(&run_id).is_some() || state.runner.is_running(&RunId(run_id.clone())) {
+        state.runner.cancel_run(&RunId(run_id.clone()));
+    }
+
+    let removed_meta = state.session_meta.remove_run(&run_id);
+    let deleted_children = removed_meta.children.len();
+    let mut targets: Vec<String> = Vec::with_capacity(1 + deleted_children);
+    targets.push(run_id.clone());
+    targets.extend(removed_meta.children);
+
+    let mut existed = removed_meta.had_record;
+    for target in &targets {
+        let id = RunId(target.clone());
+        match state.checkpoints.delete_run(&id).await {
+            Ok(deleted) => existed |= deleted,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": error.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+        existed |= state.remove_run_status(target);
+        existed |= remove_session_dir(&state, target).await;
+    }
+
+    if !existed {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown run `{run_id}`") })),
+        )
+            .into_response();
+    }
+
+    Json(serde_json::json!({
+        "deleted": true,
+        "run_id": run_id,
+        "deleted_children": deleted_children,
+    }))
+    .into_response()
 }
 
 /// Builds the `GET /runs/{run_id}/history` JSON document for `run_id`, shared
