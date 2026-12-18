@@ -144,9 +144,30 @@ PLIST
 # Verify the plist parses
 plutil -lint "$APP_CONTENTS/Info.plist" >/dev/null || die "Info.plist failed lint"
 
-# 6. Ad-hoc code sign
-log "Ad-hoc signing dist/ZenForge.app"
-codesign --force --deep --sign - "$BUNDLE" || die "codesign failed"
+# 6. Code sign (prefer explicit env, then Developer ID, then local dev cert, else ad-hoc)
+SIGN_ID="${ZENFORGE_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(ZenForge Local Dev\)".*/\1/p' | head -n 1 || true)"
+fi
+
+if [ -n "$SIGN_ID" ]; then
+  SIGN_ARGS=(--force --sign "$SIGN_ID")
+  if [[ "$SIGN_ID" == Developer\ ID\ Application:* ]]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+  fi
+  log "Signing dist/ZenForge.app with identity: $SIGN_ID"
+  codesign "${SIGN_ARGS[@]}" "$APP_CONTENTS/Resources/bin/zf-server" || die "codesign zf-server failed"
+  codesign "${SIGN_ARGS[@]}" "$APP_CONTENTS/MacOS/ZenForge" || die "codesign launcher failed"
+  codesign "${SIGN_ARGS[@]}" "$BUNDLE" || die "codesign bundle failed"
+else
+  log "Ad-hoc signing dist/ZenForge.app (tip: run ./scripts/setup-local-signing-cert.sh so macOS TCC permissions persist across rebuilds)"
+  codesign --force --sign - "$APP_CONTENTS/Resources/bin/zf-server" || die "codesign zf-server failed"
+  codesign --force --sign - "$APP_CONTENTS/MacOS/ZenForge" || die "codesign launcher failed"
+  codesign --force --sign - "$BUNDLE" || die "codesign failed"
+fi
 codesign --verify --deep --strict "$BUNDLE" || die "codesign verification failed"
 
 # 7. Optional install into /Applications
