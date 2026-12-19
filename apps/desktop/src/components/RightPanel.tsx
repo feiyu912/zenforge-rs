@@ -15,6 +15,7 @@ import {
 import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
 import { Markdown } from './Markdown';
 import { PreviewPane } from './PreviewPane';
+import { InfraPanel } from './InfraPanel';
 
 export type RightTab = 'changes' | 'preview' | 'approvals' | 'artifacts' | 'desktop' | 'agents';
 
@@ -1521,6 +1522,8 @@ function DesktopTab() {
           <img src={preview} alt="Desktop screenshot" style={{ width: '100%', display: 'block', objectFit: 'contain', maxHeight: 220 }} />
         </button>
       )}
+
+      <InfraPanel compact onWorkerChanged={() => void loadStatus()} />
     </>
   );
 }

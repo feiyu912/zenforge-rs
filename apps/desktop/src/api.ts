@@ -322,6 +322,99 @@ export interface ComputerConfig {
   dry_run: boolean;
 }
 
+export type ComputeBackend = 'metal' | 'cuda' | 'cpu' | 'cloud_api' | 'remote_node';
+
+export interface AcceleratorInfo {
+  backend: ComputeBackend;
+  name: string;
+  vram_total_mb: number;
+  vram_budget_mb: number;
+  unified_memory: boolean;
+}
+
+export interface HardwareProfile {
+  os: string;
+  arch: string;
+  cpu_brand: string;
+  cpu_cores: number;
+  ram_total_mb: number;
+  accelerators: AcceleratorInfo[];
+  primary_local_backend: ComputeBackend;
+  probed_at: string;
+}
+
+export type ModelCapability = 'text' | 'vision' | 'gui_vla' | 'tool_use' | 'reasoning';
+
+export interface ModelDescriptor {
+  id: string;
+  name: string;
+  backend: ComputeBackend;
+  capabilities: ModelCapability[];
+  memory_mb: number;
+  context_window: number;
+  endpoint?: string | null;
+  model_ref: string;
+  worker_id?: string | null;
+  enabled: boolean;
+  builtin?: boolean;
+}
+
+export type WorkerState = 'stopped' | 'starting' | 'ready' | 'unhealthy' | 'stopping' | 'error';
+
+export interface WorkerSnapshot {
+  id: string;
+  name: string;
+  kind: string;
+  backend: ComputeBackend;
+  model_ref: string;
+  endpoint: string;
+  memory_mb: number;
+  state: WorkerState;
+  pid?: number | null;
+  started_at?: string | null;
+  last_health_at?: string | null;
+  last_error?: string | null;
+  active_sessions: number;
+  recent_logs: string[];
+}
+
+export interface WorkerStartOverrides {
+  model_ref?: string | null;
+  backend?: string | null;
+  port?: number | null;
+  vllm_url?: string | null;
+  health_timeout_ms?: number | null;
+}
+
+export type TaskPriority = 'computer_use_realtime' | 'interactive' | 'subagent' | 'background_bot';
+
+export interface CapabilityRequest {
+  capability: ModelCapability;
+  priority: TaskPriority;
+  prefer_local?: boolean;
+  latency_sensitive?: boolean;
+  min_context_window?: number | null;
+}
+
+export interface RoutingDecision {
+  model_id: string;
+  model_name: string;
+  backend: ComputeBackend;
+  endpoint?: string | null;
+  worker_id?: string | null;
+  fallback_used: boolean;
+  reason: string;
+}
+
+export interface InfraStatus {
+  hardware: HardwareProfile;
+  models: ModelDescriptor[];
+  workers: WorkerSnapshot[];
+  allocated_memory_mb: number;
+  vram_budget_mb: number;
+  recommended_swarm_concurrency: number;
+}
+
 export type ComputerConfigUpdate = Partial<ComputerConfig>;
 
 export interface ModelProfile {
@@ -641,6 +734,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 const get = <T>(path: string) => request<T>('GET', path);
 const post = <T>(path: string, body: unknown = {}) => request<T>('POST', path, body);
+const del = <T>(path: string) => request<T>('DELETE', path);
 
 export const api = {
   health: () => get<{ ok: boolean }>('/health'),
@@ -794,6 +888,22 @@ export const api = {
       code,
       device_name: deviceName ?? '',
     }),
+  infraStatus: () => get<InfraStatus>('/infra/status'),
+  infraModels: () => get<{ models: ModelDescriptor[] }>('/infra/models'),
+  upsertInfraModel: (model: ModelDescriptor) => post<ModelDescriptor>('/infra/models', model),
+  deleteInfraModel: (id: string) =>
+    del<{ deleted: boolean; id: string }>(`/infra/models/${encodeURIComponent(id)}`),
+  startInfraWorker: (id: string, overrides?: WorkerStartOverrides) =>
+    post<WorkerSnapshot>(
+      `/infra/workers/${encodeURIComponent(id)}/start`,
+      overrides ?? {},
+    ),
+  stopInfraWorker: (id: string) =>
+    post<WorkerSnapshot>(`/infra/workers/${encodeURIComponent(id)}/stop`),
+  infraWorkerLogs: (id: string) =>
+    get<{ id: string; logs: string[] }>(`/infra/workers/${encodeURIComponent(id)}/logs`),
+  routeInfraCapability: (req: CapabilityRequest) =>
+    post<RoutingDecision>('/infra/route', req),
 };
 
 const WS_BASE = IS_EMBEDDED_ORIGIN

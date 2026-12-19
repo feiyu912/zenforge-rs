@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brain, X } from 'lucide-react';
+import { Brain, Cpu, X } from 'lucide-react';
+import { InfraPanel } from './InfraPanel';
 import {
   api,
   effortLabel,
@@ -20,7 +21,7 @@ import {
   type WebTestResponse,
 } from '../api';
 
-export type SettingsSectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'devices';
+export type SettingsSectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'infra' | 'devices';
 
 export interface SettingsModalProps {
   open: boolean;
@@ -55,6 +56,7 @@ const NAV: Array<{ id: SectionId; label: string; icon?: typeof Brain }> = [
   { id: 'models', label: 'Models' },
   { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'web-search', label: 'Web Search' },
+  { id: 'infra', label: 'Infra', icon: Cpu },
   { id: 'devices', label: 'Devices' },
 ];
 
@@ -2342,6 +2344,8 @@ export function SettingsModal({
               </div>
             </>
           )}
+
+          {section === 'infra' && <InfraPanel />}
 
           {section === 'devices' && (
             <>
