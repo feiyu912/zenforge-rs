@@ -826,9 +826,9 @@ class DexterVlaBackend(VlaBackend):
             from dexter_server.model_settings import load_model_settings  # type: ignore
             from dexter_server.runner import (  # type: ignore
                 Fire,
-                ModelRunner,
                 download_model_dir,
             )
+            from dexter_server.server import load_runner  # type: ignore
         except ImportError as error:  # pragma: no cover - depends on host setup
             raise RuntimeError(
                 "Dexter backend requires the Steelman Labs `dexter_server` package "
@@ -849,7 +849,7 @@ class DexterVlaBackend(VlaBackend):
         )
         device = self._device or _select_dexter_device()
         LOG.info("loading Dexter-1 model %s on %s", self._model_ref, device)
-        self._runner = ModelRunner.load(model_dir, device, CAPTURE_SIZES)
+        self._runner = load_runner(model_dir, device)
         self._fire_cls = Fire
         self._format_task_prompt = format_task_prompt
         LOG.info("Dexter-1 model loaded on %s", device)
@@ -862,7 +862,29 @@ class DexterVlaBackend(VlaBackend):
         frame_seq = int(observation.get("seq") or 0)
 
         jpeg = _dexter_jpeg_from_png_base64(observation.get("png_base64") or "")
-        states, times = _dexter_history(request, width, height)
+        if not hasattr(self, "_prev_jpegs"):
+            self._prev_jpegs: Dict[str, bytes] = {}
+        prev_jpeg = self._prev_jpegs.get(session_id, jpeg)
+        if len(self._prev_jpegs) > 16:
+            self._prev_jpegs.clear()
+        self._prev_jpegs[session_id] = jpeg
+
+        raw_states, raw_times = _dexter_history(request, width, height)
+        n_hist = int(getattr(self._runner.model_config, "n_history_cursor_states", len(raw_states)))
+        action_dim = int(getattr(self._runner.model_config, "action_dim", 5))
+        def _fit_row(row: List[float]) -> List[float]:
+            if len(row) >= action_dim:
+                return row[:action_dim]
+            return row + [0.0] * (action_dim - len(row))
+        fitted = [_fit_row(r) for r in raw_states]
+        if len(fitted) < n_hist:
+            pad_n = n_hist - len(fitted)
+            states = [fitted[0]] * pad_n + fitted
+            times = [raw_times[0]] * pad_n + raw_times
+        else:
+            states = fitted[-n_hist:]
+            times = raw_times[-n_hist:]
+
         instruction = str(request.get("instruction") or "").strip()
         task = (
             self._format_task_prompt(instruction, "pc", width, height)
@@ -870,7 +892,7 @@ class DexterVlaBackend(VlaBackend):
             else instruction
         )
         fire = self._fire_cls(
-            jpegs=[jpeg],
+            jpegs=[prev_jpeg, jpeg],
             states=states,
             times=times,
             instruction_start=times[0],
