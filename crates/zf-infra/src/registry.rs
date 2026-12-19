@@ -28,6 +28,8 @@ pub const REGISTRY_FILE: &str = "infra-registry.json";
 
 /// Identifier of the built-in cloud model descriptor.
 pub const CLOUD_PRIMARY_ID: &str = "cloud-primary";
+/// Identifier of the built-in Dexter-1 0.8B local VLA descriptor.
+pub const LOCAL_VLA_DEXTER_ID: &str = "local-vla-dexter-1-0.8b";
 /// Identifier of the built-in Qwen2.5-VL local VLA descriptor.
 pub const LOCAL_VLA_QWEN_VL_ID: &str = "local-vla-qwen25-vl-7b";
 /// Identifier of the built-in UI-TARS local VLA descriptor.
@@ -307,6 +309,19 @@ pub fn builtin_descriptors(backend: ComputeBackend) -> Vec<ModelDescriptor> {
             builtin: true,
         },
         ModelDescriptor {
+            id: LOCAL_VLA_DEXTER_ID.to_string(),
+            name: "Dexter-1 0.8B (VLA)".to_string(),
+            backend: local_backend,
+            capabilities: vec![ModelCapability::Vision, ModelCapability::GuiVla],
+            memory_mb: 4_800,
+            context_window: 32_768,
+            endpoint: None,
+            model_ref: "SteelmanLabs/Dexter-1-0.8B".to_string(),
+            worker_id: Some("local-vla".to_string()),
+            enabled: true,
+            builtin: true,
+        },
+        ModelDescriptor {
             id: LOCAL_VLA_QWEN_VL_ID.to_string(),
             name: "Qwen2.5-VL 7B (local VLA)".to_string(),
             backend: local_backend,
@@ -356,11 +371,25 @@ mod tests {
     fn in_memory_registry_is_seeded_with_builtins() {
         let registry = ModelRegistry::in_memory(ComputeBackend::Metal);
         let models = registry.list();
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 5);
         let cloud = registry.get(CLOUD_PRIMARY_ID).unwrap();
         assert_eq!(cloud.backend, ComputeBackend::CloudApi);
         assert_eq!(cloud.context_window, 1_000_000);
         assert!(cloud.has_capability(ModelCapability::Reasoning));
+
+        let dexter = registry.get(LOCAL_VLA_DEXTER_ID).unwrap();
+        assert_eq!(dexter.name, "Dexter-1 0.8B (VLA)");
+        assert_eq!(dexter.backend, ComputeBackend::Metal);
+        assert_eq!(dexter.memory_mb, 4_800);
+        assert!(dexter.has_capability(ModelCapability::GuiVla));
+        assert_eq!(dexter.worker_id.as_deref(), Some("local-vla"));
+        assert_eq!(dexter.model_ref, "SteelmanLabs/Dexter-1-0.8B");
+        // Dexter-1 is the primary built-in VLA ahead of Qwen2.5-VL.
+        let first_vla = models
+            .iter()
+            .find(|model| model.has_capability(ModelCapability::GuiVla))
+            .unwrap();
+        assert_eq!(first_vla.id, LOCAL_VLA_DEXTER_ID);
 
         let vla = registry.get(LOCAL_VLA_QWEN_VL_ID).unwrap();
         assert_eq!(vla.backend, ComputeBackend::Metal);
@@ -388,6 +417,8 @@ mod tests {
             let registry = ModelRegistry::in_memory(host);
             let vla = registry.get(LOCAL_VLA_QWEN_VL_ID).unwrap();
             assert_eq!(vla.backend, expected, "host backend {host:?}");
+            let dexter = registry.get(LOCAL_VLA_DEXTER_ID).unwrap();
+            assert_eq!(dexter.backend, expected, "host backend {host:?}");
         }
     }
 
@@ -409,7 +440,7 @@ mod tests {
         };
         registry.upsert(custom.clone()).unwrap();
         assert_eq!(registry.get("remote-coder"), Some(custom));
-        assert_eq!(registry.list().len(), 5);
+        assert_eq!(registry.list().len(), 6);
     }
 
     #[test]
@@ -440,7 +471,7 @@ mod tests {
         assert!(registry.remove(LOCAL_VLA_UI_TARS_ID).unwrap());
         assert!(!registry.remove(LOCAL_VLA_UI_TARS_ID).unwrap());
         assert!(registry.get(LOCAL_VLA_UI_TARS_ID).is_none());
-        assert_eq!(registry.list().len(), 3);
+        assert_eq!(registry.list().len(), 4);
     }
 
     #[test]

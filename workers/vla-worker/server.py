@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-from backends import DEFAULT_MLX_MODEL, VlaBackend, resolve_backend
+from backends import DEFAULT_DEXTER_MODEL, DEFAULT_MLX_MODEL, VlaBackend, resolve_backend
 
 LOG = logging.getLogger("vla-worker")
 
@@ -131,13 +131,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--backend",
         default="auto",
-        choices=["auto", "mlx", "vllm", "mock"],
+        choices=["auto", "dexter", "mlx", "vllm", "mock"],
         help="Inference backend (default auto)",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help=f"Model reference; defaults per backend (mlx: {DEFAULT_MLX_MODEL})",
+        help=f"Model reference; defaults per backend (dexter: {DEFAULT_DEXTER_MODEL}, mlx: {DEFAULT_MLX_MODEL})",
     )
     parser.add_argument("--vllm-url", default=None, help="OpenAI-compatible vLLM chat completions URL")
     parser.add_argument("--bearer-token", default=None, help="Optional bearer token for all requests")

@@ -3,8 +3,8 @@ import { RefreshCw, Square, Terminal } from 'lucide-react';
 import { api, type WorkerSnapshot } from '../../api';
 import {
   Pill,
+  VLA_BACKEND_OPTIONS,
   VLA_MODEL_OPTIONS,
-  WORKER_BACKEND_OPTIONS,
   cardStyle,
   inputStyle,
   spinStyle,
@@ -131,9 +131,12 @@ export function WorkerCard({
               onChange={(e) => onDraftChange({ ...draft, backend: e.target.value as WorkerBackendOption })}
               style={{ ...inputStyle, fontSize: 11.5 }}
             >
-              {WORKER_BACKEND_OPTIONS.map((b) => (
-                <option key={b} value={b}>
-                  {b}
+              {!VLA_BACKEND_OPTIONS.some((b) => b.value === draft.backend) && (
+                <option value={draft.backend}>{draft.backend}</option>
+              )}
+              {VLA_BACKEND_OPTIONS.map((b) => (
+                <option key={b.value} value={b.value}>
+                  {b.label}
                 </option>
               ))}
             </select>

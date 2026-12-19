@@ -14,7 +14,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from backends import (  # noqa: E402
+    DEFAULT_DEXTER_MODEL,
+    DexterVlaBackend,
     MockVlaBackend,
+    dexter_actions_to_steps,
+    dexter_state_from_cursor,
+    dexter_status_to_status,
     extract_action_payload,
     parse_action_chunk,
     resolve_backend,
@@ -89,6 +94,82 @@ class ActionParserTests(unittest.TestCase):
         payload = extract_action_payload('[{"x": 1, "y": 2, "gesture": "move"}]')
         self.assertIsNotNone(payload)
         self.assertEqual(len(payload["steps"]), 1)
+
+
+class DexterBackendTests(unittest.TestCase):
+    def test_actions_convert_to_clamped_pixel_steps(self):
+        rows = [
+            [0.5, 0.25, 0.0, 0.0, 0.0],
+            [0.75, 0.5, 0.0, 0.0, 0.0],
+        ]
+        steps = dexter_actions_to_steps(rows, 1000, 500, hold_ms=33, max_steps=4)
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(steps[0], {"x": 500, "y": 125, "gesture": "move", "hold_ms": 33})
+        self.assertEqual(steps[1]["x"], 749)
+        self.assertEqual(steps[1]["y"], 250)
+        self.assertTrue(all(0 <= s["x"] < 1000 and 0 <= s["y"] < 500 for s in steps))
+
+    def test_left_click_and_hold_gestures(self):
+        rows = [
+            [0.1, 0.1, 1.0, 0.0, 0.0],  # pressed, next pressed -> hold
+            [0.2, 0.2, 1.0, 0.0, 0.0],  # pressed, next released -> click
+            [0.3, 0.3, 0.0, 0.0, 0.0],  # released -> move
+        ]
+        steps = dexter_actions_to_steps(rows, 1000, 1000)
+        self.assertEqual([s["gesture"] for s in steps], ["hold", "click", "move"])
+
+    def test_right_click_and_scroll_gestures(self):
+        rows = [
+            [0.1, 0.1, 0.0, 1.0, 0.0],
+            [0.2, 0.2, 0.0, 0.0, 0.6],
+            [0.3, 0.3, 0.0, 0.0, -0.8],
+        ]
+        steps = dexter_actions_to_steps(rows, 1000, 1000)
+        self.assertEqual([s["gesture"] for s in steps], ["click", "scroll", "scroll"])
+
+    def test_empty_actions_degrade_to_center_move(self):
+        steps = dexter_actions_to_steps([], 1280, 800, hold_ms=33)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["gesture"], "move")
+        self.assertEqual(steps[0]["x"], 639)
+        self.assertEqual(steps[0]["y"], 399)
+
+    def test_max_steps_caps_rows(self):
+        rows = [[0.5, 0.5, 0.0, 0.0, 0.0] for _ in range(10)]
+        steps = dexter_actions_to_steps(rows, 1000, 1000, max_steps=4)
+        self.assertEqual(len(steps), 4)
+
+    def test_status_thresholds(self):
+        self.assertEqual(dexter_status_to_status((0.1, 0.9, 0.0)), "done")
+        self.assertEqual(dexter_status_to_status((0.1, 0.1, 0.9)), "impossible")
+        self.assertEqual(dexter_status_to_status((0.8, 0.1, 0.1)), "running")
+        # Complete wins when both probabilities cross their thresholds.
+        self.assertEqual(dexter_status_to_status((0.0, 0.7, 0.65)), "done")
+        self.assertEqual(dexter_status_to_status((0.0, 0.5, 0.7)), "impossible")
+        self.assertEqual(dexter_status_to_status(()), "running")
+
+    def test_state_from_cursor_normalizes_and_clamps(self):
+        state = dexter_state_from_cursor(
+            {"x": 640, "y": 400, "button_down": True}, 1280, 800
+        )
+        self.assertEqual(state, [0.5, 0.5, 1.0, 0.0, 0.0])
+        clamped = dexter_state_from_cursor(
+            {"x": -50, "y": 5000, "button_down": False}, 1000, 1000
+        )
+        self.assertEqual(clamped, [0.0, 1.0, 0.0, 0.0, 0.0])
+
+    def test_dexter_backend_identity_and_resolution(self):
+        backend = resolve_backend("dexter")
+        self.assertIsInstance(backend, DexterVlaBackend)
+        self.assertEqual(backend.name, "dexter")
+        self.assertEqual(backend.model_version(), f"dexter:{DEFAULT_DEXTER_MODEL}")
+        custom = resolve_backend("dexter", model="local/dexter-dir")
+        self.assertEqual(custom.model_version(), "dexter:local/dexter-dir")
+
+    def test_resolve_backend_rejects_unknown(self):
+        with self.assertRaises(ValueError) as ctx:
+            resolve_backend("bogus")
+        self.assertIn("dexter", str(ctx.exception))
 
 
 def _predict_request(**overrides):

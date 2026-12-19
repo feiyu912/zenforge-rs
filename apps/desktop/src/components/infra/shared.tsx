@@ -4,12 +4,19 @@ import type { ModelCapability, WorkerState } from '../../api';
 export const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
 
 export const VLA_MODEL_OPTIONS = [
+  { value: 'SteelmanLabs/Dexter-1-0.8B', label: 'Dexter-1 0.8B (VLA)' },
   { value: 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit', label: 'Qwen2.5-VL 7B (MLX 4-bit)' },
   { value: 'mlx-community/UI-TARS-1.5-7B-4bit', label: 'UI-TARS 1.5 7B (MLX 4-bit)' },
 ];
 
-export const WORKER_BACKEND_OPTIONS = ['auto', 'mlx', 'vllm', 'mock'] as const;
-export type WorkerBackendOption = (typeof WORKER_BACKEND_OPTIONS)[number];
+export const VLA_BACKEND_OPTIONS = [
+  { value: 'auto', label: 'auto' },
+  { value: 'dexter', label: 'Dexter-1 (MLX / CUDA)' },
+  { value: 'mlx', label: 'mlx' },
+  { value: 'vllm', label: 'vllm' },
+  { value: 'mock', label: 'mock' },
+] as const;
+export type WorkerBackendOption = (typeof VLA_BACKEND_OPTIONS)[number]['value'];
 
 export const CAPABILITY_OPTIONS: ModelCapability[] = [
   'text',

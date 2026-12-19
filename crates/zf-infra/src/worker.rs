@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 const POLL: Duration = Duration::from_millis(150);
-const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 15_000;
+// Loading Dexter-1-0.8B weights into Metal VRAM can take tens of seconds, so
+// the default health-probe budget leaves ample headroom.
+const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 90_000;
 const LOG_CAP: usize = 80;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

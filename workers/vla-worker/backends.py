@@ -1,10 +1,12 @@
 """VLA inference backends for the ZenForge dual-backend computer-use worker.
 
-Three concrete implementations of :class:`VlaBackend`:
+Four concrete implementations of :class:`VlaBackend`:
 
 - ``MockVlaBackend``: zero-dependency deterministic backend for E2E tests and CI.
 - ``MlxVlaBackend``: Apple Silicon Metal inference through ``mlx_vlm`` (lazy import).
 - ``VllmVlaBackend``: NVIDIA CUDA / remote OpenAI-compatible VLM via ``httpx`` (lazy import).
+- ``DexterVlaBackend``: Steelman Labs' official Dexter-1-0.8B policy through
+  ``dexter_server.runner.ModelRunner`` (lazy import).
 
 Every backend returns a ``HttpPredictResponse``-shaped dict matching the wire
 contract in ``crates/zf-computer-use/src/vla.rs``.
@@ -22,12 +24,14 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 LOG = logging.getLogger("vla-worker.backends")
 
 DEFAULT_MLX_MODEL = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
 DEFAULT_VLLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
+DEFAULT_DEXTER_MODEL = "SteelmanLabs/Dexter-1-0.8B"
 DEFAULT_VLLM_URL = "http://127.0.0.1:8000/v1/chat/completions"
 
 # Mirrors DEFAULT_TIMEOUT_MS in crates/zf-computer-use/src/vla.rs.
@@ -608,6 +612,304 @@ def _extract_chat_content(body: str) -> str:
     return body
 
 
+def _dexter_click_gesture(
+    left_this: bool, left_next: bool, right_this: bool, scroll: float
+) -> str:
+    """Map one Dexter action row onto a ZenForge controller gesture.
+
+    Dexter rows carry the button/scroll state at each predicted frame; the
+    ZenForge controller understands discrete ``move``/``click``/``hold``/
+    ``release``/``scroll`` gestures, so button edges become ``click``/``hold``.
+    """
+    if left_this and not left_next:
+        return "click"
+    if left_this and left_next:
+        return "hold"
+    if right_this:
+        return "click"
+    if abs(scroll) >= 0.5:
+        return "scroll"
+    return "move"
+
+
+def _dexter_row_to_step(
+    row: Sequence[Any], next_row: Optional[Sequence[Any]], width: int, height: int, hold_ms: int
+) -> Dict[str, Any]:
+    def column(values: Sequence[Any], index: int) -> float:
+        try:
+            return float(values[index])
+        except (TypeError, ValueError, IndexError):
+            return 0.0
+
+    x_norm = column(row, 0)
+    y_norm = column(row, 1)
+    left_this = column(row, 2) > 0.0
+    right_this = column(row, 3) > 0.0
+    scroll = column(row, 4)
+    left_next = left_this if next_row is None else column(next_row, 2) > 0.0
+
+    gesture = _dexter_click_gesture(left_this, left_next, right_this, scroll)
+    # Dexter emits normalized 0..1 coordinates; map them onto the frame.
+    px = _clamp_int(x_norm * float(max(0, width - 1)), 0, max(0, width - 1))
+    py = _clamp_int(y_norm * float(max(0, height - 1)), 0, max(0, height - 1))
+    return {"x": px, "y": py, "gesture": gesture, "hold_ms": hold_ms}
+
+
+def dexter_actions_to_steps(
+    actions: Any,
+    width: int,
+    height: int,
+    hold_ms: int = DEFAULT_HOLD_MS,
+    max_steps: int = MAX_STEPS_PER_CHUNK,
+) -> List[Dict[str, Any]]:
+    """Convert a Dexter ``FireResult.actions`` array into ZenForge steps.
+
+    ``actions`` is a ``(chunk, 5)`` float array whose columns are
+    ``[x_norm, y_norm, left, right, scroll]`` (or anything convertible via
+    ``tolist()``). Rows are converted to screen pixels and gestures.
+    """
+    try:
+        rows = actions.tolist() if hasattr(actions, "tolist") else list(actions)
+    except (TypeError, ValueError):
+        rows = []
+    rows = [row for row in rows if isinstance(row, (list, tuple)) and len(row) >= 5]
+    if not rows:
+        return [
+            {
+                "x": max(0, width // 2 - 1),
+                "y": max(0, height // 2 - 1),
+                "gesture": "move",
+                "hold_ms": hold_ms,
+            }
+        ]
+    steps: List[Dict[str, Any]] = []
+    limit = min(len(rows), max(1, max_steps))
+    for index in range(limit):
+        next_row = rows[index + 1] if index + 1 < len(rows) else None
+        steps.append(
+            _dexter_row_to_step(rows[index], next_row, width, height, hold_ms)
+        )
+    return steps
+
+
+def dexter_status_to_status(
+    task_status: Sequence[Any],
+    complete_threshold: float = 0.6,
+    impossible_threshold: float = 0.6,
+) -> str:
+    """Threshold Dexter ``(in_progress, complete, impossible)`` probabilities."""
+    try:
+        values = [float(value) for value in task_status]
+    except (TypeError, ValueError):
+        return "running"
+    if len(values) < 3:
+        return "running"
+    complete = values[1]
+    impossible = values[2]
+    crosses_complete = complete >= complete_threshold
+    crosses_impossible = impossible >= impossible_threshold
+    if crosses_complete and (not crosses_impossible or complete >= impossible):
+        return "done"
+    if crosses_impossible:
+        return "impossible"
+    return "running"
+
+
+def dexter_state_from_cursor(
+    cursor: Optional[Dict[str, Any]],
+    width: int,
+    height: int,
+    scroll: float = 0.0,
+) -> List[float]:
+    """Encode one ZenForge cursor sample as a Dexter observation state row.
+
+    Dexter state rows are ``[x_norm, y_norm, left, right, scroll]``.
+    """
+    cursor = cursor or {}
+    try:
+        x = float(cursor.get("x", 0.0))
+        y = float(cursor.get("y", 0.0))
+    except (TypeError, ValueError):
+        x, y = 0.0, 0.0
+    x_norm = 0.0 if width <= 0 else max(0.0, min(1.0, x / float(width)))
+    y_norm = 0.0 if height <= 0 else max(0.0, min(1.0, y / float(height)))
+    button = 1.0 if cursor.get("button_down") else 0.0
+    return [x_norm, y_norm, button, 0.0, float(scroll)]
+
+
+def _dexter_history(
+    request: Dict[str, Any], width: int, height: int
+) -> Tuple[List[List[float]], List[float]]:
+    """Build Dexter ``Fire.states`` / ``Fire.times`` from cursor history."""
+    history = request.get("cursor_history")
+    samples = [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
+    if not samples:
+        observation = request.get("observation") or {}
+        cursor = request.get("cursor") or observation.get("cursor")
+        if isinstance(cursor, dict):
+            samples = [cursor]
+    states = [dexter_state_from_cursor(sample, width, height) for sample in samples]
+    if not states:
+        states = [[0.0, 0.0, 0.0, 0.0, 0.0]]
+    times: List[float] = []
+    for sample in samples:
+        try:
+            times.append(float(sample.get("timestamp_ms") or 0.0) / 1000.0)
+        except (TypeError, ValueError):
+            times.append(0.0)
+    while len(times) < len(states):
+        times.append((times[-1] if times else 0.0) + 1.0 / 30.0)
+    return states, times[-len(states) :]
+
+
+def _dexter_jpeg_from_png_base64(png_base64: str) -> bytes:
+    """Decode a base64 PNG screenshot and re-encode it as JPEG for ``Fire``."""
+    import io
+
+    from PIL import Image  # type: ignore
+
+    raw = _decode_png_base64(png_base64)
+    if not raw:
+        raise ValueError("observation has no png_base64 image")
+    with Image.open(io.BytesIO(raw)) as image:
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, format="JPEG", quality=85)
+        return buffer.getvalue()
+
+
+def _select_dexter_device() -> str:
+    """Apple Silicon runs Dexter-1 on MLX; CUDA hosts use the GPU, else CPU."""
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        return "mlx"
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            return "cuda:0"
+    except Exception:  # noqa: BLE001 - torch is optional
+        pass
+    return "cpu"
+
+
+class DexterVlaBackend(VlaBackend):
+    """Steelman Labs Dexter-1-0.8B policy via ``dexter_server.runner``."""
+
+    name = "dexter"
+
+    def __init__(
+        self,
+        model: str = DEFAULT_DEXTER_MODEL,
+        device: Optional[str] = None,
+        hold_ms: int = DEFAULT_HOLD_MS,
+    ) -> None:
+        self._model_ref = model or DEFAULT_DEXTER_MODEL
+        self._device = device
+        self._hold_ms = hold_ms
+        self._runner: Any = None
+        self._fire_cls: Any = None
+        self._format_task_prompt: Any = None
+        self._thresholds: Tuple[float, float] = (0.6, 0.6)
+
+    def model_version(self) -> str:
+        return f"dexter:{self._model_ref}"
+
+    def _ensure_loaded(self) -> None:
+        if self._runner is not None:
+            return
+        try:
+            from dexter_model.episode import format_task_prompt  # type: ignore
+            from dexter_server.config import (  # type: ignore
+                CAPTURE_SIZES,
+                MODEL_REPO,
+                SETTINGS_FILE,
+            )
+            from dexter_server.model_settings import load_model_settings  # type: ignore
+            from dexter_server.runner import (  # type: ignore
+                Fire,
+                ModelRunner,
+                download_model_dir,
+            )
+        except ImportError as error:  # pragma: no cover - depends on host setup
+            raise RuntimeError(
+                "Dexter backend requires the Steelman Labs `dexter_server` package "
+                "on sys.path (run with the dexter venv): "
+                f"{error}"
+            ) from error
+
+        model_dir = Path(self._model_ref).expanduser()
+        if self._model_ref == MODEL_REPO or not model_dir.exists():
+            override = os.environ.get("ZENFORGE_DEXTER_MODEL_DIR")
+            model_dir = (
+                Path(override).expanduser() if override else download_model_dir()
+            )
+        settings = load_model_settings(model_dir / SETTINGS_FILE)
+        self._thresholds = (
+            float(settings.step_status.complete),
+            float(settings.step_status.impossible),
+        )
+        device = self._device or _select_dexter_device()
+        LOG.info("loading Dexter-1 model %s on %s", self._model_ref, device)
+        self._runner = ModelRunner.load(model_dir, device, CAPTURE_SIZES)
+        self._fire_cls = Fire
+        self._format_task_prompt = format_task_prompt
+        LOG.info("Dexter-1 model loaded on %s", device)
+
+    def predict(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        self._ensure_loaded()
+        observation = request.get("observation") or {}
+        width, height = _frame_size(request)
+        session_id = str(request.get("session_id") or "")
+        frame_seq = int(observation.get("seq") or 0)
+
+        jpeg = _dexter_jpeg_from_png_base64(observation.get("png_base64") or "")
+        states, times = _dexter_history(request, width, height)
+        instruction = str(request.get("instruction") or "").strip()
+        task = (
+            self._format_task_prompt(instruction, "pc", width, height)
+            if instruction
+            else instruction
+        )
+        fire = self._fire_cls(
+            jpegs=[jpeg],
+            states=states,
+            times=times,
+            instruction_start=times[0],
+            task=task,
+        )
+
+        import asyncio
+
+        started = now_ms()
+        result = asyncio.run(self._runner.fire(fire))
+        elapsed = max(0, now_ms() - started)
+        steps = dexter_actions_to_steps(
+            result.actions, width, height, hold_ms=self._hold_ms
+        )
+        status = dexter_status_to_status(
+            result.task_status, self._thresholds[0], self._thresholds[1]
+        )
+        deadline = now_ms() + max(DEFAULT_DEADLINE_MS, elapsed * 2 + 250)
+        return {
+            "session_id": session_id,
+            "frame_seq": frame_seq,
+            "deadline_ms": deadline,
+            "status": status,
+            "steps": steps,
+        }
+
+    def close(self) -> None:
+        self._runner = None
+
+
+def _dexter_available() -> bool:
+    try:
+        import dexter_server.runner  # type: ignore  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
 def _mlx_available() -> bool:
     try:
         import mlx_vlm  # type: ignore  # noqa: F401
@@ -625,13 +927,17 @@ def resolve_backend(
 ) -> VlaBackend:
     """Resolve a backend by name, honoring ``auto`` selection semantics.
 
-    ``auto`` picks MLX when ``mlx_vlm`` is importable on Apple Silicon, else
-    vLLM when a vLLM URL is configured, else the deterministic mock backend.
+    ``auto`` prefers Dexter-1 when ``dexter_server`` is importable, then MLX
+    when ``mlx_vlm`` is importable on Apple Silicon, then vLLM when a vLLM URL
+    is configured, and finally the deterministic mock backend.
     """
     choice = (name or "auto").strip().lower()
     env_vllm_url = vllm_url or os.environ.get("ZENFORGE_VLLM_URL")
 
     if choice == "auto":
+        if _dexter_available():
+            LOG.info("auto-selected dexter backend (dexter_server importable)")
+            return DexterVlaBackend(model=model or DEFAULT_DEXTER_MODEL)
         is_apple_silicon = platform.system() == "Darwin" and platform.machine() == "arm64"
         if is_apple_silicon and _mlx_available():
             LOG.info("auto-selected mlx backend (Apple Silicon with mlx_vlm)")
@@ -640,15 +946,17 @@ def resolve_backend(
             LOG.info("auto-selected vllm backend (%s)", env_vllm_url)
             return VllmVlaBackend(model=model or DEFAULT_VLLM_MODEL, vllm_url=env_vllm_url)
         LOG.warning(
-            "auto-selected mock backend: no MLX runtime and no ZENFORGE_VLLM_URL configured; "
+            "auto-selected mock backend: no Dexter/MLX runtime and no ZENFORGE_VLLM_URL configured; "
             "predictions are deterministic placeholders"
         )
         return MockVlaBackend(model=model or "mock-vla-v1")
 
+    if choice == "dexter":
+        return DexterVlaBackend(model=model or DEFAULT_DEXTER_MODEL)
     if choice == "mlx":
         return MlxVlaBackend(model=model or DEFAULT_MLX_MODEL)
     if choice == "vllm":
         return VllmVlaBackend(model=model or DEFAULT_VLLM_MODEL, vllm_url=env_vllm_url or DEFAULT_VLLM_URL)
     if choice == "mock":
         return MockVlaBackend(model=model or "mock-vla-v1")
-    raise ValueError(f"unknown backend {name!r}; expected one of auto|mlx|vllm|mock")
+    raise ValueError(f"unknown backend {name!r}; expected one of auto|dexter|mlx|vllm|mock")
