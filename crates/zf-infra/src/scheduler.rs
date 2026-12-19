@@ -30,7 +30,11 @@ const DEFAULT_VLA_WORKER_ID: &str = "local-vla";
 /// Endpoint the default local VLA worker listens on.
 const DEFAULT_VLA_ENDPOINT: &str = "http://127.0.0.1:8765";
 /// Default model reference passed to the local VLA worker.
-const DEFAULT_VLA_MODEL_REF: &str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit";
+const DEFAULT_VLA_MODEL_REF: &str = "SteelmanLabs/Dexter-1-0.8B";
+/// Memory budget (MiB) reserved for the default Dexter-1 VLA worker.
+const DEFAULT_VLA_MEMORY_MB: u64 = 4_800;
+/// Port passed to the default local VLA worker.
+const DEFAULT_VLA_PORT: &str = "8765";
 /// Free memory (MiB) below which only the minimum swarm concurrency is safe.
 const MIN_FREE_MEMORY_MB: u64 = 4_096;
 /// Free memory (MiB) that buys each additional concurrent swarm slot.
@@ -360,7 +364,8 @@ impl InfraManager {
             let running_match = running_ref
                 .map(|reference| model.model_ref == reference)
                 .unwrap_or(false);
-            (locality, running_match)
+            let primary_default = model.model_ref == DEFAULT_VLA_MODEL_REF;
+            (locality, running_match, primary_default)
         });
         candidates.pop()
     }
@@ -493,17 +498,51 @@ fn default_vla_worker_spec(
         "ZF_VLA_MODEL_REF".to_string(),
         DEFAULT_VLA_MODEL_REF.to_string(),
     );
+
+    // When Steelman Labs' Dexter-1 venv is installed, run the worker through
+    // it so `dexter_server` + MLX are on `sys.path`; otherwise fall back to
+    // the system Python with backend auto-detection.
+    let dexter_python = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".zenforge/workers/dexter/src/server/.venv/bin/python"))
+        .filter(|python| python.is_file());
+    let (command, mut args) = match dexter_python {
+        Some(python) => (
+            python.display().to_string(),
+            vec![
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                DEFAULT_VLA_PORT.to_string(),
+                "--backend".to_string(),
+                "dexter".to_string(),
+                "--model".to_string(),
+                DEFAULT_VLA_MODEL_REF.to_string(),
+            ],
+        ),
+        None => (
+            "python3".to_string(),
+            vec![
+                "--port".to_string(),
+                DEFAULT_VLA_PORT.to_string(),
+                "--backend".to_string(),
+                "auto".to_string(),
+            ],
+        ),
+    };
+    args.insert(0, script_path.display().to_string());
+
     Ok(ManagedWorkerSpec {
         id: DEFAULT_VLA_WORKER_ID.to_string(),
         name: "Local VLA Worker".to_string(),
         kind: "vla-worker".to_string(),
-        command: "python3".to_string(),
-        args: vec![script_path.display().to_string()],
+        command,
+        args,
         cwd: Some(cwd),
         env,
         endpoint: DEFAULT_VLA_ENDPOINT.to_string(),
         health_path: "/health".to_string(),
-        memory_mb: 5_600,
+        memory_mb: DEFAULT_VLA_MEMORY_MB,
         backend: hardware.primary_local_backend,
         model_ref: DEFAULT_VLA_MODEL_REF.to_string(),
     })
@@ -513,7 +552,7 @@ fn default_vla_worker_spec(
 mod tests {
     use super::*;
     use crate::hardware::{AcceleratorInfo, HardwareProfile};
-    use crate::registry::{LOCAL_VLA_QWEN_VL_ID, ModelRegistry};
+    use crate::registry::{LOCAL_VLA_DEXTER_ID, ModelRegistry};
     use chrono::Utc;
 
     fn hardware(cores: usize, budget_mb: u64, backend: ComputeBackend) -> HardwareProfile {
@@ -548,7 +587,7 @@ mod tests {
             health_path: "/health".into(),
             memory_mb,
             backend: ComputeBackend::Metal,
-            model_ref: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit".into(),
+            model_ref: "SteelmanLabs/Dexter-1-0.8B".into(),
         }
     }
 
@@ -610,7 +649,7 @@ mod tests {
 
         let (endpoint, _shutdown) = health_server().await;
         let workers = WorkerManager::new();
-        workers.register(vla_spec("local-vla", endpoint, 5_600));
+        workers.register(vla_spec("local-vla", endpoint, DEFAULT_VLA_MEMORY_MB));
         workers.start("local-vla", 8_000, None).await.unwrap();
         let manager = InfraManager::with_hardware(
             hw,
@@ -618,7 +657,7 @@ mod tests {
             workers,
         );
         let decision = manager.route(&req);
-        assert_eq!(decision.model_id, LOCAL_VLA_QWEN_VL_ID);
+        assert_eq!(decision.model_id, LOCAL_VLA_DEXTER_ID);
         assert_eq!(decision.backend, ComputeBackend::Metal);
         assert_eq!(decision.worker_id.as_deref(), Some("local-vla"));
         assert!(decision.endpoint.is_some());
@@ -630,7 +669,7 @@ mod tests {
         let hw = hardware(10, 24_000, ComputeBackend::Metal);
         let (endpoint, _shutdown) = health_server().await;
         let workers = WorkerManager::new();
-        workers.register(vla_spec("local-vla", endpoint, 5_600));
+        workers.register(vla_spec("local-vla", endpoint, DEFAULT_VLA_MEMORY_MB));
         workers.start("local-vla", 8_000, None).await.unwrap();
         let manager = InfraManager::with_hardware(
             hw,
@@ -644,7 +683,7 @@ mod tests {
             latency_sensitive: false,
             min_context_window: Some(8_192),
         });
-        assert_eq!(decision.model_id, LOCAL_VLA_QWEN_VL_ID);
+        assert_eq!(decision.model_id, LOCAL_VLA_DEXTER_ID);
         assert!(!decision.fallback_used);
         assert_eq!(decision.backend, ComputeBackend::Metal);
         assert_eq!(decision.worker_id.as_deref(), Some("local-vla"));
