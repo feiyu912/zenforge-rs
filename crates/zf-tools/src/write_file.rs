@@ -54,6 +54,11 @@ impl Tool for WriteFileTool {
             .and_then(Value::as_str)
             .ok_or_else(|| ZfError::Tool("missing string field `content`".into()))?;
         let target = paths::resolve_in_root_allow_missing(&self.root, path)?;
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(ZfError::Io)?;
+        }
         tokio::fs::write(&target, content.as_bytes())
             .await
             .map_err(ZfError::Io)?;

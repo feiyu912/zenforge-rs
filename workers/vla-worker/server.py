@@ -155,8 +155,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         backend = resolve_backend(args.backend, model=args.model, vllm_url=args.vllm_url)
+        if hasattr(backend, "warmup"):
+            LOG.info("warming up backend=%s model=%s...", backend.name, backend.model_version())
+            backend.warmup()
+            LOG.info("backend=%s warmup complete", backend.name)
     except Exception as error:  # noqa: BLE001
-        LOG.error("failed to resolve backend: %s", error)
+        LOG.error("failed to initialize backend: %s", error)
         return 1
 
     server = WorkerHTTPServer((args.host, args.port), backend, args.bearer_token)

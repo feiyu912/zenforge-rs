@@ -919,6 +919,9 @@ class DexterVlaBackend(VlaBackend):
             "steps": steps,
         }
 
+    def warmup(self) -> None:
+        self._ensure_loaded()
+
     def close(self) -> None:
         self._runner = None
 
