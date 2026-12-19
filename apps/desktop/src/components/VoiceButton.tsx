@@ -1,6 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Mic } from 'lucide-react';
-import { useVoiceInput, type VoiceLocale } from '../voice';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Mic, Radio } from 'lucide-react';
+import {
+  useVoiceInput,
+  type VoiceInputControl,
+  type VoiceLocale,
+} from '../voice';
 
 export interface VoiceButtonProps {
   locale?: VoiceLocale;
@@ -11,6 +15,13 @@ export interface VoiceButtonProps {
   className?: string;
   /** Hide the 中/EN locale toggle when the host supplies its own control. */
   hideLocaleToggle?: boolean;
+  /** Continuous hands-free live voice mode (auto restart + pause auto-send). */
+  handsFree?: boolean;
+  onHandsFreeChange?: (next: boolean) => void;
+  /** Called once controls exist so the host can start/stop listening. */
+  onControl?: (control: VoiceInputControl) => void;
+  /** Notifies the host whenever listening toggles on/off. */
+  onListeningChange?: (listening: boolean) => void;
 }
 
 const BAR_COUNT = 4;
@@ -38,20 +49,46 @@ export function VoiceButton({
   onFinal,
   className,
   hideLocaleToggle,
+  handsFree = false,
+  onHandsFreeChange,
+  onControl,
+  onListeningChange,
 }: VoiceButtonProps) {
   const [innerLocale, setInnerLocale] = useState<VoiceLocale>('zh-CN');
   const locale = localeProp ?? innerLocale;
 
-  const { supported, listening, level, error, engine, toggle } = useVoiceInput({
+  const { supported, listening, level, error, engine, start, stop, toggle } = useVoiceInput({
     locale,
     onPartial,
     onFinal,
+    onListeningChange,
   });
 
   const [hovered, setHovered] = useState(false);
   const [showError, setShowError] = useState(false);
   const [phase, setPhase] = useState(0);
   const rafRef = useRef<number | null>(null);
+
+  // Hand imperative controls up to the host (ChatView), stable per render.
+  const controlRef = useRef<VoiceInputControl>({ supported, listening, engine, start, stop });
+  controlRef.current = { supported, listening, engine, start, stop };
+  const onControlRef = useRef(onControl);
+  onControlRef.current = onControl;
+  useEffect(() => {
+    onControlRef.current?.({
+      get supported() {
+        return controlRef.current.supported;
+      },
+      get listening() {
+        return controlRef.current.listening;
+      },
+      get engine() {
+        return controlRef.current.engine;
+      },
+      start: () => controlRef.current.start(),
+      stop: () => controlRef.current.stop(),
+    });
+  }, []);
 
   // Smoothly re-render the waveform while listening so bars animate.
   useEffect(() => {
@@ -99,6 +136,10 @@ export function VoiceButton({
     }
   };
 
+  const toggleHandsFree = useCallback(() => {
+    onHandsFreeChange?.(!handsFree);
+  }, [handsFree, onHandsFreeChange]);
+
   const bars = useMemo(
     () =>
       Array.from({ length: BAR_COUNT }, (_, i) => ({
@@ -114,14 +155,16 @@ export function VoiceButton({
 
   const tooltip = !supported
     ? 'Voice input is not available in this environment.'
-    : listening
-      ? `Listening · click to stop (${engineLabel})`
-      : `Voice input · ${engineLabel} (click or press to start)`;
+    : handsFree
+      ? `Live voice is on · ${listening ? 'listening' : 'resuming'} (${engineLabel})`
+      : listening
+        ? `Listening · click to stop (${engineLabel})`
+        : `Voice input · ${engineLabel} (click or press to start)`;
 
   return (
     <div className={`zf-voice-root${className ? ` ${className}` : ''}`}>
       <div
-        className={`zf-voice-shell${listening ? ' is-listening' : ''}${!supported ? ' is-unsupported' : ''}`}
+        className={`zf-voice-shell${listening ? ' is-listening' : ''}${handsFree ? ' is-handsfree' : ''}${!supported ? ' is-unsupported' : ''}`}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
       >
@@ -149,6 +192,18 @@ export function VoiceButton({
           )}
         </button>
 
+        <button
+          type="button"
+          className={`zf-voice-handsfree${handsFree ? ' is-on' : ''}`}
+          onClick={toggleHandsFree}
+          disabled={!supported}
+          aria-pressed={handsFree}
+          aria-label="Toggle hands-free live voice"
+          title="Hands-Free Live Voice (⌥Space) · auto-sends after 1.5s pause"
+        >
+          <Radio size={13} strokeWidth={2.1} aria-hidden="true" />
+        </button>
+
         {!hideLocaleToggle && supported ? (
           <button
             type="button"
@@ -163,8 +218,12 @@ export function VoiceButton({
 
         {(hovered || listening) && supported ? (
           <span className="zf-voice-tip" role="tooltip">
-            {listening ? 'Listening… click to stop' : engineLabel}
-            {listening ? '' : ` · ${localeLabel}`}
+            {handsFree
+              ? `Live · ${listening ? 'listening' : 'resuming'}`
+              : listening
+                ? 'Listening… click to stop'
+                : engineLabel}
+            {listening || handsFree ? '' : ` · ${localeLabel}`}
           </span>
         ) : null}
       </div>

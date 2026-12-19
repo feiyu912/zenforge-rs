@@ -4,17 +4,27 @@ export type VoiceEngine = 'macos' | 'web' | 'none';
 export type VoiceLocale = 'zh-CN' | 'en-US';
 
 export interface VoiceEvent {
-  type: 'status' | 'level' | 'partial' | 'final' | 'error';
+  type: 'status' | 'level' | 'partial' | 'final' | 'error' | 'hotkey';
   state?: 'listening' | 'idle';
   level?: number;
   text?: string;
   message?: string;
+  action?: string;
+}
+
+export type VoiceHudState = 'listening' | 'working' | 'idle';
+
+export interface VoiceHudPayload {
+  visible: boolean;
+  state: VoiceHudState;
+  text: string;
 }
 
 export interface UseVoiceInputOptions {
   locale?: VoiceLocale;
   onPartial?: (text: string) => void;
   onFinal?: (text: string) => void;
+  onListeningChange?: (listening: boolean) => void;
 }
 
 export interface UseVoiceInputResult {
@@ -28,8 +38,24 @@ export interface UseVoiceInputResult {
   toggle: () => void;
 }
 
+/** Imperative controls exposed from VoiceButton so a parent (ChatView)
+ * can drive continuous hands-free listening without duplicating the hook. */
+export interface VoiceInputControl {
+  supported: boolean;
+  listening: boolean;
+  engine: VoiceEngine;
+  start: () => void;
+  stop: () => void;
+}
+
 interface ZfVoiceHandler {
-  postMessage: (message: { action: 'start' | 'stop'; locale?: string }) => void;
+  postMessage: (message: {
+    action: 'start' | 'stop' | 'hud';
+    locale?: string;
+    visible?: boolean;
+    state?: VoiceHudState;
+    text?: string;
+  }) => void;
 }
 
 interface SpeechRecognitionAlt {
@@ -76,8 +102,71 @@ export function detectVoiceEngine(): VoiceEngine {
   return 'none';
 }
 
+// Event handlers registered by mounted voice hooks — `{ type: 'hotkey' }`
+// events are fanned out separately, everything else goes to the active hook.
+const hotkeyListeners = new Set<(action: string) => void>();
+const voiceEventListeners = new Set<(event: VoiceEvent) => void>();
+
+function ensureBridge() {
+  if (typeof window === 'undefined') return;
+  if (_bridgeInstalled) return;
+  _bridgeInstalled = true;
+  window.__zfVoiceEvent = (event: VoiceEvent) => {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'hotkey') {
+      const action = typeof event.action === 'string' ? event.action : '';
+      if (!action) return;
+      for (const listener of Array.from(hotkeyListeners)) {
+        try {
+          listener(action);
+        } catch {
+          // a listener must never break the event bridge
+        }
+      }
+      return;
+    }
+    for (const listener of Array.from(voiceEventListeners)) {
+      try {
+        listener(event);
+      } catch {
+        // a listener must never break the event bridge
+      }
+    }
+  };
+}
+
+let _bridgeInstalled = false;
+
+/** Mirror hands-free status to the native floating HUD (no-op in browser). */
+export function sendVoiceHud(payload: VoiceHudPayload): void {
+  if (typeof window === 'undefined') return;
+  const browserWindow = window as any;
+  const handler = browserWindow.webkit?.messageHandlers?.zfVoice;
+  if (!handler || typeof handler.postMessage !== 'function') return;
+  try {
+    handler.postMessage({
+      action: 'hud',
+      visible: payload.visible,
+      state: payload.state,
+      text: payload.text,
+    });
+  } catch {
+    // HUD bridge is best-effort
+  }
+}
+
+/** Subscribe to global hotkey actions emitted by the macOS shell. */
+export function onVoiceHotkey(handler: (action: string) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  ensureBridge();
+  hotkeyListeners.add(handler);
+  return () => {
+    hotkeyListeners.delete(handler);
+  };
+}
+
 export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInputResult {
-  const { locale = 'zh-CN', onPartial, onFinal } = options;
+  const { locale = 'zh-CN', onPartial, onFinal, onListeningChange } = options;
 
   const [engine] = useState<VoiceEngine>(() => detectVoiceEngine());
   const [listening, setListening] = useState(false);
@@ -91,14 +180,21 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
   onPartialRef.current = onPartial;
   const onFinalRef = useRef(onFinal);
   onFinalRef.current = onFinal;
+  const onListeningChangeRef = useRef(onListeningChange);
+  onListeningChangeRef.current = onListeningChange;
 
   const webRecRef = useRef<SpeechRecognitionAlt | null>(null);
   const listeningRef = useRef(false);
   listeningRef.current = listening;
 
+  const setListeningState = useCallback((next: boolean) => {
+    setListening((prev) => (prev === next ? prev : next));
+    onListeningChangeRef.current?.(next);
+  }, []);
+
   const stop = useCallback(() => {
     setLevel(0);
-    setListening(false);
+    setListeningState(false);
     const native = nativeVoiceHandler();
     if (native) {
       try {
@@ -124,7 +220,7 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
         }
       }
     }
-  }, []);
+  }, [setListeningState]);
 
   const start = useCallback(() => {
     setError(null);
@@ -180,25 +276,25 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
               : `Speech recognition error: ${code}`;
         setError(message);
         setLevel(0);
-        setListening(false);
+        setListeningState(false);
         webRecRef.current = null;
       };
 
       rec.onend = () => {
         webRecRef.current = null;
         setLevel(0);
-        setListening(false);
+        setListeningState(false);
       };
 
       rec.start();
       webRecRef.current = rec;
-      setListening(true);
+      setListeningState(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to start voice input.');
       webRecRef.current = null;
-      setListening(false);
+      setListeningState(false);
     }
-  }, []);
+  }, [setListeningState]);
 
   const toggle = useCallback(() => {
     if (listeningRef.current) {
@@ -208,18 +304,20 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
     }
   }, [start, stop]);
 
-  // Native bridge events: window.__zfVoiceEvent(...)
+  // Native bridge events: window.__zfVoiceEvent(...), routed via the shared
+  // bridge so hotkey listeners and the voice hook can coexist.
   useEffect(() => {
     if (engine !== 'macos') return;
+    ensureBridge();
     const handler = (event: VoiceEvent) => {
       if (!event || typeof event !== 'object') return;
       switch (event.type) {
         case 'status':
           if (event.state === 'listening') {
-            setListening(true);
+            setListeningState(true);
             setError(null);
           } else {
-            setListening(false);
+            setListeningState(false);
             setLevel(0);
           }
           break;
@@ -239,13 +337,11 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
           break;
       }
     };
-    window.__zfVoiceEvent = handler;
+    voiceEventListeners.add(handler);
     return () => {
-      if (window.__zfVoiceEvent === handler) {
-        delete window.__zfVoiceEvent;
-      }
+      voiceEventListeners.delete(handler);
     };
-  }, [engine]);
+  }, [engine, setListeningState]);
 
   // Ensure the microphone is released on unmount.
   useEffect(() => {

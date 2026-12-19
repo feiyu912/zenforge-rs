@@ -61,9 +61,20 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
             start(locale: locale)
         case "stop":
             stop()
+        case "hud":
+            let visible = (body["visible"] as? Bool) ?? false
+            let state = (body["state"] as? String) ?? "idle"
+            let text = (body["text"] as? String) ?? ""
+            DispatchQueue.main.async {
+                FloatingVoiceHUD.shared.update(visible: visible, state: state, text: text)
+            }
         default:
             break
         }
+    }
+
+    func emitHotkey(_ action: String) {
+        emit(["type": "hotkey", "action": action])
     }
 
     // MARK: Start / stop
@@ -255,6 +266,144 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
+    }
+}
+
+// MARK: - Non-activating floating HUD ("live voice" trades display)
+
+/// Small frosted capsule pinned to the top-center of the active screen. Shown
+/// while hands-free voice mode is active so the user knows the mic is live
+/// even when another app is frontmost. Never steals focus or mouse events.
+final class FloatingVoiceHUD {
+    static let shared = FloatingVoiceHUD()
+
+    private let panel: NSPanel
+    private let effectView: NSVisualEffectView
+    private let dotView: NSView
+    private let label: NSTextField
+    private var isVisible = false
+
+    private let capsuleHeight: CGFloat = 34
+    private let maxWidth: CGFloat = 460
+
+    private init() {
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: capsuleHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isReleasedWhenClosed = false
+
+        effectView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 200, height: capsuleHeight))
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 17
+        effectView.layer?.masksToBounds = true
+        effectView.autoresizingMask = [.width, .height]
+
+        dotView = NSView(frame: NSRect(x: 12, y: 12, width: 10, height: 10))
+        dotView.wantsLayer = true
+        dotView.layer?.cornerRadius = 5
+        dotView.layer?.backgroundColor = NSColor.systemGray.cgColor
+
+        label = NSTextField(labelWithString: "")
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        label.cell?.truncatesLastVisibleLine = true
+        label.isEditable = false
+        label.isSelectable = false
+        label.drawsBackground = false
+        label.isBezeled = false
+        label.frame = NSRect(x: 30, y: 8, width: 160, height: 18)
+
+        effectView.addSubview(dotView)
+        effectView.addSubview(label)
+        panel.contentView = effectView
+    }
+
+    func update(visible: Bool, state: String, text: String) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.update(visible: visible, state: state, text: text)
+            }
+            return
+        }
+
+        if !visible {
+            hide()
+            return
+        }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        label.stringValue = trimmed
+        applyStatusColor(state)
+
+        // Size the capsule to the label content, bounded to maxWidth.
+        let measured = (trimmed as NSString).size(withAttributes: [.font: label.font as Any]).width
+        let textWidth = min(maxWidth - 30 - 12, max(60, ceil(measured)))
+        let width = min(maxWidth, textWidth + 30 + 12)
+        let labelHeight = 18.0
+        let labelY = (capsuleHeight - CGFloat(labelHeight)) / 2
+
+        let frame = NSRect(x: 0, y: 0, width: width, height: capsuleHeight)
+        panel.setFrame(frame, display: true)
+        effectView.frame = NSRect(x: 0, y: 0, width: width, height: capsuleHeight)
+        dotView.frame = NSRect(x: 12, y: (capsuleHeight - 10) / 2, width: 10, height: 10)
+        label.frame = NSRect(x: 30, y: labelY, width: textWidth, height: CGFloat(labelHeight))
+
+        positionAtTopCenter(width: width)
+
+        if !isVisible {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            isVisible = true
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                panel.animator().alphaValue = 1
+            }
+        } else {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func applyStatusColor(_ state: String) {
+        let color: NSColor
+        switch state {
+        case "listening":
+            color = .systemGreen
+        case "working":
+            color = .systemOrange
+        default:
+            color = .systemGray
+        }
+        dotView.layer?.backgroundColor = color.cgColor
+    }
+
+    private func positionAtTopCenter(width: CGFloat) {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else { return }
+        let x = visible.midX - width / 2
+        let y = visible.maxY - capsuleHeight - 18
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+
+    private func hide() {
+        guard isVisible else { return }
+        isVisible = false
+        panel.orderOut(nil)
     }
 }
 
@@ -520,7 +669,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
     private var lastEscAt: Date?
+    private var lastHotkeyAt: Date?
+    private var lastHotkeyToggleAt: Date?
     private let doubleEscWindow: TimeInterval = 0.45
+    private let hotkeyDebounce: TimeInterval = 0.25
 
     private func installDoubleEscMonitor() {
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -533,6 +685,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     private func handleKeyDown(_ event: NSEvent) {
+        // Option + Space (virtual key code 49) toggles hands-free voice mode
+        // from any app. Debounced so a held key never flickers the mode.
+        if event.keyCode == 49, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .option {
+            let now = Date()
+            if let last = lastHotkeyAt, now.timeIntervalSince(last) < hotkeyDebounce { return }
+            lastHotkeyAt = now
+            if let lastToggle = lastHotkeyToggleAt, now.timeIntervalSince(lastToggle) < hotkeyDebounce { return }
+            lastHotkeyToggleAt = now
+            voice?.emitHotkey("toggle_handsfree")
+            return
+        }
+
         // Virtual key code 53 is Escape on every macOS keyboard layout.
         guard event.keyCode == 53 else { return }
         let now = Date()
@@ -601,6 +765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func applicationWillTerminate(_ notification: Notification) {
         removeDoubleEscMonitor()
+        FloatingVoiceHUD.shared.update(visible: false, state: "idle", text: "")
         voice?.stop()
         server.stop()
     }

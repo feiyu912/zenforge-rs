@@ -26,6 +26,12 @@ import {
 import { Markdown } from './Markdown';
 import { VoiceButton } from './VoiceButton';
 import {
+  onVoiceHotkey,
+  sendVoiceHud,
+  type VoiceInputControl,
+  type VoiceHudState,
+} from '../voice';
+import {
   ImageAttachmentStrip,
   ImageLightbox,
   ImageThumbRow,
@@ -2010,6 +2016,11 @@ function PillComposer({
   onPickSlashCommand,
   skills,
   taRef,
+  handsFree,
+  onHandsFreeChange,
+  onVoiceControl,
+  onVoiceListeningChange,
+  onVoiceText,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -2036,6 +2047,11 @@ function PillComposer({
   onPickSlashCommand: (item: SlashMenuItem, rest: string) => void;
   skills: SkillInfo[];
   taRef: React.RefObject<HTMLTextAreaElement | null>;
+  handsFree: boolean;
+  onHandsFreeChange: (next: boolean) => void;
+  onVoiceControl: (control: VoiceInputControl) => void;
+  onVoiceListeningChange: (listening: boolean) => void;
+  onVoiceText: (text: string) => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -2205,6 +2221,15 @@ function PillComposer({
   return (
     <div className="zf-composer-wrap">
       <div style={{ maxWidth: 820, margin: '0 auto' }}>
+        {handsFree ? (
+          <div className="zf-handsfree-bar" role="status" aria-live="polite">
+            <span className="zf-handsfree-dot" aria-hidden="true" />
+            <span className="zf-handsfree-label">Live Voice</span>
+            <span className="zf-handsfree-sub">
+              speak naturally, pauses auto-send · ⌥Space to stop
+            </span>
+          </div>
+        ) : null}
         <div style={{ position: 'relative' }}>
           {showSlash && (
             <SlashCommandMenu
@@ -2752,14 +2777,20 @@ function PillComposer({
                 </button>
 
                 <VoiceButton
+                  handsFree={handsFree}
+                  onHandsFreeChange={onHandsFreeChange}
+                  onControl={onVoiceControl}
+                  onListeningChange={onVoiceListeningChange}
                   onPartial={(text) => {
                     const clean = text.trim();
                     if (!clean) return;
+                    onVoiceText(clean);
                     onChange(clean);
                   }}
                   onFinal={(text) => {
                     const clean = text.trim();
                     if (!clean) return;
+                    onVoiceText(clean);
                     onChange(clean);
                   }}
                 />
@@ -2859,6 +2890,25 @@ export function ChatView(props: Props) {
   const stickToBottomRef = useRef(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [bots, setBots] = useState<BotInfo[]>([]);
+
+  // ---------- Hands-free live voice mode (no TTS) ----------
+  const [handsFree, setHandsFree] = useState(false);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const voiceControlRef = useRef<VoiceInputControl | null>(null);
+  const handsFreeRef = useRef(handsFree);
+  handsFreeRef.current = handsFree;
+  const streaming = isStreaming || liveState.isStreaming;
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+  const voiceListeningRef = useRef(voiceListening);
+  voiceListeningRef.current = voiceListening;
+  const inputRefLatest = useRef(input);
+  inputRefLatest.current = input;
+  const submitRef = useRef<(overrideRaw?: string, forceSubmit?: boolean) => void>(() => {});
+  const autoSendTimerRef = useRef<number | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
+  const pendingSendRef = useRef<string | null>(null);
+  const inputDirtyRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -3039,7 +3089,149 @@ export function ChatView(props: Props) {
     setShowJumpBottom(false);
     onSubmit(prompt, images.length > 0 ? images : undefined, optimisticImages);
     setInput('');
+    inputDirtyRef.current = false;
     clearPendingImages();
+  };
+  submitRef.current = submit;
+
+  // ---------- Hands-free live voice orchestration ----------
+  const clearAutoSendTimer = () => {
+    if (autoSendTimerRef.current != null) {
+      window.clearTimeout(autoSendTimerRef.current);
+      autoSendTimerRef.current = null;
+    }
+  };
+  const clearRestartTimer = () => {
+    if (restartTimerRef.current != null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  };
+
+  const startListeningIfIdle = () => {
+    const control = voiceControlRef.current;
+    if (control?.supported && !control.listening) {
+      control.start();
+    }
+  };
+
+  // Global ⌥Space hotkey from the macOS shell toggles hands-free mode.
+  useEffect(() => {
+    return onVoiceHotkey((action) => {
+      if (action === 'toggle_handsfree') {
+        setHandsFree((prev) => !prev);
+      }
+    });
+  }, []);
+
+  // Start listening on enable; stop + hide HUD on disable.
+  useEffect(() => {
+    if (handsFree) {
+      clearRestartTimer();
+      startListeningIfIdle();
+    } else {
+      clearAutoSendTimer();
+      clearRestartTimer();
+      if (pendingSendRef.current != null) {
+        // User toggled off hands-free while a transcript was queued.
+        setInput(pendingSendRef.current);
+        pendingSendRef.current = null;
+      }
+      voiceControlRef.current?.stop();
+      sendVoiceHud({ visible: false, state: 'idle', text: '' });
+    }
+  }, [handsFree]);
+
+  // Keep listening continuously: when a segment ends (SFSpeechRecognizer ~50s
+  // cap or a final result) restart after a short settle while hands-free is on.
+  useEffect(() => {
+    if (!handsFree) return;
+    if (voiceListening) {
+      clearRestartTimer();
+      pendingSendRef.current = null;
+      return;
+    }
+    if (streaming) return;
+    clearRestartTimer();
+    restartTimerRef.current = window.setTimeout(() => {
+      restartTimerRef.current = null;
+      if (!handsFreeRef.current || streamingRef.current) return;
+      startListeningIfIdle();
+    }, 350);
+    return clearRestartTimer;
+  }, [handsFree, voiceListening, streaming]);
+
+  // Silence auto-send (1500ms). A transcript update marks the input dirty; the
+  // debounce arms on it and sends after 1.5s of quiet. Text typed during
+  // `streaming` is queued until the reply finishes.
+  useEffect(() => {
+    if (!handsFree) return;
+    const text = input.trim();
+    if (!text) {
+      clearAutoSendTimer();
+      return;
+    }
+    if (!inputDirtyRef.current) return;
+    if (streaming) {
+      // Hold the transcript; send it as soon as the run settles.
+      if (pendingSendRef.current == null) pendingSendRef.current = text;
+      return;
+    }
+    clearAutoSendTimer();
+    autoSendTimerRef.current = window.setTimeout(() => {
+      autoSendTimerRef.current = null;
+      if (!handsFreeRef.current || streamingRef.current) return;
+      const pending = inputRefLatest.current.trim();
+      if (!pending) return;
+      pendingSendRef.current = null;
+      inputDirtyRef.current = false;
+      submitRef.current(pending);
+    }, 1500);
+    return clearAutoSendTimer;
+    // Depend on `input` and `voiceListening` so every partial transcript
+    // update restarts the debounce.
+  }, [input, handsFree, voiceListening, streaming]);
+
+  // Once a queued prompt can be sent (reply finished), send it right away or
+  // keep listening for the next command.
+  useEffect(() => {
+    if (!handsFree || streaming) return;
+    const queued = pendingSendRef.current;
+    if (queued) {
+      pendingSendRef.current = null;
+      inputDirtyRef.current = false;
+      submitRef.current(queued);
+    }
+  }, [handsFree, streaming]);
+
+  // Continuous HUD sync: live partial while speaking, working while executing,
+  // or idle prompt while still listening.
+  useEffect(() => {
+    if (!handsFree) return;
+    if (streaming) {
+      sendVoiceHud({ visible: true, state: 'working', text: 'Working · Esc×2 to stop' });
+      return;
+    }
+    const partial = input.trim();
+    const state: VoiceHudState = voiceListening ? 'listening' : 'idle';
+    const text = partial ? partial : 'Listening · ⌥Space to pause';
+    sendVoiceHud({ visible: true, state, text });
+  }, [handsFree, voiceListening, input, streaming]);
+
+  const handleVoiceControl = (control: VoiceInputControl) => {
+    voiceControlRef.current = control;
+  };
+  const handleVoiceListeningChange = (listening: boolean) => {
+    setVoiceListening(listening);
+  };
+  // Voice transcript updates replace the composer text; mark the input dirty
+  // so the debounce only arms on real speech, not on sent/cleared prompts.
+  const handleVoiceText = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    inputDirtyRef.current = true;
+    pendingSendRef.current = null;
+    setInput(clean);
   };
 
   const composer = (
@@ -3069,6 +3261,11 @@ export function ChatView(props: Props) {
       onPickSlashCommand={pickSlashCommand}
       skills={skills ?? []}
       taRef={inputRef}
+      handsFree={handsFree}
+      onHandsFreeChange={setHandsFree}
+      onVoiceControl={handleVoiceControl}
+      onVoiceListeningChange={handleVoiceListeningChange}
+      onVoiceText={handleVoiceText}
     />
   );
 
@@ -3202,7 +3399,6 @@ export function ChatView(props: Props) {
   }
 
   const title = activeRun?.title || history?.title || activeRunId;
-  const streaming = isStreaming || liveState.isStreaming;
   const status = streaming ? 'running' : (activeRun?.status ?? history?.status ?? 'idle');
   const workspaceLabel = basename(activeRun?.workspace || history?.workspace || activeWorkspace);
 
