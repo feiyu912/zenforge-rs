@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zenforge-vla-worker"
+version = "0.1.0"
+description = "ZenForge dual-backend VLA inference worker (MLX / vLLM / mock) speaking zf-computer-use's /health + /predict HTTP contract."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+mlx = ["mlx-vlm>=0.1.0", "pillow>=10.0.0"]
+vllm = ["pillow>=10.0.0"]
+
+[tool.setuptools]
+py-modules = ["backends", "server"]
