@@ -278,6 +278,7 @@ pub fn parse_mem_total_mb(meminfo: &str) -> Option<u64> {
 }
 
 /// Converts a byte count to whole MiB.
+#[allow(dead_code)]
 fn bytes_to_mb(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
