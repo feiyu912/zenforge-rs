@@ -156,6 +156,8 @@ fn apply_overrides(spec: &ManagedWorkerSpec, o: &WorkerStartOverrides) -> Manage
 }
 struct WorkerRuntime {
     spec: ManagedWorkerSpec,
+    active_endpoint: Option<String>,
+    active_model_ref: Option<String>,
     state: WorkerState,
     pid: Option<u32>,
     child: Option<tokio::process::Child>,
@@ -170,6 +172,8 @@ impl WorkerRuntime {
     fn new(spec: ManagedWorkerSpec) -> Self {
         Self {
             spec,
+            active_endpoint: None,
+            active_model_ref: None,
             state: WorkerState::Stopped,
             pid: None,
             child: None,
@@ -187,8 +191,14 @@ impl WorkerRuntime {
             name: self.spec.name.clone(),
             kind: self.spec.kind.clone(),
             backend: self.spec.backend,
-            model_ref: self.spec.model_ref.clone(),
-            endpoint: self.spec.endpoint.clone(),
+            model_ref: self
+                .active_model_ref
+                .clone()
+                .unwrap_or_else(|| self.spec.model_ref.clone()),
+            endpoint: self
+                .active_endpoint
+                .clone()
+                .unwrap_or_else(|| self.spec.endpoint.clone()),
             memory_mb: self.spec.memory_mb,
             state: self.state,
             pid: self.pid,
@@ -340,6 +350,8 @@ impl WorkerManager {
             .health_timeout_ms
             .unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS);
         let spec = apply_overrides(&worker.spec, &overrides);
+        worker.active_endpoint = Some(spec.endpoint.clone());
+        worker.active_model_ref = Some(spec.model_ref.clone());
         worker.state = WorkerState::Starting;
         worker.last_error = None;
         Ok((spec, timeout_ms))
