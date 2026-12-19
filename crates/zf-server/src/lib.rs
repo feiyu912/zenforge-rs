@@ -54,6 +54,7 @@ pub mod bots_watch;
 pub mod computer_use;
 pub mod cycling_model;
 pub mod images;
+pub mod infra_api;
 pub mod mcp_api;
 pub mod memory_tools;
 pub mod model_config;
@@ -284,6 +285,10 @@ pub struct AppState {
     /// `/computer/config` and the `desktop_vla_task` tool; `None` answers
     /// `404` on the capability/config routes.
     pub computer_vla: Option<Arc<computer_use::VlaRuntime>>,
+    /// AI infrastructure facade (hardware probe, model registry, managed
+    /// workers, capability router) backing `/infra/*`; `None` answers `503`
+    /// on those routes.
+    pub infra: Option<Arc<zf_infra::InfraManager>>,
     /// Data directory skills live under (`<data_dir>/skills`) for `/skills`;
     /// defaults to the process working directory.
     pub(crate) data_dir: PathBuf,
@@ -349,6 +354,7 @@ impl AppState {
             watchers: None,
             computer_use: Arc::new(computer_use::ComputerUseController::new(false)),
             computer_vla: None,
+            infra: None,
             data_dir: PathBuf::from("."),
             mcp_servers: mcp_api::McpServerStore::in_memory(),
             teams: Arc::new(teams::TeamStore::in_memory()),
@@ -451,6 +457,12 @@ impl AppState {
     /// `/computer/config` and the `desktop_vla_task` tool.
     pub fn with_computer_vla(mut self, computer_vla: Arc<computer_use::VlaRuntime>) -> Self {
         self.computer_vla = Some(computer_vla);
+        self
+    }
+
+    /// Wires the AI infrastructure facade behind `/infra/*`.
+    pub fn with_infra(mut self, infra: Arc<zf_infra::InfraManager>) -> Self {
+        self.infra = Some(infra);
         self
     }
 
@@ -621,6 +633,19 @@ pub fn build_router(state: AppState) -> Router {
             "/computer/config",
             get(computer_use::get_config).post(computer_use::set_config),
         )
+        .route("/infra/status", get(infra_api::status))
+        .route(
+            "/infra/models",
+            get(infra_api::list_models).post(infra_api::create_model),
+        )
+        .route(
+            "/infra/models/{id}",
+            axum::routing::delete(infra_api::delete_model),
+        )
+        .route("/infra/workers/{id}/start", post(infra_api::start_worker))
+        .route("/infra/workers/{id}/stop", post(infra_api::stop_worker))
+        .route("/infra/workers/{id}/logs", get(infra_api::worker_logs))
+        .route("/infra/route", post(infra_api::route))
         .route("/teams", get(teams::list))
         .route("/teams/run", post(teams::run))
         .route(

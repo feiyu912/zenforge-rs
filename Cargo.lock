@@ -2579,6 +2579,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-infra"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "zf-jobs"
 version = "0.1.0"
 dependencies = [
@@ -2762,6 +2776,7 @@ dependencies = [
  "zf-computer-use",
  "zf-core",
  "zf-goals",
+ "zf-infra",
  "zf-jobs",
  "zf-mcp",
  "zf-memory",

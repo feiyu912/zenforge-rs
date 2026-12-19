@@ -79,13 +79,25 @@ swiftc -O apps/macos-shell/make_icon.swift -o "$BUILD_TMP/make_icon" -framework 
 log "Assembling dist/ZenForge.app"
 rm -rf "$BUNDLE"
 APP_CONTENTS="$BUNDLE/Contents"
-mkdir -p "$APP_CONTENTS/MacOS" "$APP_CONTENTS/Resources/bin" "$APP_CONTENTS/Resources/ui"
+mkdir -p "$APP_CONTENTS/MacOS" "$APP_CONTENTS/Resources/bin" "$APP_CONTENTS/Resources/ui" "$APP_CONTENTS/Resources/workers"
 
 cp "$BUILD_TMP/ZenForge" "$APP_CONTENTS/MacOS/ZenForge"
 chmod 755 "$APP_CONTENTS/MacOS/ZenForge"
 
 cp target/release/zf-server "$APP_CONTENTS/Resources/bin/zf-server"
 chmod 755 "$APP_CONTENTS/Resources/bin/zf-server"
+
+# Managed local VLA worker: zf-server locates it at Resources/workers/vla-worker.
+if [ -d workers/vla-worker ]; then
+  log "Bundling workers/vla-worker (excluding __pycache__ and .venv)"
+  rsync -a --delete \
+    --exclude '__pycache__/' \
+    --exclude '*.pyc' \
+    --exclude '.venv/' \
+    workers/vla-worker/ "$APP_CONTENTS/Resources/workers/vla-worker/"
+else
+  die "workers/vla-worker directory not found — cannot bundle the managed VLA worker"
+fi
 
 cp -R apps/desktop/dist/. "$APP_CONTENTS/Resources/ui/"
 cp "$BUILD_TMP/AppIcon.icns" "$APP_CONTENTS/Resources/AppIcon.icns"

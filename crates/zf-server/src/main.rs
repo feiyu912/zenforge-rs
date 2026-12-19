@@ -259,6 +259,42 @@ impl Args {
     }
 }
 
+/// Cached `workspace` discovery is unnecessary: `CARGO_MANIFEST_DIR` is a
+/// compile-time constant naming the repo checkout this binary was built from.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+/// Overall worker root (`<root>/workers/vla-worker/server.py`).
+///
+/// The candidate order matches the way `zf-server` is deployed:
+///
+/// 1. `<exe_dir>/../Resources` — inside `ZenForge.app/Contents/MacOS/exe`,
+///    where `package-macos-app.sh` places `Resources/workers/`.
+/// 2. `<exe_dir>/../..` — a bare `target/release/zf-server` build tree.
+/// 3. `./workers` — legacy: run from the repository root.
+/// 4. `CARGO_MANIFEST_DIR/../..` — a `cargo run` from anywhere.
+///
+/// The first root whose `workers/vla-worker/server.py` exists wins; when
+/// none does, `InfraManager::open` fails explaining which path was missing.
+fn locate_vla_worker_root() -> PathBuf {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        // `ZenForge.app/Contents/MacOS/ZenForge` → `Contents/Resources` is
+        // the first ancestor's `Resources`, so it wins over a sibling checkout.
+        for ancestor in exe.ancestors().skip(1).take(3) {
+            roots.push(ancestor.join("Resources"));
+            roots.push(ancestor.to_path_buf());
+        }
+    }
+    // `./workers` — run from the repository root.
+    roots.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // `CARGO_MANIFEST_DIR/../..` — a `cargo run` from anywhere.
+    roots.push(PathBuf::from(REPO_ROOT));
+    roots
+        .into_iter()
+        .find(|root| root.join("workers/vla-worker/server.py").is_file())
+        .unwrap_or_else(|| PathBuf::from(REPO_ROOT))
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let args = match Args::parse() {
@@ -276,7 +312,9 @@ async fn main() -> std::io::Result<()> {
     })?;
 
     let workspace = std::env::current_dir()?;
-    let state = build_state(&workspace, &args).await?;
+    let worker_root = locate_vla_worker_root();
+    let state = build_state(&workspace, &args, Some(worker_root)).await?;
+    let infra = state.infra.clone();
     println!(
         "zf-server listening on http://{addr} (data dir: {}, provider: {}, sandbox: {}, \
 approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagents: {}, auth: {})",
@@ -312,7 +350,12 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagent
                 zf_server::bots_watch::spawn_watcher_loop(bots, watchers, state.clone());
         }
     }
-    serve(state, addr).await
+    let outcome = serve(state, addr).await;
+    // No managed Python worker may outlive the server that spawned it.
+    if let Some(infra) = infra.as_ref() {
+        infra.stop_all_workers().await;
+    }
+    outcome
 }
 
 /// Builds the starting model for `provider`.
@@ -527,7 +570,14 @@ fn install_task_tool(
 /// Builds the shared state: JSONL events under `<data-dir>/sessions`, SQLite
 /// checkpoints in `<data-dir>/zenforge.db`, sandboxed builtin tools, and the
 /// policy/approval gates the flags ask for.
-async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState> {
+///
+/// `worker_root` locates the directory containing `workers/vla-worker/` (see
+/// [`locate_vla_worker_root`]); `None` falls back to the current directory.
+async fn build_state(
+    workspace: &Path,
+    args: &Args,
+    worker_root: Option<PathBuf>,
+) -> std::io::Result<AppState> {
     let script = vec![
         CompletionResponse::with_tool_calls(
             "",
@@ -783,6 +833,13 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     );
     let mcp_servers = zf_server::mcp_api::McpServerStore::open(&args.data_dir)
         .map_err(|error| std::io::Error::other(format!("open mcp server store: {error}")))?;
+    // The AI infrastructure facade: probes local hardware, opens the
+    // persistent model registry at `<data_dir>/infra-registry.json` and
+    // registers the managed `local-vla` worker from `worker_root/workers/`.
+    let infra = Arc::new(
+        zf_infra::InfraManager::open(&args.data_dir, worker_root)
+            .map_err(|error| std::io::Error::other(format!("open ai infrastructure: {error}")))?,
+    );
     let state = AppState::with_services(
         Arc::new(runner),
         event_log,
@@ -800,6 +857,7 @@ async fn build_state(workspace: &Path, args: &Args) -> std::io::Result<AppState>
     .with_watchers(watchers)
     .with_computer_use(computer_use)
     .with_computer_vla(computer_vla)
+    .with_infra(infra)
     .with_teams(teams)
     .with_mcp_servers(mcp_servers)
     .with_data_dir(&args.data_dir)
