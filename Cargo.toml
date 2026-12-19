@@ -31,6 +31,7 @@ members = [
     "crates/zf-wire",
     "crates/zf-web",
     "crates/zf-computer-use",
+    "crates/zf-infra",
 ]
 
 [workspace.package]
@@ -64,3 +65,4 @@ zf-config = { path = "crates/zf-config" }
 zf-prompt = { path = "crates/zf-prompt" }
 zf-redact = { path = "crates/zf-redact" }
 zf-wire = { path = "crates/zf-wire" }
+zf-infra = { path = "crates/zf-infra" }
