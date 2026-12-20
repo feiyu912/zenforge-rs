@@ -586,6 +586,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs/{run_id}/messages", post(continue_run_endpoint))
         .route("/runs/{run_id}/events", get(run_events))
         .route("/runs/{run_id}/cancel", post(cancel_run))
+        .route("/runs/{run_id}/steer", post(steer_run))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{approval_id}", post(resolve_approval))
         .route("/jobs", get(list_jobs))
@@ -1274,6 +1275,62 @@ async fn cancel_run(State(state): State<AppState>, UrlPath(run_id): UrlPath<Stri
         Json(serde_json::json!({ "ok": true })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SteerRequest {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Injects a mid-run human-in-the-loop steering message into an active run.
+///
+/// `202 Accepted` when the run is actively executing and the message was
+/// queued for the next step boundary; `409 Conflict` when the run has already
+/// finished so callers can fall back to starting a normal follow-up turn.
+async fn steer_run(
+    State(state): State<AppState>,
+    UrlPath(run_id): UrlPath<String>,
+    Json(body): Json<SteerRequest>,
+) -> Response {
+    let text = body
+        .prompt
+        .or(body.message)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(text) = text else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing non-empty `prompt` or `message`" })),
+        )
+            .into_response();
+    };
+    if state.run_status(&run_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown run `{run_id}`") })),
+        )
+            .into_response();
+    }
+    if state.runner.steer_run(&RunId(run_id.clone()), text) {
+        (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ok": true, "steered": true, "run_id": run_id })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "steered": false,
+                "error": "run is not currently active"
+            })),
+        )
+            .into_response()
+    }
 }
 
 /// Lists every background job this process has started, oldest first.

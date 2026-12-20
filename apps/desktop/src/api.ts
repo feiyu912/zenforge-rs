@@ -749,6 +749,11 @@ export const api = {
     get<{ subagents: SubagentRunSummary[] }>(`/runs/${encodeURIComponent(id)}/subagents`),
   compactRun: (id: string) =>
     post<CompactResponse>(`/runs/${encodeURIComponent(id)}/compact`),
+  steerRun: (id: string, prompt: string) =>
+    post<{ ok: boolean; steered: boolean; run_id?: string }>(
+      `/runs/${encodeURIComponent(id)}/steer`,
+      { prompt },
+    ),
   saveRunAsBot: (
     runId: string,
     body: { name?: string; schedule_spec?: string; create?: boolean } = { create: false },

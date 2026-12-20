@@ -2803,9 +2803,22 @@ function PillComposer({
                 />
 
                 {isStreaming ? (
-                  <button type="button" className="zf-send-btn" onClick={onStop} title="Stop" aria-label="Stop">
-                    <Square size={14} fill="currentColor" />
-                  </button>
+                  <>
+                    {value.trim().length > 0 && (
+                      <button
+                        type="button"
+                        className="zf-send-btn"
+                        onClick={onSubmit}
+                        title="Steer running task (Enter)"
+                        aria-label="Steer running task"
+                      >
+                        <Send size={15} />
+                      </button>
+                    )}
+                    <button type="button" className="zf-send-btn" onClick={onStop} title="Stop" aria-label="Stop">
+                      <Square size={14} fill="currentColor" />
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"
@@ -2912,6 +2925,10 @@ export function ChatView(props: Props) {
     onControlModeChange?.(resolved);
   };
   const [vlaWarmupStatus, setVlaWarmupStatus] = useState('');
+  const [steerNotice, setSteerNotice] = useState('');
+  const steerNoticeTimerRef = useRef<number | null>(null);
+  const effectiveRunIdRef = useRef(effectiveRunId);
+  effectiveRunIdRef.current = effectiveRunId;
   const [handsFree, setHandsFree] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
   const voiceControlRef = useRef<VoiceInputControl | null>(null);
@@ -3059,10 +3076,46 @@ export function ChatView(props: Props) {
     });
   };
 
+  const showSteerNotice = (text: string) => {
+    setSteerNotice(`Steered: ${text}`);
+    if (steerNoticeTimerRef.current != null) {
+      window.clearTimeout(steerNoticeTimerRef.current);
+    }
+    steerNoticeTimerRef.current = window.setTimeout(() => {
+      steerNoticeTimerRef.current = null;
+      setSteerNotice('');
+    }, 3200);
+  };
+
+  const steerActiveRun = (prompt: string) => {
+    const runId = effectiveRunIdRef.current;
+    if (!runId) {
+      onSubmit(prompt);
+      return;
+    }
+    showSteerNotice(prompt);
+    void api
+      .steerRun(runId, prompt)
+      .then((res) => {
+        if (!res.steered) onSubmit(prompt);
+      })
+      .catch(() => {
+        // Run likely just completed before steer arrived — send as normal turn.
+        if (!streamingRef.current) onSubmit(prompt);
+      });
+  };
+
   const submit = (overrideRaw?: string, forceSubmit = false) => {
     const raw = (overrideRaw ?? input).trim();
     const hasImages = pendingImages.length > 0;
-    if ((!raw && !hasImages) || isStreaming) return;
+    if (!raw && !hasImages) return;
+    if (isStreaming || streamingRef.current) {
+      if (!raw) return;
+      setInput('');
+      inputDirtyRef.current = false;
+      steerActiveRun(raw);
+      return;
+    }
     let prompt = raw;
     if (raw.startsWith('/') && !forceSubmit) {
       const [cmd, ...rest] = raw.split(/\s+/);
@@ -3196,9 +3249,9 @@ export function ChatView(props: Props) {
           voiceControlRef.current?.stop();
           pendingSendRef.current = null;
           inputDirtyRef.current = false;
-          if (streamingRef.current) {
-            pendingSendRef.current = text;
-            onStop();
+          setInput('');
+          if (streamingRef.current && effectiveRunIdRef.current) {
+            steerActiveRun(text);
           } else {
             submitRef.current(text);
           }
@@ -3244,26 +3297,27 @@ export function ChatView(props: Props) {
 
   // Keep listening continuously: when a segment ends (SFSpeechRecognizer ~50s
   // cap, auto-send reset, or a final result) restart after a short settle
-  // while hands-free is on.
+  // while hands-free is on — including while streaming so the user can steer
+  // mid-run by voice!
   useEffect(() => {
     if (!handsFree) return;
     if (voiceListening) {
       clearRestartTimer();
       return;
     }
-    if (streaming) return;
     clearRestartTimer();
     restartTimerRef.current = window.setTimeout(() => {
       restartTimerRef.current = null;
-      if (!handsFreeRef.current || streamingRef.current) return;
+      if (!handsFreeRef.current) return;
       startListeningIfIdle();
     }, 350);
     return clearRestartTimer;
-  }, [handsFree, voiceListening, streaming]);
+  }, [handsFree, voiceListening]);
 
   // Silence auto-send (1500ms). Stop the active SFSpeechRecognizer session
   // right before submitting so the next utterance starts a fresh recognition
-  // task and never repeats already-sent words.
+  // task and never repeats already-sent words. While streaming, sends a live
+  // HITL steer directly into the active run!
   useEffect(() => {
     if (!handsFree) return;
     const text = input.trim();
@@ -3272,15 +3326,10 @@ export function ChatView(props: Props) {
       return;
     }
     if (!inputDirtyRef.current) return;
-    if (streaming) {
-      // Keep the latest full utterance queued until the run settles.
-      pendingSendRef.current = text;
-      return;
-    }
     clearAutoSendTimer();
     autoSendTimerRef.current = window.setTimeout(() => {
       autoSendTimerRef.current = null;
-      if (!handsFreeRef.current || streamingRef.current) return;
+      if (!handsFreeRef.current) return;
       const pending = inputRefLatest.current.trim();
       if (!pending) return;
       voiceControlRef.current?.stop();
@@ -3291,7 +3340,7 @@ export function ChatView(props: Props) {
         visible: controlModeRef.current || handsFreeRef.current,
         state: 'working',
         text: '',
-        statusText: pending,
+        statusText: streamingRef.current ? `Steered: ${pending}` : pending,
         listening: false,
         clearInput: true,
       });
@@ -3313,6 +3362,7 @@ export function ChatView(props: Props) {
 
   // Derive a concise live status label for the lower Control Bar pill.
   const activeStepLabel = useMemo(() => {
+    if (steerNotice) return steerNotice;
     if (vlaWarmupStatus) return vlaWarmupStatus;
     if (!streaming) return '';
     const runningTool = [...liveState.workItems]
@@ -3332,22 +3382,22 @@ export function ChatView(props: Props) {
       return `Running ${name}…`;
     }
     return 'Working…';
-  }, [vlaWarmupStatus, streaming, liveState.workItems]);
+  }, [steerNotice, vlaWarmupStatus, streaming, liveState.workItems]);
 
   // Continuous HUD / Control Bar sync.
   useEffect(() => {
     if (!handsFree && !isControlMode) return;
+    const partial = input.trim();
     if (streaming) {
       sendVoiceHud({
         visible: true,
         state: 'working',
-        text: '',
+        text: partial,
         statusText: activeStepLabel || 'Working…',
         listening: voiceListening,
       });
       return;
     }
-    const partial = input.trim();
     const state: VoiceHudState = voiceListening ? 'listening' : 'idle';
     sendVoiceHud({
       visible: true,

@@ -29,6 +29,9 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// Live cancellation tokens, keyed by run.
 type CancelRegistry = Arc<Mutex<HashMap<RunId, CancellationToken>>>;
 
+/// Pending mid-run human-in-the-loop steering messages, keyed by run.
+type SteerRegistry = Arc<Mutex<HashMap<RunId, Vec<String>>>>;
+
 /// How many consecutive read-only tool calls run at once by default.
 const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 8;
 
@@ -65,6 +68,9 @@ pub struct Runner {
     /// [`RunRegistration`], whose `Drop` performs the removal even when the
     /// drive unwinds.
     cancels: CancelRegistry,
+    /// Queued mid-run steering messages injected into active runs at the next
+    /// step boundary (and before completion).
+    steers: SteerRegistry,
     /// Whether model calls stream their assistant text as `ModelDelta`
     /// events. Off by default so the recorded event sequence is unchanged
     /// unless a caller opts in.
@@ -109,6 +115,7 @@ impl Runner {
             gates: None,
             events,
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            steers: Arc::new(Mutex::new(HashMap::new())),
             streaming: false,
             system_prompt: None,
             system_prompt_provider: None,
@@ -271,6 +278,23 @@ impl Runner {
         }
     }
 
+    /// Queues a mid-run human-in-the-loop steering message for an active run.
+    ///
+    /// Returns `true` if `run_id` is currently running and the message was
+    /// accepted; returns `false` if the run is not active or `message` is
+    /// empty.
+    pub fn steer_run(&self, run_id: &RunId, message: impl Into<String>) -> bool {
+        let text = message.into().trim().to_string();
+        if text.is_empty() || !self.is_running(run_id) {
+            return false;
+        }
+        self.lock_steers()
+            .entry(run_id.clone())
+            .or_default()
+            .push(text);
+        true
+    }
+
     /// True while a cancellation token is registered for `run_id`.
     pub fn is_running(&self, run_id: &RunId) -> bool {
         self.lock_cancels().contains_key(run_id)
@@ -278,6 +302,38 @@ impl Runner {
 
     fn lock_cancels(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, CancellationToken>> {
         self.cancels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_steers(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, Vec<String>>> {
+        self.steers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn apply_pending_steers(
+        &self,
+        run_id: &RunId,
+        seq: &mut u64,
+        messages: &mut Vec<Message>,
+    ) -> Result<bool> {
+        let pending = {
+            let mut map = self.lock_steers();
+            map.remove(run_id).unwrap_or_default()
+        };
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        for message in pending {
+            messages.push(Message::user(format!("[User mid-run steering] {message}")));
+            self.emit(
+                seq,
+                run_id,
+                Event::UserSteered {
+                    run_id: run_id.clone(),
+                    message,
+                },
+            )
+            .await?;
+        }
+        Ok(true)
     }
 
     /// Registers a cancellation token for the run, reusing an existing one.
@@ -295,6 +351,7 @@ impl Runner {
         };
         RunRegistration {
             cancels: Arc::clone(&self.cancels),
+            steers: Arc::clone(&self.steers),
             run_id: run_id.clone(),
             token,
         }
@@ -662,6 +719,7 @@ impl Runner {
             if let Some(error) = wall_time_exceeded(budget, started_at) {
                 return self.fail(run_id, seq, messages, error).await;
             }
+            self.apply_pending_steers(run_id, seq, messages).await?;
 
             // Automatic pressure compaction runs at this step boundary.
             if let Some(compactor) = &self.compactor {
@@ -788,6 +846,9 @@ impl Runner {
 
             if response.tool_calls.is_empty() {
                 messages.push(Message::assistant(response.content.clone()));
+                if self.apply_pending_steers(run_id, seq, messages).await? {
+                    continue;
+                }
                 let completed_seq = self
                     .emit(
                         seq,
@@ -1460,6 +1521,7 @@ impl Runner {
 /// removes the entry, including when the drive unwinds through a panic.
 pub struct RunRegistration {
     cancels: CancelRegistry,
+    steers: SteerRegistry,
     run_id: RunId,
     token: CancellationToken,
 }
@@ -1474,6 +1536,10 @@ impl RunRegistration {
 impl Drop for RunRegistration {
     fn drop(&mut self) {
         self.cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.run_id);
+        self.steers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.run_id);

@@ -65,6 +65,12 @@ pub enum Event {
         parent_run_id: RunId,
         parent_seq: u64,
     },
+    /// Mid-run human-in-the-loop steering message injected while the run is
+    /// still executing.
+    UserSteered {
+        run_id: RunId,
+        message: String,
+    },
     /// The run's conversation was compacted: the oldest messages were
     /// shadowed by one summary message. `reason` is `pressure`, `overflow`
     /// or `manual`.
@@ -94,6 +100,7 @@ impl Event {
             Event::RunFailed { .. } => "run_failed",
             Event::RunCancelled { .. } => "run_cancelled",
             Event::RunForked { .. } => "run_forked",
+            Event::UserSteered { .. } => "user_steered",
             Event::ContextCompacted { .. } => "context_compacted",
         }
     }
