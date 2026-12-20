@@ -585,7 +585,10 @@ impl Tool for DesktopScreenshotTool {
             )
             .map_err(|error| ZfError::Tool(format!("failed to store screenshot: {error}")))?;
         Ok(format!(
-            "[artifact:image id={} url=/artifacts/{} mime=image/png bytes={}]",
+            "[artifact:image id={} url=/artifacts/{} mime=image/png bytes={}]\n\
+             (Note: screenshots are saved as artifacts and are not visible to text-only models; \
+             to visually locate and click webpage buttons, popups/X close icons, or games on screen, \
+             call `desktop_vla_task` with a short instruction — it runs the local Dexter-1 vision-action model.)",
             meta.id,
             meta.id,
             bytes.len()
@@ -893,8 +896,9 @@ impl Tool for DesktopAxTreeTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect the frontmost or named macOS app's Accessibility UI tree (buttons, text fields, \
-         links, menu items) without moving the pointer. Works with Accessibility permission alone."
+        "Inspect the frontmost or named macOS app's native Accessibility UI tree (menus, toolbars, \
+         native buttons/fields). Skips webpage DOM (AXWebArea) to stay fast — for webpage buttons, \
+         popups, X close buttons, or browser games, call `desktop_vla_task` directly instead."
     }
 
     fn parameters_schema(&self) -> Value {

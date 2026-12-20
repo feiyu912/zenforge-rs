@@ -155,10 +155,12 @@ fn jxa_ax_tree_script() -> String {
     AXComboBox: 1, AXMenuBarItem: 1
   };
   var out = [];
+  var deadline = Date.now() + 2500;
   function walk(el, path, depth) {
-    if (out.length >= 250 || depth > 18) return;
+    if (out.length >= 80 || depth > 10 || Date.now() > deadline) return;
     try {
       var role = el.role();
+      if (role === "AXWebArea") return;
       if (interactive[role]) {
         var p = el.position();
         var s = el.size();
@@ -506,14 +508,21 @@ impl DesktopRuntime for MacOsRuntime {
     }
 
     async fn ax_tree(&self, app: &str) -> Result<Vec<AxElement>> {
-        let output = tokio::process::Command::new(OSASCRIPT)
-            .arg("-l")
+        let mut cmd = tokio::process::Command::new(OSASCRIPT);
+        cmd.arg("-l")
             .arg("JavaScript")
             .arg("-e")
             .arg(jxa_ax_tree_script())
             .arg(app)
-            .output()
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(4), cmd.output())
             .await
+            .map_err(|_| {
+                runtime_err(
+                    "AX tree inspection timed out (4s); for webpage buttons, popups, or games \
+                     use desktop_vla_task instead",
+                )
+            })?
             .map_err(|error| runtime_err(format!("failed to run JXA AX tree helper: {error}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
