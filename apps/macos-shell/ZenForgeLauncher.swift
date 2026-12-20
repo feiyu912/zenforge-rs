@@ -357,14 +357,14 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.level = .floating
+        panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.ignoresMouseEvents = false
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.becomesKeyOnlyIfNeeded = true
         panel.isReleasedWhenClosed = false
 
@@ -479,8 +479,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
     }
 
     func showControlBar(focusInput: Bool = true) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+        let present = {
             self.hasUserDragged = false
             self.positionAtTopCenter()
             self.panel.alphaValue = 1
@@ -490,6 +489,11 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
                 self.panel.makeKey()
                 self.panel.makeFirstResponder(self.textField)
             }
+        }
+        if Thread.isMainThread {
+            present()
+        } else {
+            DispatchQueue.main.async(execute: present)
         }
     }
 
@@ -935,6 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var webView: WKWebView!
     private var server = ZfServerProcess()
     private var booted = false
+    private var inControlMode = false
     private var voice: NativeVoiceController?
 
     // MARK: Double-Esc global kill switch
@@ -1049,11 +1054,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !inControlMode
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
+        if !flag || inControlMode {
+            inControlMode = false
             FloatingVoiceHUD.shared.update(visible: false, state: "idle", text: "")
             voice?.emitControlExit()
             window.makeKeyAndOrderFront(nil)
@@ -1081,7 +1087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.center()
         window.setFrameAutosaveName("ZenForgeMainWindow")
         window.delegate = self
-        window.isReleasedWhenClosed = true
+        window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
 
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
@@ -1093,13 +1099,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let controller = NativeVoiceController(webView: webView)
         controller.onEnterControlMode = { [weak self] hideMain in
             guard let self else { return }
+            self.inControlMode = true
+            // Show the floating Control Bar synchronously BEFORE hiding the
+            // main window so macOS always sees an active window in our app.
+            FloatingVoiceHUD.shared.showControlBar(focusInput: true)
             if hideMain {
                 self.window.orderOut(nil)
             }
-            FloatingVoiceHUD.shared.showControlBar(focusInput: true)
         }
         controller.onExitControlMode = { [weak self] in
             guard let self else { return }
+            self.inControlMode = false
             FloatingVoiceHUD.shared.update(visible: false, state: "idle", text: "")
             self.window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

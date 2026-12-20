@@ -3147,10 +3147,14 @@ export function ChatView(props: Props) {
     });
   }, []);
 
+  const prevControlModeRef = useRef(false);
+
   // Enter/exit Skydive-style floating Control Mode: hides the main window,
   // shows the interactive top capsule, enables hands-free voice, and warms up
   // local-vla (Dexter-1) in the background if stopped.
   useEffect(() => {
+    const wasControlMode = prevControlModeRef.current;
+    prevControlModeRef.current = isControlMode;
     let cancelled = false;
     if (isControlMode) {
       enterControlMode(true);
@@ -3168,7 +3172,7 @@ export function ChatView(props: Props) {
           if (!cancelled) setVlaWarmupStatus('');
         }
       })();
-    } else {
+    } else if (wasControlMode) {
       setVlaWarmupStatus('');
       setHandsFree(false);
       voiceControlRef.current?.stop();
