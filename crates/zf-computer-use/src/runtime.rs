@@ -360,6 +360,11 @@ impl DesktopRuntime for MacOsRuntime {
             .map_err(|error| runtime_err(format!("failed to read screenshot: {error}")))?;
         let _ = std::fs::remove_file(&tmp);
 
+        #[cfg(target_os = "macos")]
+        let (width, height) = cg_mouse::main_display_size()
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .unwrap_or_else(|| png_dimensions(&png_bytes).unwrap_or((0, 0)));
+        #[cfg(not(target_os = "macos"))]
         let (width, height) = png_dimensions(&png_bytes).unwrap_or((0, 0));
         let (x, y) = self.query_cursor().await?;
         let button_down = *self
@@ -788,11 +793,27 @@ mod cg_mouse {
         fn CGEventPost(tap: u32, event: CGEventRef);
         fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+    }
+
+    pub(super) fn main_display_size() -> Option<(u32, u32)> {
+        unsafe {
+            let display = CGMainDisplayID();
+            let w = CGDisplayPixelsWide(display);
+            let h = CGDisplayPixelsHigh(display);
+            if w > 0 && h > 0 {
+                Some((w as u32, h as u32))
+            } else {
+                None
+            }
+        }
     }
 
     fn hid_source() -> CGEventSourceRef {

@@ -151,6 +151,49 @@ fn build_client(timeout_ms: u64) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct HttpObservation<'a> {
+    seq: u64,
+    timestamp_ms: u64,
+    width: u32,
+    height: u32,
+    png_base64: String,
+    cursor: &'a crate::types::CursorSample,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HttpPredictRequest<'a> {
+    session_id: &'a SessionId,
+    instruction: &'a str,
+    observation: HttpObservation<'a>,
+    cursor_history: &'a [crate::types::CursorSample],
+    cursor: &'a crate::types::CursorSample,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[async_trait]
 impl VlaInferenceProvider for HttpVlaProvider {
     fn name(&self) -> &str {
@@ -185,9 +228,23 @@ impl VlaInferenceProvider for HttpVlaProvider {
 
     async fn predict(&self, req: VlaPredictRequest) -> Result<ActionChunk> {
         let url = format!("{}/predict", self.endpoint);
+        let wire = HttpPredictRequest {
+            session_id: &req.session_id,
+            instruction: &req.instruction,
+            observation: HttpObservation {
+                seq: req.observation.seq,
+                timestamp_ms: req.observation.timestamp_ms,
+                width: req.observation.width,
+                height: req.observation.height,
+                png_base64: encode_base64(&req.observation.png_bytes),
+                cursor: &req.observation.cursor,
+            },
+            cursor_history: &req.cursor_history,
+            cursor: &req.cursor,
+        };
         let response = self
             .authorize(self.client.post(&url))
-            .json(&req)
+            .json(&wire)
             .send()
             .await
             .map_err(|error| ComputerError::Vla(format!("predict request failed: {error}")))?;

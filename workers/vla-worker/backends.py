@@ -762,19 +762,39 @@ def _dexter_history(
     return states, times[-len(states) :]
 
 
-def _dexter_jpeg_from_png_base64(png_base64: str) -> bytes:
-    """Decode a base64 PNG screenshot and re-encode it as JPEG for ``Fire``."""
+def _extract_observation_bytes(observation: Dict[str, Any]) -> bytes:
+    """Extract raw image bytes from ``png_base64``, ``png_bytes`` (list[int] or b64), or ``image_base64``."""
+    b64 = observation.get("png_base64") or observation.get("image_base64")
+    if isinstance(b64, str) and b64.strip():
+        return _decode_png_base64(b64)
+    raw_bytes = observation.get("png_bytes")
+    if isinstance(raw_bytes, list) and raw_bytes:
+        return bytes(raw_bytes)
+    if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+        return bytes(raw_bytes)
+    if isinstance(raw_bytes, str) and raw_bytes.strip():
+        return _decode_png_base64(raw_bytes)
+    return b""
+
+
+def _dexter_jpeg_from_observation(observation: Dict[str, Any]) -> bytes:
+    """Decode an observation screenshot and re-encode it as JPEG for ``Fire``."""
     import io
 
     from PIL import Image  # type: ignore
 
-    raw = _decode_png_base64(png_base64)
+    raw = _extract_observation_bytes(observation)
     if not raw:
-        raise ValueError("observation has no png_base64 image")
+        raise ValueError("observation has no png_base64 or png_bytes image")
     with Image.open(io.BytesIO(raw)) as image:
         buffer = io.BytesIO()
         image.convert("RGB").save(buffer, format="JPEG", quality=85)
         return buffer.getvalue()
+
+
+def _dexter_jpeg_from_png_base64(png_base64: str) -> bytes:
+    """Decode a base64 PNG screenshot and re-encode it as JPEG for ``Fire``."""
+    return _dexter_jpeg_from_observation({"png_base64": png_base64})
 
 
 def _select_dexter_device() -> str:
@@ -861,7 +881,7 @@ class DexterVlaBackend(VlaBackend):
         session_id = str(request.get("session_id") or "")
         frame_seq = int(observation.get("seq") or 0)
 
-        jpeg = _dexter_jpeg_from_png_base64(observation.get("png_base64") or "")
+        jpeg = _dexter_jpeg_from_observation(observation)
         if not hasattr(self, "_prev_jpegs"):
             self._prev_jpegs: Dict[str, bytes] = {}
         prev_jpeg = self._prev_jpegs.get(session_id, jpeg)
