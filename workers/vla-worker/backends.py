@@ -777,8 +777,22 @@ def _extract_observation_bytes(observation: Dict[str, Any]) -> bytes:
     return b""
 
 
+_DEXTER_GRIDS: Tuple[Tuple[int, int], ...] = (
+    (800, 608),
+    (864, 576),
+    (896, 544),
+    (960, 512),
+)
+
+
+def _pick_dexter_grid(width: int, height: int) -> Tuple[int, int]:
+    """Pick the Dexter-1 served capture grid whose aspect ratio best matches the screenshot."""
+    ratio = width / max(1, height)
+    return min(_DEXTER_GRIDS, key=lambda wh: abs((wh[0] / wh[1]) - ratio))
+
+
 def _dexter_jpeg_from_observation(observation: Dict[str, Any]) -> bytes:
-    """Decode an observation screenshot and re-encode it as JPEG for ``Fire``."""
+    """Decode an observation screenshot, resize to a Dexter-1 served grid, and encode as JPEG."""
     import io
 
     from PIL import Image  # type: ignore
@@ -787,8 +801,12 @@ def _dexter_jpeg_from_observation(observation: Dict[str, Any]) -> bytes:
     if not raw:
         raise ValueError("observation has no png_base64 or png_bytes image")
     with Image.open(io.BytesIO(raw)) as image:
+        rgb = image.convert("RGB")
+        target = _pick_dexter_grid(rgb.width, rgb.height)
+        if (rgb.width, rgb.height) != target:
+            rgb = rgb.resize(target, Image.Resampling.BILINEAR)
         buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, format="JPEG", quality=85)
+        rgb.save(buffer, format="JPEG", quality=85)
         return buffer.getvalue()
 
 
