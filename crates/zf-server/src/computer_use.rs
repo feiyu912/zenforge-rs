@@ -1072,9 +1072,11 @@ impl Tool for DesktopVlaTaskTool {
     }
 
     fn description(&self) -> &str {
-        "Run a fine-grained desktop pointer/drag sub-task (e.g. dragging a slider) through the \
-         configured VLA backend, falling back to traditional discrete control when the VLA is \
-         unavailable, unconsented, unhealthy or fails."
+        "Visually locate and operate on-screen elements using the local Dexter-1 VLA vision-action \
+         model: click buttons/links inside webpages, dismiss popups or modals (e.g. close an X \
+         button), interact with canvas/browser games, or drag sliders. Prefer this whenever \
+         `desktop_ax_tree` does not list the target UI element, instead of guessing coordinates \
+         with `desktop_action(click)`."
     }
 
     fn parameters_schema(&self) -> Value {

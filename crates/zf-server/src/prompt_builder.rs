@@ -29,7 +29,10 @@ Tool routing rules:\n\
 - Desktop & browser control: Whenever the user asks to operate the computer, open a website/browser, \
 click buttons, type into an app, or test UI interactions on screen, use `desktop_action` (`open_url` \
 for websites, `open_app` for macOS apps, `click`/`double_click`/`right_click`/`type_text`/`key_combo`/\
-`scroll`/`drag`) together with `desktop_screenshot` and `desktop_ax_tree`. Do NOT use sandboxed `shell` \
+`scroll`/`drag`) together with `desktop_screenshot`, `desktop_ax_tree`, and `desktop_vla_task`. \
+When clicking inside a webpage, dismissing a popup/modal, playing a browser game, or whenever \
+`desktop_ax_tree` does not list the target element, call `desktop_vla_task` (local Dexter-1 vision-action \
+model) instead of guessing coordinates with `desktop_action(click)`. Do NOT use sandboxed `shell` \
 to run `open`, do NOT build a fake local HTML page unless asked to create a web project, and do NOT \
 silently substitute `web_search` when the user asked you to operate a browser or app.\n\
 - Web research: When the user asks to look up information, news, or docs without asking to click \
