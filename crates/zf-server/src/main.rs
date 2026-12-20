@@ -840,6 +840,7 @@ async fn build_state(
         zf_infra::InfraManager::open(&args.data_dir, worker_root)
             .map_err(|error| std::io::Error::other(format!("open ai infrastructure: {error}")))?,
     );
+    computer_vla.attach_infra(Arc::clone(&infra));
     let state = AppState::with_services(
         Arc::new(runner),
         event_log,

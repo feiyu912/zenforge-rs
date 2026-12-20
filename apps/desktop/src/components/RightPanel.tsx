@@ -81,6 +81,8 @@ interface Props {
   previewUrl?: string | null;
   onPreviewUrlChange?: (url: string) => void;
   detectedPreviewUrls?: string[];
+  /** Launches Skydive-style floating desktop Control Mode. */
+  onLaunchControlMode?: () => void;
 }
 
 /** One row of the Agents list: a persisted child run, or an inline preview
@@ -1197,7 +1199,7 @@ function ArtifactsTab({
   );
 }
 
-function DesktopTab() {
+function DesktopTab({ onLaunchControlMode }: { onLaunchControlMode?: () => void }) {
   const [status, setStatus] = useState<ComputerStatus | null>(null);
   const [caps, setCaps] = useState<ComputerCapabilities | null>(null);
   const [config, setConfig] = useState<ComputerConfig | null>(null);
@@ -1318,6 +1320,51 @@ function DesktopTab() {
           <RefreshCw size={14} style={loading ? spinStyle : undefined} />
         </button>
       </div>
+
+      {onLaunchControlMode && (
+        <button
+          type="button"
+          onClick={onLaunchControlMode}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            padding: '10px 12px',
+            borderRadius: 12,
+            border: '1px solid var(--accent-border, rgba(37, 99, 235, 0.35))',
+            background: 'linear-gradient(135deg, rgba(37, 99, 235, 0.12), rgba(16, 185, 129, 0.08))',
+            color: 'var(--text-primary)',
+            textAlign: 'left',
+            cursor: 'pointer',
+            width: '100%',
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+            <Sparkles size={16} color="var(--accent-color, #2563eb)" style={{ flexShrink: 0 }} />
+            <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>Control Mode</span>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                Switch to floating desktop bar · ⌥Space
+              </span>
+            </span>
+          </span>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '3px 8px',
+              borderRadius: 999,
+              background: 'var(--surface-bg)',
+              border: '1px solid var(--border-color)',
+              color: 'var(--text-secondary)',
+              flexShrink: 0,
+            }}
+          >
+            Launch
+          </span>
+        </button>
+      )}
 
       <div
         style={{
@@ -1540,6 +1587,7 @@ export function RightPanel({
   previewUrl,
   onPreviewUrlChange,
   detectedPreviewUrls,
+  onLaunchControlMode,
 }: Props) {
   const tabs: Array<{ id: RightTab; label: string; badge?: number }> = [
     { id: 'changes', label: 'Changes' },
@@ -1638,7 +1686,7 @@ export function RightPanel({
         {activeTab === 'artifacts' && (
           <ArtifactsTab activeRunId={activeRunId} onUnreadArtifacts={onUnreadArtifacts} />
         )}
-        {activeTab === 'desktop' && <DesktopTab />}
+        {activeTab === 'desktop' && <DesktopTab onLaunchControlMode={onLaunchControlMode} />}
         {activeTab === 'agents' && (
           <AgentsTab activeRunId={activeRunId} inspectedAgent={inspectedAgent} />
         )}

@@ -21,9 +21,24 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
     private let localeLock = NSLock()
     private var pendingLocale = "zh-CN"
 
+    var onEnterControlMode: ((Bool) -> Void)?
+    var onExitControlMode: (() -> Void)?
+
     init(webView: WKWebView) {
         self.webView = webView
         super.init()
+        FloatingVoiceHUD.shared.onSubmit = { [weak self] text in
+            self?.emit(["type": "control_submit", "text": text])
+        }
+        FloatingVoiceHUD.shared.onStop = { [weak self] in
+            self?.emit(["type": "control_stop"])
+        }
+        FloatingVoiceHUD.shared.onMicToggle = { [weak self] in
+            self?.emit(["type": "control_mic_toggle"])
+        }
+        FloatingVoiceHUD.shared.onExit = { [weak self] in
+            self?.emit(["type": "control_exit"])
+        }
     }
 
     // MARK: Messaging to WebView
@@ -65,8 +80,27 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
             let visible = (body["visible"] as? Bool) ?? false
             let state = (body["state"] as? String) ?? "idle"
             let text = (body["text"] as? String) ?? ""
+            let statusText = (body["statusText"] as? String) ?? ""
+            let listening = (body["listening"] as? Bool) ?? (state == "listening")
+            let clearInput = (body["clearInput"] as? Bool) ?? false
             DispatchQueue.main.async {
-                FloatingVoiceHUD.shared.update(visible: visible, state: state, text: text)
+                FloatingVoiceHUD.shared.update(
+                    visible: visible,
+                    state: state,
+                    text: text,
+                    statusText: statusText,
+                    listening: listening,
+                    clearInput: clearInput
+                )
+            }
+        case "enter_control_mode":
+            let hideMain = (body["hideMainWindow"] as? Bool) ?? true
+            DispatchQueue.main.async { [weak self] in
+                self?.onEnterControlMode?(hideMain)
+            }
+        case "exit_control_mode":
+            DispatchQueue.main.async { [weak self] in
+                self?.onExitControlMode?()
             }
         default:
             break
@@ -75,6 +109,10 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
 
     func emitHotkey(_ action: String) {
         emit(["type": "hotkey", "action": action])
+    }
+
+    func emitControlExit() {
+        emit(["type": "control_exit"])
     }
 
     // MARK: Start / stop
@@ -269,26 +307,52 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
     }
 }
 
-// MARK: - Non-activating floating HUD ("live voice" trades display)
+// MARK: - Interactive floating Control Bar (Skydive-style desktop capsule)
 
-/// Small frosted capsule pinned to the top-center of the active screen. Shown
-/// while hands-free voice mode is active so the user knows the mic is live
-/// even when another app is frontmost. Never steals focus or mouse events.
-final class FloatingVoiceHUD {
+/// Borderless floating panel that can accept keyboard focus in its text field
+/// without activating or bringing forward the main ZenForge window.
+final class KeyablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Frosted Skydive-style floating capsule pinned at the top-center of the
+/// active screen (draggable anywhere). Supports typing commands, live voice
+/// transcription, one-click Stop, and returning to the main ZenForge window.
+final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
     static let shared = FloatingVoiceHUD()
 
-    private let panel: NSPanel
-    private let effectView: NSVisualEffectView
+    var onSubmit: ((String) -> Void)?
+    var onStop: (() -> Void)?
+    var onMicToggle: (() -> Void)?
+    var onExit: (() -> Void)?
+
+    private let panel: KeyablePanel
+    private let rootView: NSView
+    private let capsuleView: NSVisualEffectView
     private let dotView: NSView
-    private let label: NSTextField
+    private let textField: NSTextField
+    private let micButton: NSButton
+    private let actionButton: NSButton
+    private let exitButton: NSButton
+
+    private let statusPillView: NSVisualEffectView
+    private let statusLabel: NSTextField
+
     private var isVisible = false
+    private var currentState: String = "idle"
+    private var currentListening = false
+    private var hasUserDragged = false
 
-    private let capsuleHeight: CGFloat = 34
-    private let maxWidth: CGFloat = 460
+    private let capsuleWidth: CGFloat = 452
+    private let capsuleHeight: CGFloat = 44
+    private let statusGap: CGFloat = 6
+    private let statusHeight: CGFloat = 26
+    private let totalHeight: CGFloat = 76
 
-    private init() {
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 200, height: capsuleHeight),
+    private override init() {
+        panel = KeyablePanel(
+            contentRect: NSRect(x: 0, y: 0, width: capsuleWidth, height: totalHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -297,47 +361,156 @@ final class FloatingVoiceHUD {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.ignoresMouseEvents = true
+        panel.ignoresMouseEvents = false
+        panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.becomesKeyOnlyIfNeeded = true
         panel.isReleasedWhenClosed = false
 
-        effectView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 200, height: capsuleHeight))
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 17
-        effectView.layer?.masksToBounds = true
-        effectView.autoresizingMask = [.width, .height]
+        rootView = NSView(frame: NSRect(x: 0, y: 0, width: capsuleWidth, height: totalHeight))
+        rootView.wantsLayer = true
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
 
-        dotView = NSView(frame: NSRect(x: 12, y: 12, width: 10, height: 10))
+        // Main capsule positioned at the top of rootView so showing/hiding the
+        // lower status pill never shifts the capsule vertically.
+        capsuleView = NSVisualEffectView(frame: NSRect(x: 0, y: statusHeight + statusGap, width: capsuleWidth, height: capsuleHeight))
+        capsuleView.material = .hudWindow
+        capsuleView.blendingMode = .behindWindow
+        capsuleView.state = .active
+        capsuleView.wantsLayer = true
+        capsuleView.layer?.cornerRadius = capsuleHeight / 2
+        capsuleView.layer?.masksToBounds = true
+        capsuleView.layer?.borderWidth = 1.5
+        capsuleView.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.55).cgColor
+
+        dotView = NSView(frame: NSRect(x: 16, y: (capsuleHeight - 9) / 2, width: 9, height: 9))
         dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 5
+        dotView.layer?.cornerRadius = 4.5
         dotView.layer?.backgroundColor = NSColor.systemGray.cgColor
 
-        label = NSTextField(labelWithString: "")
-        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        label.textColor = .labelColor
-        label.lineBreakMode = .byTruncatingMiddle
-        label.maximumNumberOfLines = 1
-        label.cell?.truncatesLastVisibleLine = true
-        label.isEditable = false
-        label.isSelectable = false
-        label.drawsBackground = false
-        label.isBezeled = false
-        label.frame = NSRect(x: 30, y: 8, width: 160, height: 18)
+        textField = NSTextField(frame: NSRect(x: 34, y: 11, width: 300, height: 22))
+        textField.placeholderString = "Control computer"
+        textField.font = NSFont.systemFont(ofSize: 14, weight: .regular)
+        textField.textColor = .labelColor
+        textField.isBordered = false
+        textField.drawsBackground = false
+        textField.focusRingType = .none
+        textField.usesSingleLineMode = true
+        textField.cell?.isScrollable = true
+        textField.cell?.wraps = false
 
-        effectView.addSubview(dotView)
-        effectView.addSubview(label)
-        panel.contentView = effectView
+        micButton = NSButton(frame: NSRect(x: 342, y: 7, width: 30, height: 30))
+        micButton.isBordered = false
+        micButton.bezelStyle = .regularSquare
+        micButton.wantsLayer = true
+        micButton.layer?.cornerRadius = 15
+        micButton.toolTip = "Toggle continuous voice (hands-free)"
+        if let img = NSImage(systemSymbolName: "mic", accessibilityDescription: "Voice") {
+            micButton.image = img
+        } else {
+            micButton.title = "🎙"
+        }
+
+        actionButton = NSButton(frame: NSRect(x: 376, y: 7, width: 30, height: 30))
+        actionButton.isBordered = false
+        actionButton.bezelStyle = .regularSquare
+        actionButton.wantsLayer = true
+        actionButton.layer?.cornerRadius = 15
+        actionButton.toolTip = "Send command"
+        if let img = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "Send") {
+            actionButton.image = img
+        } else {
+            actionButton.title = "↑"
+        }
+
+        exitButton = NSButton(frame: NSRect(x: 410, y: 7, width: 30, height: 30))
+        exitButton.isBordered = false
+        exitButton.bezelStyle = .regularSquare
+        exitButton.wantsLayer = true
+        exitButton.layer?.cornerRadius = 15
+        exitButton.toolTip = "Return to ZenForge window"
+        if let img = NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Main Window") {
+            exitButton.image = img
+        } else {
+            exitButton.title = "↗"
+        }
+
+        capsuleView.addSubview(dotView)
+        capsuleView.addSubview(textField)
+        capsuleView.addSubview(micButton)
+        capsuleView.addSubview(actionButton)
+        capsuleView.addSubview(exitButton)
+
+        // Secondary status pill directly beneath the capsule.
+        statusPillView = NSVisualEffectView(frame: NSRect(x: (capsuleWidth - 220) / 2, y: 0, width: 220, height: statusHeight))
+        statusPillView.material = .hudWindow
+        statusPillView.blendingMode = .behindWindow
+        statusPillView.state = .active
+        statusPillView.wantsLayer = true
+        statusPillView.layer?.cornerRadius = statusHeight / 2
+        statusPillView.layer?.masksToBounds = true
+        statusPillView.layer?.borderWidth = 0.75
+        statusPillView.layer?.borderColor = NSColor.separatorColor.cgColor
+        statusPillView.isHidden = true
+
+        statusLabel = NSTextField(labelWithString: "")
+        statusLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.maximumNumberOfLines = 1
+        statusLabel.frame = NSRect(x: 12, y: 5, width: 196, height: 16)
+        statusPillView.addSubview(statusLabel)
+
+        rootView.addSubview(capsuleView)
+        rootView.addSubview(statusPillView)
+        panel.contentView = rootView
+
+        super.init()
+
+        textField.delegate = self
+        micButton.target = self
+        micButton.action = #selector(handleMicClick)
+        actionButton.target = self
+        actionButton.action = #selector(handleActionClick)
+        exitButton.target = self
+        exitButton.action = #selector(handleExitClick)
     }
 
-    func update(visible: Bool, state: String, text: String) {
+    func showControlBar(focusInput: Bool = true) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hasUserDragged = false
+            self.positionAtTopCenter()
+            self.panel.alphaValue = 1
+            self.panel.orderFrontRegardless()
+            self.isVisible = true
+            if focusInput {
+                self.panel.makeKey()
+                self.panel.makeFirstResponder(self.textField)
+            }
+        }
+    }
+
+    func update(
+        visible: Bool,
+        state: String,
+        text: String,
+        statusText: String = "",
+        listening: Bool = false,
+        clearInput: Bool = false
+    ) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.update(visible: visible, state: state, text: text)
+                self?.update(
+                    visible: visible,
+                    state: state,
+                    text: text,
+                    statusText: statusText,
+                    listening: listening,
+                    clearInput: clearInput
+                )
             }
             return
         }
@@ -347,31 +520,31 @@ final class FloatingVoiceHUD {
             return
         }
 
+        currentState = state
+        currentListening = listening
+
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        label.stringValue = trimmed
-        applyStatusColor(state)
+        let isEditingText = (panel.firstResponder as? NSTextView)?.delegate as? NSTextField === textField
+        if clearInput {
+            textField.stringValue = ""
+        } else if listening || !isEditingText {
+            if !trimmed.isEmpty {
+                textField.stringValue = trimmed
+            }
+        }
 
-        // Size the capsule to the label content, bounded to maxWidth.
-        let measured = (trimmed as NSString).size(withAttributes: [.font: label.font as Any]).width
-        let textWidth = min(maxWidth - 30 - 12, max(60, ceil(measured)))
-        let width = min(maxWidth, textWidth + 30 + 12)
-        let labelHeight = 18.0
-        let labelY = (capsuleHeight - CGFloat(labelHeight)) / 2
-
-        let frame = NSRect(x: 0, y: 0, width: width, height: capsuleHeight)
-        panel.setFrame(frame, display: true)
-        effectView.frame = NSRect(x: 0, y: 0, width: width, height: capsuleHeight)
-        dotView.frame = NSRect(x: 12, y: (capsuleHeight - 10) / 2, width: 10, height: 10)
-        label.frame = NSRect(x: 30, y: labelY, width: textWidth, height: CGFloat(labelHeight))
-
-        positionAtTopCenter(width: width)
+        applyVisualState(state: state, listening: listening)
+        updateStatusPill(statusText)
 
         if !isVisible {
+            if !hasUserDragged {
+                positionAtTopCenter()
+            }
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             isVisible = true
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
+                ctx.duration = 0.16
                 panel.animator().alphaValue = 1
             }
         } else {
@@ -379,31 +552,131 @@ final class FloatingVoiceHUD {
         }
     }
 
-    private func applyStatusColor(_ state: String) {
-        let color: NSColor
+    private func applyVisualState(state: String, listening: Bool) {
+        let dotColor: NSColor
+        let borderColor: NSColor
         switch state {
-        case "listening":
-            color = .systemGreen
         case "working":
-            color = .systemOrange
+            dotColor = .systemBlue
+            borderColor = NSColor.systemBlue.withAlphaComponent(0.8)
+        case "listening":
+            dotColor = .systemGreen
+            borderColor = NSColor.systemBlue.withAlphaComponent(0.85)
         default:
-            color = .systemGray
+            dotColor = listening ? .systemGreen : .systemGray
+            borderColor = listening
+                ? NSColor.systemBlue.withAlphaComponent(0.85)
+                : NSColor.separatorColor
         }
-        dotView.layer?.backgroundColor = color.cgColor
+        dotView.layer?.backgroundColor = dotColor.cgColor
+        capsuleView.layer?.borderColor = borderColor.cgColor
+
+        if listening {
+            micButton.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.18).cgColor
+            micButton.contentTintColor = .systemBlue
+            if let img = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Voice Active") {
+                micButton.image = img
+            }
+        } else {
+            micButton.layer?.backgroundColor = NSColor.clear.cgColor
+            micButton.contentTintColor = .secondaryLabelColor
+            if let img = NSImage(systemSymbolName: "mic", accessibilityDescription: "Voice") {
+                micButton.image = img
+            }
+        }
+
+        if state == "working" {
+            actionButton.toolTip = "Stop current action"
+            actionButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.9).cgColor
+            actionButton.contentTintColor = .windowBackgroundColor
+            if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") {
+                actionButton.image = img
+            }
+        } else {
+            actionButton.toolTip = "Send command (Enter)"
+            actionButton.layer?.backgroundColor = NSColor.clear.cgColor
+            actionButton.contentTintColor = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? .tertiaryLabelColor
+                : .systemBlue
+            if let img = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "Send") {
+                actionButton.image = img
+            }
+        }
+        exitButton.contentTintColor = .secondaryLabelColor
     }
 
-    private func positionAtTopCenter(width: CGFloat) {
+    private func updateStatusPill(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            statusPillView.isHidden = true
+            return
+        }
+        statusLabel.stringValue = trimmed
+        let measured = (trimmed as NSString).size(withAttributes: [.font: statusLabel.font as Any]).width
+        let pillWidth = min(capsuleWidth - 24, max(120, ceil(measured) + 28))
+        statusPillView.frame = NSRect(x: (capsuleWidth - pillWidth) / 2, y: 0, width: pillWidth, height: statusHeight)
+        statusLabel.frame = NSRect(x: 12, y: 5, width: pillWidth - 24, height: 16)
+        statusPillView.isHidden = false
+    }
+
+    private func positionAtTopCenter() {
         let screen = NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
-        let x = visible.midX - width / 2
-        let y = visible.maxY - capsuleHeight - 18
+        let x = visible.midX - capsuleWidth / 2
+        let y = visible.maxY - totalHeight - 14
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     private func hide() {
         guard isVisible else { return }
         isVisible = false
+        statusPillView.isHidden = true
         panel.orderOut(nil)
+    }
+
+    @objc private func handleMicClick() {
+        onMicToggle?()
+    }
+
+    @objc private func handleActionClick() {
+        if currentState == "working" {
+            onStop?()
+            return
+        }
+        submitFieldText()
+    }
+
+    @objc private func handleExitClick() {
+        onExit?()
+    }
+
+    private func submitFieldText() {
+        let text = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        textField.stringValue = ""
+        applyVisualState(state: currentState, listening: currentListening)
+        onSubmit?(text)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        applyVisualState(state: currentState, listening: currentListening)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            submitFieldText()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            if !textField.stringValue.isEmpty {
+                textField.stringValue = ""
+                applyVisualState(state: currentState, listening: currentListening)
+            } else {
+                onExit?()
+            }
+            return true
+        }
+        return false
     }
 }
 
@@ -676,29 +949,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private func installDoubleEscMonitor() {
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyDown(event)
+            _ = self?.handleKeyDown(event)
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyDown(event)
+            if self?.handleKeyDown(event) == true {
+                return nil
+            }
             return event
         }
     }
 
-    private func handleKeyDown(_ event: NSEvent) {
-        // Option + Space (virtual key code 49) toggles hands-free voice mode
-        // from any app. Debounced so a held key never flickers the mode.
+    @discardableResult
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        // Option + Space (virtual key code 49) toggles Desktop Control Mode
+        // from any app. Return true to swallow the keypress locally so it never
+        // inserts a non-breaking space into the focused text field.
         if event.keyCode == 49, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .option {
             let now = Date()
-            if let last = lastHotkeyAt, now.timeIntervalSince(last) < hotkeyDebounce { return }
+            if let last = lastHotkeyAt, now.timeIntervalSince(last) < hotkeyDebounce { return true }
             lastHotkeyAt = now
-            if let lastToggle = lastHotkeyToggleAt, now.timeIntervalSince(lastToggle) < hotkeyDebounce { return }
+            if let lastToggle = lastHotkeyToggleAt, now.timeIntervalSince(lastToggle) < hotkeyDebounce { return true }
             lastHotkeyToggleAt = now
-            voice?.emitHotkey("toggle_handsfree")
-            return
+            voice?.emitHotkey("toggle_control_mode")
+            return true
         }
 
         // Virtual key code 53 is Escape on every macOS keyboard layout.
-        guard event.keyCode == 53 else { return }
+        guard event.keyCode == 53 else { return false }
         let now = Date()
         if let last = lastEscAt, now.timeIntervalSince(last) <= doubleEscWindow {
             lastEscAt = nil
@@ -706,6 +983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         } else {
             lastEscAt = now
         }
+        return false
     }
 
     private func removeDoubleEscMonitor() {
@@ -776,6 +1054,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
+            FloatingVoiceHUD.shared.update(visible: false, state: "idle", text: "")
+            voice?.emitControlExit()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -811,6 +1091,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.autoresizingMask = [.width, .height]
 
         let controller = NativeVoiceController(webView: webView)
+        controller.onEnterControlMode = { [weak self] hideMain in
+            guard let self else { return }
+            if hideMain {
+                self.window.orderOut(nil)
+            }
+            FloatingVoiceHUD.shared.showControlBar(focusInput: true)
+        }
+        controller.onExitControlMode = { [weak self] in
+            guard let self else { return }
+            FloatingVoiceHUD.shared.update(visible: false, state: "idle", text: "")
+            self.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         voice = controller
         config.userContentController.add(controller, name: "zfVoice")
 

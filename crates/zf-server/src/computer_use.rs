@@ -17,8 +17,8 @@
 //! fine-grained pointer/drag task through the VLA with automatic fallback.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use axum::Json;
@@ -101,6 +101,7 @@ pub struct VlaRuntime {
     controller: zf_computer_use::ComputerUseController,
     legacy: Arc<ComputerUseController>,
     path: PathBuf,
+    infra: OnceLock<Arc<zf_infra::InfraManager>>,
 }
 
 impl VlaRuntime {
@@ -119,6 +120,7 @@ impl VlaRuntime {
             controller,
             legacy,
             path,
+            infra: OnceLock::new(),
         }
     }
 
@@ -131,6 +133,62 @@ impl VlaRuntime {
             controller,
             legacy,
             path,
+            infra: OnceLock::new(),
+        }
+    }
+
+    /// Attaches the AI infrastructure manager so `desktop_vla_task` can
+    /// auto-start the managed `local-vla` (Dexter-1) worker on demand.
+    pub fn attach_infra(&self, infra: Arc<zf_infra::InfraManager>) {
+        let _ = self.infra.set(infra);
+    }
+
+    /// Ensures the managed `local-vla` worker is running when computer-use is
+    /// configured for `Auto` or `LocalVla` and targets the local worker.
+    pub async fn ensure_local_vla_started(&self) {
+        let cfg = self.config();
+        if matches!(
+            cfg.mode,
+            zf_computer_use::ComputerMode::Traditional | zf_computer_use::ComputerMode::RemoteVla
+        ) {
+            return;
+        }
+        let Some(infra) = self.infra.get() else {
+            return;
+        };
+        let Some(worker) = infra.workers().get("local-vla") else {
+            return;
+        };
+        if worker.state == zf_infra::WorkerState::Ready {
+            return;
+        }
+        let endpoint_is_local = cfg.vla_endpoint.is_empty()
+            || cfg.vla_endpoint.trim_end_matches('/') == worker.endpoint.trim_end_matches('/');
+        if !endpoint_is_local {
+            return;
+        }
+        eprintln!("[zf-server] auto-starting local-vla worker on demand for desktop_vla_task");
+        match infra.start_worker("local-vla", None).await {
+            Ok(snapshot) if snapshot.state == zf_infra::WorkerState::Ready => {
+                if cfg.vla_endpoint.trim_end_matches('/') != snapshot.endpoint.trim_end_matches('/')
+                {
+                    let _ = self
+                        .apply(ComputerConfigUpdate {
+                            vla_endpoint: Some(snapshot.endpoint),
+                            ..Default::default()
+                        })
+                        .await;
+                }
+            }
+            Ok(snapshot) => {
+                eprintln!(
+                    "[zf-server] local-vla worker did not reach Ready during on-demand start (state={:?})",
+                    snapshot.state
+                );
+            }
+            Err(error) => {
+                eprintln!("[zf-server] on-demand local-vla start failed: {error}");
+            }
         }
     }
 
@@ -1147,6 +1205,7 @@ impl Tool for DesktopVlaTaskTool {
         } else {
             max_cycles as usize
         };
+        self.runtime.ensure_local_vla_started().await;
         let outcome = self
             .runtime
             .controller()

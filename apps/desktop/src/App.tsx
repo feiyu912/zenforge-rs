@@ -96,6 +96,7 @@ export function App() {
   const [rightOpen, setRightOpen] = useState(false);
   const [rightWidth, setRightWidth] = useState(340);
   const [rightTab, setRightTab] = useState<RightTab>('changes');
+  const [controlMode, setControlMode] = useState(false);
   const [inspectedAgent, setInspectedAgent] = useState<InspectedAgent | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [detectedPreviewUrls, setDetectedPreviewUrls] = useState<string[]>([]);
@@ -867,6 +868,8 @@ export function App() {
           savingAsBot={savingAsBot}
           onOpenPreview={handleOpenPreview}
           skills={skills}
+          controlMode={controlMode}
+          onControlModeChange={setControlMode}
         />
       )}
 
@@ -931,6 +934,7 @@ export function App() {
               previewUrl={previewUrl}
               onPreviewUrlChange={setPreviewUrl}
               detectedPreviewUrls={detectedPreviewUrls}
+              onLaunchControlMode={() => setControlMode(true)}
             />
           </aside>
         </>

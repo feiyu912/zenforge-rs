@@ -26,8 +26,12 @@ import {
 import { Markdown } from './Markdown';
 import { VoiceButton } from './VoiceButton';
 import {
+  enterControlMode,
+  exitControlMode,
+  onControlBarEvent,
   onVoiceHotkey,
   sendVoiceHud,
+  type ControlBarEvent,
   type VoiceInputControl,
   type VoiceHudState,
 } from '../voice';
@@ -112,6 +116,9 @@ interface Props {
   onOpenPreview?: (url: string) => void;
   /** Installed skills surfaced as `/<name>` slash commands. */
   skills?: SkillInfo[];
+  /** Skydive-style floating desktop Control Mode. */
+  controlMode?: boolean;
+  onControlModeChange?: (next: boolean) => void;
 }
 
 const REASONING_LEVELS = ['off', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -2880,6 +2887,8 @@ export function ChatView(props: Props) {
     savingAsBot,
     onOpenPreview,
     skills,
+    controlMode,
+    onControlModeChange,
   } = props;
   const effectiveRunId = activeRunId;
 
@@ -2891,7 +2900,18 @@ export function ChatView(props: Props) {
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [bots, setBots] = useState<BotInfo[]>([]);
 
-  // ---------- Hands-free live voice mode (no TTS) ----------
+  // ---------- Hands-free live voice & Skydive Control Mode (no TTS) ----------
+  const [innerControlMode, setInnerControlMode] = useState(false);
+  const isControlMode = controlMode ?? innerControlMode;
+  const controlModeRef = useRef(isControlMode);
+  controlModeRef.current = isControlMode;
+  const setControlMode = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(controlModeRef.current) : next;
+    controlModeRef.current = resolved;
+    setInnerControlMode(resolved);
+    onControlModeChange?.(resolved);
+  };
+  const [vlaWarmupStatus, setVlaWarmupStatus] = useState('');
   const [handsFree, setHandsFree] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
   const voiceControlRef = useRef<VoiceInputControl | null>(null);
@@ -3115,16 +3135,91 @@ export function ChatView(props: Props) {
     }
   };
 
-  // Global ⌥Space hotkey from the macOS shell toggles hands-free mode.
+  // Global ⌥Space hotkey toggles Skydive Desktop Control Mode (with
+  // backwards-compatible support for `toggle_handsfree`).
   useEffect(() => {
     return onVoiceHotkey((action) => {
-      if (action === 'toggle_handsfree') {
+      if (action === 'toggle_control_mode') {
+        setControlMode((prev) => !prev);
+      } else if (action === 'toggle_handsfree') {
         setHandsFree((prev) => !prev);
       }
     });
   }, []);
 
-  // Start listening on enable; stop + hide HUD on disable.
+  // Enter/exit Skydive-style floating Control Mode: hides the main window,
+  // shows the interactive top capsule, enables hands-free voice, and warms up
+  // local-vla (Dexter-1) in the background if stopped.
+  useEffect(() => {
+    let cancelled = false;
+    if (isControlMode) {
+      enterControlMode(true);
+      setHandsFree(true);
+      void (async () => {
+        try {
+          const status = await api.infraStatus();
+          const vla = status.workers.find((w) => w.id === 'local-vla');
+          if (!cancelled && vla && vla.state === 'stopped') {
+            setVlaWarmupStatus('Starting Dexter-1…');
+            await api.startInfraWorker('local-vla');
+            if (!cancelled) setVlaWarmupStatus('');
+          }
+        } catch {
+          if (!cancelled) setVlaWarmupStatus('');
+        }
+      })();
+    } else {
+      setVlaWarmupStatus('');
+      setHandsFree(false);
+      voiceControlRef.current?.stop();
+      exitControlMode();
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [isControlMode]);
+
+  // Interactive events from the native floating Control Bar (Enter submit,
+  // Stop button, Mic toggle, Return to main window).
+  useEffect(() => {
+    return onControlBarEvent((event: ControlBarEvent) => {
+      switch (event.type) {
+        case 'control_submit': {
+          const text = event.text.trim();
+          if (!text) return;
+          clearAutoSendTimer();
+          clearRestartTimer();
+          voiceControlRef.current?.stop();
+          pendingSendRef.current = null;
+          inputDirtyRef.current = false;
+          if (streamingRef.current) {
+            pendingSendRef.current = text;
+            onStop();
+          } else {
+            submitRef.current(text);
+          }
+          break;
+        }
+        case 'control_stop':
+          clearAutoSendTimer();
+          pendingSendRef.current = null;
+          onStop();
+          void api
+            .computerKill()
+            .then(() => window.setTimeout(() => void api.computerResume().catch(() => {}), 350))
+            .catch(() => {});
+          break;
+        case 'control_mic_toggle':
+          setHandsFree((prev) => !prev);
+          break;
+        case 'control_exit':
+          setControlMode(false);
+          break;
+      }
+    });
+  }, [onStop]);
+
+  // Start listening on enable; stop + hide HUD (unless in Control Mode) on disable.
   useEffect(() => {
     if (handsFree) {
       clearRestartTimer();
@@ -3133,22 +3228,23 @@ export function ChatView(props: Props) {
       clearAutoSendTimer();
       clearRestartTimer();
       if (pendingSendRef.current != null) {
-        // User toggled off hands-free while a transcript was queued.
         setInput(pendingSendRef.current);
         pendingSendRef.current = null;
       }
       voiceControlRef.current?.stop();
-      sendVoiceHud({ visible: false, state: 'idle', text: '' });
+      if (!controlModeRef.current) {
+        sendVoiceHud({ visible: false, state: 'idle', text: '', statusText: '', listening: false });
+      }
     }
   }, [handsFree]);
 
   // Keep listening continuously: when a segment ends (SFSpeechRecognizer ~50s
-  // cap or a final result) restart after a short settle while hands-free is on.
+  // cap, auto-send reset, or a final result) restart after a short settle
+  // while hands-free is on.
   useEffect(() => {
     if (!handsFree) return;
     if (voiceListening) {
       clearRestartTimer();
-      pendingSendRef.current = null;
       return;
     }
     if (streaming) return;
@@ -3161,9 +3257,9 @@ export function ChatView(props: Props) {
     return clearRestartTimer;
   }, [handsFree, voiceListening, streaming]);
 
-  // Silence auto-send (1500ms). A transcript update marks the input dirty; the
-  // debounce arms on it and sends after 1.5s of quiet. Text typed during
-  // `streaming` is queued until the reply finishes.
+  // Silence auto-send (1500ms). Stop the active SFSpeechRecognizer session
+  // right before submitting so the next utterance starts a fresh recognition
+  // task and never repeats already-sent words.
   useEffect(() => {
     if (!handsFree) return;
     const text = input.trim();
@@ -3173,8 +3269,8 @@ export function ChatView(props: Props) {
     }
     if (!inputDirtyRef.current) return;
     if (streaming) {
-      // Hold the transcript; send it as soon as the run settles.
-      if (pendingSendRef.current == null) pendingSendRef.current = text;
+      // Keep the latest full utterance queued until the run settles.
+      pendingSendRef.current = text;
       return;
     }
     clearAutoSendTimer();
@@ -3183,40 +3279,81 @@ export function ChatView(props: Props) {
       if (!handsFreeRef.current || streamingRef.current) return;
       const pending = inputRefLatest.current.trim();
       if (!pending) return;
+      voiceControlRef.current?.stop();
       pendingSendRef.current = null;
       inputDirtyRef.current = false;
       submitRef.current(pending);
+      sendVoiceHud({
+        visible: controlModeRef.current || handsFreeRef.current,
+        state: 'working',
+        text: '',
+        statusText: pending,
+        listening: false,
+        clearInput: true,
+      });
     }, 1500);
     return clearAutoSendTimer;
-    // Depend on `input` and `voiceListening` so every partial transcript
-    // update restarts the debounce.
   }, [input, handsFree, voiceListening, streaming]);
 
-  // Once a queued prompt can be sent (reply finished), send it right away or
-  // keep listening for the next command.
+  // Once a queued prompt can be sent (reply finished), send it right away.
   useEffect(() => {
-    if (!handsFree || streaming) return;
+    if ((!handsFree && !isControlMode) || streaming) return;
     const queued = pendingSendRef.current;
     if (queued) {
+      voiceControlRef.current?.stop();
       pendingSendRef.current = null;
       inputDirtyRef.current = false;
       submitRef.current(queued);
     }
-  }, [handsFree, streaming]);
+  }, [handsFree, isControlMode, streaming]);
 
-  // Continuous HUD sync: live partial while speaking, working while executing,
-  // or idle prompt while still listening.
+  // Derive a concise live status label for the lower Control Bar pill.
+  const activeStepLabel = useMemo(() => {
+    if (vlaWarmupStatus) return vlaWarmupStatus;
+    if (!streaming) return '';
+    const runningTool = [...liveState.workItems]
+      .reverse()
+      .find((item) => item.status === 'running');
+    if (runningTool) {
+      const name = runningTool.name;
+      if (name === 'desktop_vla_task') {
+        const instr =
+          runningTool.args && typeof runningTool.args === 'object'
+            ? (runningTool.args as { instruction?: unknown }).instruction
+            : undefined;
+        return typeof instr === 'string' && instr.trim()
+          ? instr.trim()
+          : 'Controlling desktop with Dexter-1…';
+      }
+      return `Running ${name}…`;
+    }
+    return 'Working…';
+  }, [vlaWarmupStatus, streaming, liveState.workItems]);
+
+  // Continuous HUD / Control Bar sync.
   useEffect(() => {
-    if (!handsFree) return;
+    if (!handsFree && !isControlMode) return;
     if (streaming) {
-      sendVoiceHud({ visible: true, state: 'working', text: 'Working · Esc×2 to stop' });
+      sendVoiceHud({
+        visible: true,
+        state: 'working',
+        text: '',
+        statusText: activeStepLabel || 'Working…',
+        listening: voiceListening,
+      });
       return;
     }
     const partial = input.trim();
     const state: VoiceHudState = voiceListening ? 'listening' : 'idle';
-    const text = partial ? partial : 'Listening · ⌥Space to pause';
-    sendVoiceHud({ visible: true, state, text });
-  }, [handsFree, voiceListening, input, streaming]);
+    sendVoiceHud({
+      visible: true,
+      state,
+      text: partial,
+      statusText: activeStepLabel,
+      listening: voiceListening,
+      clearInput: !partial,
+    });
+  }, [handsFree, isControlMode, voiceListening, input, streaming, activeStepLabel]);
 
   const handleVoiceControl = (control: VoiceInputControl) => {
     voiceControlRef.current = control;

@@ -4,7 +4,17 @@ export type VoiceEngine = 'macos' | 'web' | 'none';
 export type VoiceLocale = 'zh-CN' | 'en-US';
 
 export interface VoiceEvent {
-  type: 'status' | 'level' | 'partial' | 'final' | 'error' | 'hotkey';
+  type:
+    | 'status'
+    | 'level'
+    | 'partial'
+    | 'final'
+    | 'error'
+    | 'hotkey'
+    | 'control_submit'
+    | 'control_stop'
+    | 'control_mic_toggle'
+    | 'control_exit';
   state?: 'listening' | 'idle';
   level?: number;
   text?: string;
@@ -18,7 +28,16 @@ export interface VoiceHudPayload {
   visible: boolean;
   state: VoiceHudState;
   text: string;
+  statusText?: string;
+  listening?: boolean;
+  clearInput?: boolean;
 }
+
+export type ControlBarEvent =
+  | { type: 'control_submit'; text: string }
+  | { type: 'control_stop' }
+  | { type: 'control_mic_toggle' }
+  | { type: 'control_exit' };
 
 export interface UseVoiceInputOptions {
   locale?: VoiceLocale;
@@ -50,11 +69,15 @@ export interface VoiceInputControl {
 
 interface ZfVoiceHandler {
   postMessage: (message: {
-    action: 'start' | 'stop' | 'hud';
+    action: 'start' | 'stop' | 'hud' | 'enter_control_mode' | 'exit_control_mode';
     locale?: string;
     visible?: boolean;
     state?: VoiceHudState;
     text?: string;
+    statusText?: string;
+    listening?: boolean;
+    clearInput?: boolean;
+    hideMainWindow?: boolean;
   }) => void;
 }
 
@@ -102,9 +125,11 @@ export function detectVoiceEngine(): VoiceEngine {
   return 'none';
 }
 
-// Event handlers registered by mounted voice hooks — `{ type: 'hotkey' }`
-// events are fanned out separately, everything else goes to the active hook.
+// Event handlers registered by mounted voice hooks — `{ type: 'hotkey' }` and
+// floating control bar actions are fanned out separately, everything else goes
+// to the active hook.
 const hotkeyListeners = new Set<(action: string) => void>();
+const controlBarListeners = new Set<(event: ControlBarEvent) => void>();
 const voiceEventListeners = new Set<(event: VoiceEvent) => void>();
 
 function ensureBridge() {
@@ -125,6 +150,25 @@ function ensureBridge() {
       }
       return;
     }
+    if (
+      event.type === 'control_submit' ||
+      event.type === 'control_stop' ||
+      event.type === 'control_mic_toggle' ||
+      event.type === 'control_exit'
+    ) {
+      const barEvent: ControlBarEvent =
+        event.type === 'control_submit'
+          ? { type: 'control_submit', text: typeof event.text === 'string' ? event.text : '' }
+          : { type: event.type };
+      for (const listener of Array.from(controlBarListeners)) {
+        try {
+          listener(barEvent);
+        } catch {
+          // a listener must never break the event bridge
+        }
+      }
+      return;
+    }
     for (const listener of Array.from(voiceEventListeners)) {
       try {
         listener(event);
@@ -137,7 +181,7 @@ function ensureBridge() {
 
 let _bridgeInstalled = false;
 
-/** Mirror hands-free status to the native floating HUD (no-op in browser). */
+/** Mirror hands-free / control bar status to the native floating capsule. */
 export function sendVoiceHud(payload: VoiceHudPayload): void {
   if (typeof window === 'undefined') return;
   const browserWindow = window as any;
@@ -149,10 +193,45 @@ export function sendVoiceHud(payload: VoiceHudPayload): void {
       visible: payload.visible,
       state: payload.state,
       text: payload.text,
+      statusText: payload.statusText ?? '',
+      listening: payload.listening ?? payload.state === 'listening',
+      clearInput: payload.clearInput ?? false,
     });
   } catch {
     // HUD bridge is best-effort
   }
+}
+
+/** Switch the macOS shell into Skydive-style floating Control Mode. */
+export function enterControlMode(hideMainWindow = true): void {
+  const handler = nativeVoiceHandler();
+  if (!handler) return;
+  try {
+    handler.postMessage({ action: 'enter_control_mode', hideMainWindow });
+  } catch {
+    // best-effort
+  }
+}
+
+/** Leave floating Control Mode and restore the main ZenForge window. */
+export function exitControlMode(): void {
+  const handler = nativeVoiceHandler();
+  if (!handler) return;
+  try {
+    handler.postMessage({ action: 'exit_control_mode' });
+  } catch {
+    // best-effort
+  }
+}
+
+/** Subscribe to interactive actions from the native floating Control Bar. */
+export function onControlBarEvent(handler: (event: ControlBarEvent) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  ensureBridge();
+  controlBarListeners.add(handler);
+  return () => {
+    controlBarListeners.delete(handler);
+  };
 }
 
 /** Subscribe to global hotkey actions emitted by the macOS shell. */
