@@ -70,6 +70,10 @@ def _wav_bytes(
 _WAV_BYTES = _wav_bytes()
 _WAV_B64 = base64.b64encode(_WAV_BYTES).decode("ascii")
 
+# 0.5s of an amplitude-0.5 square wave: RMS 0.5, peak 0.5 — clears the
+# energy gate so tests can exercise the Whisper path itself.
+_SPEECH_WAV_BYTES = _wav_bytes(0.5, 16000, fill=16384)
+
 
 class BackendHelperTests(unittest.TestCase):
     def test_normalize_transcription_url(self):
@@ -237,7 +241,7 @@ class ArrayTranscriptionTests(unittest.TestCase):
         stub = _ArrayCapturingMlx({"text": "你好 ZenForge", "language": "zh"})
         backend = MlxWhisperBackend()
         backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
-        result = backend.transcribe(_WAV_BYTES, language="auto", prompt="p")
+        result = backend.transcribe(_SPEECH_WAV_BYTES, language="auto", prompt="p")
         self.assertEqual(result["text"], "你好 ZenForge")
         self.assertEqual(result["language"], "zh")
         self.assertEqual(result["backend"], "mlx")
@@ -247,8 +251,39 @@ class ArrayTranscriptionTests(unittest.TestCase):
         self.assertEqual(call["audio"].dtype, np.float32)
         self.assertEqual(call["audio"].ndim, 1)
         self.assertIs(call["kwargs"].get("condition_on_previous_text"), False)
+        self.assertEqual(call["kwargs"].get("no_speech_threshold"), 0.55)
+        self.assertEqual(call["kwargs"].get("logprob_threshold"), -0.8)
+        self.assertEqual(call["kwargs"].get("compression_ratio_threshold"), 2.2)
         self.assertEqual(call["kwargs"].get("initial_prompt"), "p")
         self.assertIsNone(call["kwargs"].get("language"))
+
+    def test_mlx_low_energy_silence_returns_empty_without_running_whisper(self):
+        stub = _ArrayCapturingMlx({"text": "you'll have the chance to win"})
+        backend = MlxWhisperBackend()
+        backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
+        result = backend.transcribe(_WAV_BYTES, language="auto")
+        self.assertEqual(result["text"], "")
+        self.assertEqual(result["language"], "auto")
+        self.assertEqual(result["backend"], "mlx")
+        self.assertEqual(stub.calls, [], "Whisper must not run on near-silent audio")
+
+    def test_faster_low_energy_silence_returns_empty_without_running_whisper(self):
+        fake = _FakeFasterModel([{"text": "phantom"}], language="en")
+        backend = FasterWhisperBackend()
+        backend._ensure_loaded = lambda: fake  # type: ignore[assignment]
+        result = backend.transcribe(_WAV_BYTES, language="auto")
+        self.assertEqual(result["text"], "")
+        self.assertEqual(result["backend"], "faster")
+        self.assertEqual(fake.calls, [], "Whisper must not run on near-silent audio")
+
+    def test_energy_gate_rejects_short_clip_even_if_loud(self):
+        # Louder than the RMS/peak floors but under 0.3s: still gate-rejected.
+        stub = _ArrayCapturingMlx({"text": "phantom"})
+        backend = MlxWhisperBackend()
+        backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
+        result = backend.transcribe(_wav_bytes(0.1, 16000, fill=16384))
+        self.assertEqual(result["text"], "")
+        self.assertEqual(stub.calls, [])
 
     def test_mlx_suppresses_silence_hallucination(self):
         stub = _ArrayCapturingMlx(
@@ -263,8 +298,30 @@ class ArrayTranscriptionTests(unittest.TestCase):
         )
         backend = MlxWhisperBackend()
         backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
-        result = backend.transcribe(_WAV_BYTES)
+        result = backend.transcribe(_SPEECH_WAV_BYTES)
         self.assertEqual(result["text"], "嗯")
+
+    def test_mlx_suppresses_low_confidence_and_repetitive_segments(self):
+        stub = _ArrayCapturingMlx(
+            {
+                "text": "",
+                "language": "en",
+                "segments": [
+                    # Phantom English sentence: confident-looking but rambling.
+                    {"text": " you'll have the chance to win", "no_speech_prob": 0.3, "avg_logprob": -1.2, "compression_ratio": 1.5},
+                    # Repetitive loop.
+                    {"text": " play play play play", "no_speech_prob": 0.1, "avg_logprob": -0.2, "compression_ratio": 3.1},
+                    # Below the stricter no_speech threshold (0.55..0.75 band).
+                    {"text": " if you're gonna", "no_speech_prob": 0.6, "avg_logprob": -0.2, "compression_ratio": 1.2},
+                    # Real speech.
+                    {"text": " 部署到2048端口", "no_speech_prob": 0.1, "avg_logprob": -0.3, "compression_ratio": 1.4},
+                ],
+            }
+        )
+        backend = MlxWhisperBackend()
+        backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
+        result = backend.transcribe(_SPEECH_WAV_BYTES)
+        self.assertEqual(result["text"], "部署到2048端口")
 
     def test_mlx_all_no_speech_returns_empty_text(self):
         stub = _ArrayCapturingMlx(
@@ -276,7 +333,7 @@ class ArrayTranscriptionTests(unittest.TestCase):
         )
         backend = MlxWhisperBackend()
         backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
-        result = backend.transcribe(_WAV_BYTES)
+        result = backend.transcribe(_SPEECH_WAV_BYTES)
         self.assertEqual(result["text"], "")
 
     def test_mlx_echoed_initial_prompt_is_treated_as_silence(self):
@@ -291,7 +348,7 @@ class ArrayTranscriptionTests(unittest.TestCase):
         )
         backend = MlxWhisperBackend()
         backend._import_mlx_whisper = lambda: stub  # type: ignore[assignment]
-        result = backend.transcribe(_WAV_BYTES)
+        result = backend.transcribe(_SPEECH_WAV_BYTES)
         self.assertEqual(result["text"], "")
 
     def test_mlx_non_wav_falls_back_to_temp_file_path(self):
@@ -323,7 +380,7 @@ class ArrayTranscriptionTests(unittest.TestCase):
         )
         backend = FasterWhisperBackend()
         backend._ensure_loaded = lambda: fake  # type: ignore[assignment]
-        result = backend.transcribe(_WAV_BYTES, language="zh-unknown")
+        result = backend.transcribe(_SPEECH_WAV_BYTES, language="zh-unknown")
         self.assertEqual(result["text"], "你好")
         self.assertEqual(result["language"], "zh")
         self.assertEqual(result["backend"], "faster")

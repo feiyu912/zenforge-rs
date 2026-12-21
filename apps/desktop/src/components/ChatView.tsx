@@ -2792,7 +2792,12 @@ function PillComposer({
                   onListeningChange={onVoiceListeningChange}
                   onPartial={(text) => {
                     const clean = text.trim();
-                    if (!clean) return;
+                    if (!clean) {
+                      // Empty partial after "Transcribing…" means no speech
+                      // was recognized: clear the placeholder back to empty.
+                      if (value.trim() === 'Transcribing…') onChange('');
+                      return;
+                    }
                     onVoiceText(clean);
                     onChange(clean);
                   }}

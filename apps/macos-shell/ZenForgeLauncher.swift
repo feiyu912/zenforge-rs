@@ -40,10 +40,11 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
     private var asrStatusCache: Bool?
     private var asrStatusCheckedAt = Date.distantPast
 
-    private let asrSpeechThreshold: Float = 0.015
+    private let asrSpeechThreshold: Float = 0.035
     private let asrSilenceThreshold: Float = 0.01
-    private let asrSpeechHold: TimeInterval = 0.15
+    private let asrSpeechHold: TimeInterval = 0.22
     private let asrSilenceLimit: TimeInterval = 1.1
+    private let asrMinSpeechDuration: TimeInterval = 0.3
 
     var onEnterControlMode: ((Bool) -> Void)?
     var onExitControlMode: (() -> Void)?
@@ -482,6 +483,9 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
                     self.asrSpeechAccum = 0
                 }
             } else {
+                if rms >= self.asrSpeechThreshold {
+                    self.asrSpeechAccum += duration
+                }
                 if rms < self.asrSilenceThreshold {
                     self.asrSilenceAccum += duration
                     if self.asrSilenceAccum >= self.asrSilenceLimit {
@@ -521,6 +525,13 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         audioEngine.inputNode.removeTap(onBus: 0)
 
         if !manual && !asrSpeechDetected {
+            asrSubmitting = false
+            stopInternal()
+            return
+        }
+        // Too little speech to be an utterance (fan noise, clicks, breathing):
+        // discard silently instead of asking Whisper to transcribe it.
+        if asrSpeechAccum < asrMinSpeechDuration {
             asrSubmitting = false
             stopInternal()
             return
@@ -576,6 +587,8 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
                     if !trimmed.isEmpty {
                         self.emit(["type": "final", "text": trimmed])
                     } else {
+                        // Clear the "Transcribing…" placeholder before going idle.
+                        self.emit(["type": "partial", "text": ""])
                         self.emitStatus("idle")
                     }
                     return

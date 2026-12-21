@@ -233,10 +233,11 @@ function startServerAsrSession(options: {
 }): ServerAsrSession {
   const { onPartial, onFinal, onLevel, onListening, onError } = options;
   const TARGET_RATE = 16000;
-  const SPEECH_THRESHOLD = 0.015;
+  const SPEECH_THRESHOLD = 0.035;
   const SILENCE_THRESHOLD = 0.01;
-  const SPEECH_HOLD_SEC = 0.15;
+  const SPEECH_HOLD_SEC = 0.22;
   const SILENCE_LIMIT_SEC = 1.1;
+  const MIN_SPEECH_SEC = 0.3;
 
   let closed = false;
   let submitted = false;
@@ -248,6 +249,7 @@ function startServerAsrSession(options: {
   const pcmChunks: Uint8Array[] = [];
   let speechDetected = false;
   let speechAccum = 0;
+  let speechTotal = 0;
   let silenceAccum = 0;
   let lastLevelAt = 0;
 
@@ -306,6 +308,13 @@ function startServerAsrSession(options: {
       onError('No speech was captured.');
       return;
     }
+    if (speechTotal < MIN_SPEECH_SEC) {
+      // Ambient noise was too short to be an utterance: discard silently.
+      pcmChunks.length = 0;
+      onListening(false);
+      onLevel(0);
+      return;
+    }
     const pcm = concatBytes(pcmChunks);
     pcmChunks.length = 0;
     const wav = new Uint8Array(44 + pcm.length);
@@ -325,6 +334,8 @@ function startServerAsrSession(options: {
         closed = true;
         if (text) {
           onFinal(text);
+        } else {
+          onPartial('');
         }
         onListening(false);
       })
@@ -386,16 +397,22 @@ function startServerAsrSession(options: {
         speechAccum += duration;
         if (speechAccum >= SPEECH_HOLD_SEC) {
           speechDetected = true;
+          speechTotal += speechAccum;
           silenceAccum = 0;
         }
       } else {
         speechAccum = 0;
       }
-    } else if (rms < SILENCE_THRESHOLD) {
-      silenceAccum += duration;
-      if (silenceAccum >= SILENCE_LIMIT_SEC) submit();
     } else {
-      silenceAccum = 0;
+      if (rms >= SPEECH_THRESHOLD) {
+        speechTotal += duration;
+      }
+      if (rms < SILENCE_THRESHOLD) {
+        silenceAccum += duration;
+        if (silenceAccum >= SILENCE_LIMIT_SEC) submit();
+      } else {
+        silenceAccum = 0;
+      }
     }
   };
 

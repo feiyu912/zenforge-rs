@@ -53,7 +53,19 @@ DEFAULT_PROMPT = "中文与English混合技术对话，如ZenForge, ZenPilot, Gi
 SAMPLE_RATE = 16000
 # Segments this sure of "no speech" are dropped; otherwise Whisper's silence
 # hallucination ("Thank you.", "字幕由...") leaks into the transcript.
-NO_SPEECH_THRESHOLD = 0.75
+NO_SPEECH_THRESHOLD = 0.55
+# Decoder decode-level filters: a segment outside any of these is a
+# hallucinated (low-confidence / repetitive / compression-bomb) fragment.
+LOGPROB_THRESHOLD = -0.8
+AVG_LOGPROB_THRESHOLD = -0.9
+COMPRESSION_RATIO_THRESHOLD = 2.2
+
+# Energy gate: clips this short or this quiet never reach Whisper at all.
+# Room tone and fan noise sit well under the RMS floor, and Whisper invents
+# phantom English sentences ("you'll have the chance to win...") on them.
+MIN_AUDIO_SAMPLES = 4800  # 0.3 s @ 16 kHz
+MIN_AUDIO_PEAK = 0.04
+MIN_AUDIO_RMS = 0.012
 
 
 def normalize_transcription_url(url: str) -> str:
@@ -116,6 +128,24 @@ def decode_wav_to_float32_16k(audio_bytes: bytes) -> Any:
     return np.ascontiguousarray(samples, dtype=np.float32)
 
 
+def _is_too_quiet(audio: Any) -> bool:
+    """Fast energy gate: True when the waveform is too short or too quiet.
+
+    Skips ``mlx_whisper`` / ``faster_whisper`` entirely on silence, room tone,
+    and fan noise, which is where Whisper fabricates phantom sentences.
+    Returns False when ``audio`` is not a numpy array (path fallback).
+    """
+    if np is None or not isinstance(audio, np.ndarray):
+        return False
+    if audio.size < MIN_AUDIO_SAMPLES:
+        return True
+    if float(np.max(np.abs(audio))) < MIN_AUDIO_PEAK:
+        return True
+    if float(np.sqrt(np.mean(audio * audio))) < MIN_AUDIO_RMS:
+        return True
+    return False
+
+
 def _segment_is_speech(segment: Any) -> bool:
     """True unless the decoder is confident the segment is silence."""
     if isinstance(segment, dict):
@@ -128,19 +158,43 @@ def _segment_is_speech(segment: Any) -> bool:
         return True
 
 
+def _segment_confidence_ok(segment: Any) -> bool:
+    """Drop low-confidence / repetitive segments (``avg_logprob``, ``compression_ratio``)."""
+    def _get(name: str) -> Any:
+        return segment.get(name) if isinstance(segment, dict) else getattr(segment, name, None)
+
+    logprob = _get("avg_logprob")
+    if logprob is not None:
+        try:
+            if float(logprob) < AVG_LOGPROB_THRESHOLD:
+                return False
+        except (TypeError, ValueError):
+            pass
+    ratio = _get("compression_ratio")
+    if ratio is not None:
+        try:
+            if float(ratio) > COMPRESSION_RATIO_THRESHOLD:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
 def _segments_text(segments: Any, *, prompt: Optional[str] = None) -> str:
     """Join non-silence segment text, tolerating dicts and attribute objects.
 
     Drops segments the decoder is confident are silence (``no_speech_prob``
-    above ``NO_SPEECH_THRESHOLD``) so Whisper's silence hallucination
-    ("Thank you.") does not leak into the transcript.  On very short or
+    above ``NO_SPEECH_THRESHOLD``), low-confidence segments
+    (``avg_logprob`` below ``AVG_LOGPROB_THRESHOLD``), and repetitive
+    (``compression_ratio`` above ``COMPRESSION_RATIO_THRESHOLD``) so Whisper's
+    silence hallucination does not leak into the transcript.  On very short or
     silent clips the model also tends to echo ``initial_prompt`` verbatim;
     a transcript equal to the prompt carries no speech, so treat it as
     silence too.
     """
     parts: List[str] = []
     for segment in segments or ():
-        if not _segment_is_speech(segment):
+        if not _segment_is_speech(segment) or not _segment_confidence_ok(segment):
             continue
         text = segment.get("text", "") if isinstance(segment, dict) else getattr(segment, "text", "")
         if text:
@@ -242,6 +296,10 @@ class MlxWhisperBackend(AsrBackend):
         prompt_text = prompt or DEFAULT_PROMPT
         audio = decode_wav_to_float32_16k(audio_bytes)
         if audio is not None:
+            if _is_too_quiet(audio):
+                return _result(
+                    "", language=language or "auto", backend=self.name, model=self._model_ref
+                )
             # Array input keeps decoding in memory: no temp file, no ffmpeg on PATH.
             with self._lock:
                 result = mlx_whisper.transcribe(
@@ -249,6 +307,9 @@ class MlxWhisperBackend(AsrBackend):
                     path_or_hf_repo=self._model_ref,
                     language=lang,
                     initial_prompt=prompt_text,
+                    no_speech_threshold=NO_SPEECH_THRESHOLD,
+                    logprob_threshold=LOGPROB_THRESHOLD,
+                    compression_ratio_threshold=COMPRESSION_RATIO_THRESHOLD,
                     condition_on_previous_text=False,
                 )
             text = ""
@@ -267,6 +328,9 @@ class MlxWhisperBackend(AsrBackend):
                     path_or_hf_repo=self._model_ref,
                     language=lang,
                     initial_prompt=prompt_text,
+                    no_speech_threshold=NO_SPEECH_THRESHOLD,
+                    logprob_threshold=LOGPROB_THRESHOLD,
+                    compression_ratio_threshold=COMPRESSION_RATIO_THRESHOLD,
                     condition_on_previous_text=False,
                 )
         finally:
@@ -335,6 +399,10 @@ class FasterWhisperBackend(AsrBackend):
         prompt_text = prompt or DEFAULT_PROMPT
         audio = decode_wav_to_float32_16k(audio_bytes)
         if audio is not None:
+            if _is_too_quiet(audio):
+                return _result(
+                    "", language=language or "auto", backend=self.name, model=self._model_ref
+                )
             # Array input skips faster_whisper's PyAV/ffmpeg decode of the path.
             with self._lock:
                 segments, info = model.transcribe(
