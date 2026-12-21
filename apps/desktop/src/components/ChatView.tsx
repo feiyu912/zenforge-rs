@@ -54,6 +54,7 @@ import {
   effortLabel,
   modelProfileLabel,
   type BotInfo,
+  type ComputerSessionStatus,
   type ContextBreakdown,
   type HistoryEvent,
   type HistoryToolStep,
@@ -2948,6 +2949,103 @@ export function ChatView(props: Props) {
   const pendingSendRef = useRef<string | null>(null);
   const inputDirtyRef = useRef(false);
 
+  // ---------- Direct ComputerUseSession control from the floating Control Bar ----------
+  // The Control Bar is wired straight to `/computer/session/*`, fully decoupled
+  // from the outer coding chat agent (no `/runs` traffic while in Control Mode).
+  const [directSession, setDirectSession] = useState<ComputerSessionStatus>({
+    active: false,
+    session: null,
+  });
+  const directSessionRef = useRef<ComputerSessionStatus>({ active: false, session: null });
+  directSessionRef.current = directSession;
+  const [directBusy, setDirectBusy] = useState(false);
+  const [directStatusText, setDirectStatusText] = useState('');
+  const [directNotice, setDirectNotice] = useState('');
+  const directNoticeTimerRef = useRef<number | null>(null);
+
+  const showDirectNotice = (text: string) => {
+    setDirectNotice(text);
+    if (directNoticeTimerRef.current != null) {
+      window.clearTimeout(directNoticeTimerRef.current);
+    }
+    directNoticeTimerRef.current = window.setTimeout(() => {
+      directNoticeTimerRef.current = null;
+      setDirectNotice('');
+    }, 3200);
+  };
+
+  // Poll the independent computer session every 600ms while Control Mode is on
+  // so the HUD pill reflects live frames/actions/latency and terminal details.
+  useEffect(() => {
+    if (!isControlMode) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.computerSession();
+        if (cancelled) return;
+        directSessionRef.current = res;
+        setDirectSession(res);
+      } catch {
+        /* session polling is best-effort */
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isControlMode]);
+
+  /** Submit text/voice from the Control Bar directly to the autonomous
+   * computer session: steer an active session, otherwise start a new one. */
+  const submitDirectComputer = async (text: string) => {
+    if (!text) return;
+    setDirectBusy(true);
+    setDirectStatusText('Starting…');
+    try {
+      if (directSessionRef.current.active) {
+        const res = await api.steerComputerSession(text);
+        if (res.steered) {
+          showDirectNotice(`Steered: ${text}`);
+          setDirectStatusText('');
+        } else {
+          const started = await api.startComputerSession(text);
+          setDirectStatusText(`Started · ${started.session_id}`);
+        }
+      } else {
+        const started = await api.startComputerSession(text);
+        setDirectStatusText(`Started · ${started.session_id}`);
+      }
+      try {
+        const res = await api.computerSession();
+        directSessionRef.current = res;
+        setDirectSession(res);
+      } catch {
+        /* ignore */
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setDirectStatusText(`Error: ${message}`);
+    } finally {
+      setDirectBusy(false);
+    }
+  };
+
+  const stopDirectComputer = async () => {
+    if (!directSessionRef.current.active) return;
+    setDirectStatusText('Stopping…');
+    try {
+      await api.stopComputerSession();
+      const res = await api.computerSession();
+      directSessionRef.current = res;
+      setDirectSession(res);
+    } catch {
+      /* ignore */
+    }
+    setDirectStatusText('');
+  };
+
   useEffect(() => {
     let cancelled = false;
     api
@@ -3251,23 +3349,22 @@ export function ChatView(props: Props) {
           pendingSendRef.current = null;
           inputDirtyRef.current = false;
           setInput('');
-          if (streamingRef.current && effectiveRunIdRef.current) {
-            steerActiveRun(text);
-          } else {
-            submitRef.current(text);
-          }
+          // Control Mode is decoupled from the coding chat: never call /runs.
+          void submitDirectComputer(text);
           break;
         }
         case 'control_stop':
           clearAutoSendTimer();
           pendingSendRef.current = null;
-          onStop();
-          // Stop any independent ComputerUseSession running alongside the chat.
-          void api.stopComputerSession().catch(() => {});
-          void api
-            .computerKill()
-            .then(() => window.setTimeout(() => void api.computerResume().catch(() => {}), 350))
-            .catch(() => {});
+          if (directSessionRef.current.active) {
+            void stopDirectComputer();
+          } else {
+            onStop();
+            void api
+              .computerKill()
+              .then(() => window.setTimeout(() => void api.computerResume().catch(() => {}), 350))
+              .catch(() => {});
+          }
           break;
         case 'control_mic_toggle':
           setHandsFree((prev) => !prev);
@@ -3338,6 +3435,11 @@ export function ChatView(props: Props) {
       voiceControlRef.current?.stop();
       pendingSendRef.current = null;
       inputDirtyRef.current = false;
+      if (controlModeRef.current) {
+        // Control Mode voice goes straight to the autonomous computer session.
+        void submitDirectComputer(pending);
+        return;
+      }
       submitRef.current(pending);
       sendVoiceHud({
         visible: controlModeRef.current || handsFreeRef.current,
@@ -3359,12 +3461,39 @@ export function ChatView(props: Props) {
       voiceControlRef.current?.stop();
       pendingSendRef.current = null;
       inputDirtyRef.current = false;
-      submitRef.current(queued);
+      if (controlModeRef.current) void submitDirectComputer(queued);
+      else submitRef.current(queued);
     }
   }, [handsFree, isControlMode, streaming]);
 
   // Derive a concise live status label for the lower Control Bar pill.
   const activeStepLabel = useMemo(() => {
+    if (isControlMode) {
+      if (directStatusText) return directStatusText;
+      if (directNotice) return directNotice;
+      if (directBusy) return 'Starting…';
+      const snap = directSessionRef.current.session;
+      if (directSessionRef.current.active || snap) {
+        const m = snap?.metrics;
+        const state = snap?.state;
+        if (state === 'completed') return 'Completed';
+        if (state === 'failed') {
+          return snap?.detail ? `Failed: ${snap.detail}` : 'Failed';
+        }
+        if (state === 'stopped') {
+          return snap?.detail ? `Stopped: ${snap.detail}` : 'Stopped';
+        }
+        if (directSessionRef.current.active) {
+          const actions = m?.actions_executed ?? 0;
+          const latency = Math.round(m?.avg_perception_ms ?? m?.avg_policy_ms ?? 0);
+          const parts = [`Running`, `${actions} actions`, `${latency}ms`];
+          const detail = snap?.detail?.trim();
+          if (detail) parts.push(detail);
+          return parts.join(' · ');
+        }
+      }
+      return '';
+    }
     if (steerNotice) return steerNotice;
     if (vlaWarmupStatus) return vlaWarmupStatus;
     if (!streaming) return '';
@@ -3401,13 +3530,24 @@ export function ChatView(props: Props) {
       return `Running ${name}…`;
     }
     return 'Working…';
-  }, [steerNotice, vlaWarmupStatus, streaming, liveState.workItems]);
+  }, [
+    isControlMode,
+    directStatusText,
+    directNotice,
+    directBusy,
+    directSession,
+    steerNotice,
+    vlaWarmupStatus,
+    streaming,
+    liveState.workItems,
+  ]);
 
   // Continuous HUD / Control Bar sync.
   useEffect(() => {
     if (!handsFree && !isControlMode) return;
     const partial = input.trim();
-    if (streaming) {
+    const directActive = isControlMode && (directSession.active || directBusy);
+    if (isControlMode ? directActive : streaming) {
       sendVoiceHud({
         visible: true,
         state: 'working',
@@ -3426,7 +3566,16 @@ export function ChatView(props: Props) {
       listening: voiceListening,
       clearInput: !partial,
     });
-  }, [handsFree, isControlMode, voiceListening, input, streaming, activeStepLabel]);
+  }, [
+    handsFree,
+    isControlMode,
+    directSession,
+    directBusy,
+    voiceListening,
+    input,
+    streaming,
+    activeStepLabel,
+  ]);
 
   const handleVoiceControl = (control: VoiceInputControl) => {
     voiceControlRef.current = control;

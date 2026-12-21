@@ -18,7 +18,7 @@ import { Markdown } from './Markdown';
 import { PreviewPane } from './PreviewPane';
 import { InfraPanel } from './InfraPanel';
 
-export type RightTab = 'changes' | 'preview' | 'approvals' | 'artifacts' | 'desktop' | 'agents';
+export type RightTab = 'changes' | 'preview' | 'approvals' | 'artifacts' | 'agents';
 
 /** Subagent the user asked to inspect from a ChatView card. When it carries
  * an inline prompt/output preview but no `runId`, the Agents tab renders the
@@ -31,11 +31,11 @@ export interface InspectedAgent {
   output?: string;
 }
 
-const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
+export const spinStyle = { animation: 'zf-spin 1s linear infinite' } as const;
 
-type BadgeTone = 'ok' | 'warn' | 'busy' | 'idle';
+export type BadgeTone = 'ok' | 'warn' | 'busy' | 'idle';
 
-function badgeStyle(tone: BadgeTone): CSSProperties {
+export function badgeStyle(tone: BadgeTone): CSSProperties {
   const tones: Record<BadgeTone, { color: string; border: string; bg: string }> = {
     ok: { color: 'var(--diff-add-text)', border: 'var(--diff-add-text)', bg: 'transparent' },
     warn: { color: 'var(--diff-del-text)', border: 'var(--diff-del-text)', bg: 'transparent' },
@@ -82,8 +82,6 @@ interface Props {
   previewUrl?: string | null;
   onPreviewUrlChange?: (url: string) => void;
   detectedPreviewUrls?: string[];
-  /** Launches Skydive-style floating desktop Control Mode. */
-  onLaunchControlMode?: () => void;
 }
 
 /** One row of the Agents list: a persisted child run, or an inline preview
@@ -1262,8 +1260,8 @@ function MetricChip({ label, value, title }: { label: string; value: string; tit
 
 /** Live view + controls for the independent `ComputerUseSession` runtime:
  * polls `GET /computer/session`, shows state/goal/latency telemetry and lets
- * the operator steer or stop the session directly from the Desktop tab. */
-function SessionPanel() {
+ * the operator steer or stop the session directly. */
+export function SessionPanel() {
   const [session, setSession] = useState<ComputerSessionStatus | null>(null);
   const [steerDraft, setSteerDraft] = useState('');
   const [steerBusy, setSteerBusy] = useState(false);
@@ -1357,6 +1355,7 @@ function SessionPanel() {
         border: '1px solid var(--border-color)',
         background: 'var(--surface-bg)',
         fontSize: 12.5,
+        minWidth: 0,
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1473,7 +1472,10 @@ function SessionPanel() {
   );
 }
 
-function DesktopTab({ onLaunchControlMode }: { onLaunchControlMode?: () => void }) {
+/** Desktop diagnostics & hardware controls moved from the old RightPanel
+ * Desktop tab: Computer Use status, permissions, mode/dry-run/VLA endpoint,
+ * screenshot capture, emergency kill switch and the Infra worker panel. */
+export function DesktopDiagnostics() {
   const [status, setStatus] = useState<ComputerStatus | null>(null);
   const [caps, setCaps] = useState<ComputerCapabilities | null>(null);
   const [config, setConfig] = useState<ComputerConfig | null>(null);
@@ -1587,58 +1589,13 @@ function DesktopTab({ onLaunchControlMode }: { onLaunchControlMode?: () => void 
     <>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 4px 0' }}>
         <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-          Desktop
+          Diagnostics
         </span>
         <div style={{ flex: 1 }} />
         <button type="button" className="zf-icon-btn" onClick={() => void loadStatus()} title="Refresh status" aria-label="Refresh status">
           <RefreshCw size={14} style={loading ? spinStyle : undefined} />
         </button>
       </div>
-
-      {onLaunchControlMode && (
-        <button
-          type="button"
-          onClick={onLaunchControlMode}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            padding: '10px 12px',
-            borderRadius: 12,
-            border: '1px solid var(--accent-border, rgba(37, 99, 235, 0.35))',
-            background: 'linear-gradient(135deg, rgba(37, 99, 235, 0.12), rgba(16, 185, 129, 0.08))',
-            color: 'var(--text-primary)',
-            textAlign: 'left',
-            cursor: 'pointer',
-            width: '100%',
-          }}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-            <Sparkles size={16} color="var(--accent-color, #2563eb)" style={{ flexShrink: 0 }} />
-            <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>Control Mode</span>
-              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                Switch to floating desktop bar · ⌥Space
-              </span>
-            </span>
-          </span>
-          <span
-            style={{
-              fontSize: 11,
-              fontWeight: 600,
-              padding: '3px 8px',
-              borderRadius: 999,
-              background: 'var(--surface-bg)',
-              border: '1px solid var(--border-color)',
-              color: 'var(--text-secondary)',
-              flexShrink: 0,
-            }}
-          >
-            Launch
-          </span>
-        </button>
-      )}
 
       <div
         style={{
@@ -1700,8 +1657,6 @@ function DesktopTab({ onLaunchControlMode }: { onLaunchControlMode?: () => void 
           </span>
         )}
       </div>
-
-      <SessionPanel />
 
       {config && (
         <div
@@ -1863,14 +1818,12 @@ export function RightPanel({
   previewUrl,
   onPreviewUrlChange,
   detectedPreviewUrls,
-  onLaunchControlMode,
 }: Props) {
   const tabs: Array<{ id: RightTab; label: string; badge?: number }> = [
     { id: 'changes', label: 'Changes' },
     { id: 'preview', label: 'Preview' },
     { id: 'approvals', label: 'Approvals', badge: approvals.length },
     { id: 'artifacts', label: 'Artifacts' },
-    { id: 'desktop', label: 'Desktop' },
     { id: 'agents', label: 'Agents' },
   ];
 
@@ -1962,7 +1915,6 @@ export function RightPanel({
         {activeTab === 'artifacts' && (
           <ArtifactsTab activeRunId={activeRunId} onUnreadArtifacts={onUnreadArtifacts} />
         )}
-        {activeTab === 'desktop' && <DesktopTab onLaunchControlMode={onLaunchControlMode} />}
         {activeTab === 'agents' && (
           <AgentsTab activeRunId={activeRunId} inspectedAgent={inspectedAgent} />
         )}

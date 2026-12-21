@@ -24,6 +24,7 @@ import Sidebar, { type NavSection } from './components/Sidebar';
 import ChatView, { type InspectAgentInfo, type SandboxMode } from './components/ChatView';
 import RightPanel, { type InspectedAgent, type RightTab } from './components/RightPanel';
 import ExtensionsView from './components/ExtensionsView';
+import ComputerControlView from './components/ComputerControlView';
 import BotsView from './components/BotsView';
 import TeamsView from './components/TeamsView';
 import SettingsModal, { type SettingsSectionId } from './components/SettingsModal';
@@ -469,8 +470,8 @@ export function App() {
   }, []);
 
   const handleInspectDesktop = useCallback(() => {
-    setRightTab('desktop');
-    setRightOpen(true);
+    setSection('computer');
+    setMobileDrawerOpen(false);
   }, []);
 
   const handleOpenPreview = useCallback((url: string) => {
@@ -834,43 +835,51 @@ export function App() {
         />
       )}
 
-      {section === 'chat' && (
-        <ChatView
-          runs={runs}
-          activeRunId={activeRunId}
-          history={history}
-          historyLoading={historyLoading}
-          liveState={liveState}
-          lastTokensPerSec={lastTokensPerSec}
-          isStreaming={isStreaming}
-          onSubmit={(prompt, images, optimisticImages) =>
-            void handleSubmit(prompt, images, optimisticImages)
-          }
-          onStop={handleStop}
-          onHistoryUpdated={handleHistoryUpdated}
-          onNewConversation={handleNewConversation}
-          onOpenSettings={() => openSettings('appearance')}
-          onManageModels={() => openSettings('models')}
-          onClear={handleClear}
-          activeWorkspace={activeWorkspace}
-          gitBranch={runtimeConfig?.git_branch ?? null}
-          modelConfig={modelConfig}
-          onModelConfigChange={handleModelConfigChange}
-          sandboxMode={sandboxMode}
-          onSandboxModeChange={handleSandboxModeChange}
-          rightOpen={rightOpen}
-          onToggleRight={() => setRightOpen((o) => !o)}
-          pendingApprovals={pendingApprovals}
-          onOpenMobileMenu={() => setMobileDrawerOpen(true)}
-          onInspectAgent={handleInspectAgent}
-          onInspectDesktop={handleInspectDesktop}
-          onSaveAsBot={() => void handleSaveAsBot()}
-          savingAsBot={savingAsBot}
-          onOpenPreview={handleOpenPreview}
-          skills={skills}
-          controlMode={controlMode}
-          onControlModeChange={setControlMode}
-        />
+      {(section === 'chat' || controlMode) && (
+        <div style={section === 'chat' ? { display: 'contents' } : { display: 'none' }}>
+          <ChatView
+            runs={runs}
+            activeRunId={activeRunId}
+            history={history}
+            historyLoading={historyLoading}
+            liveState={liveState}
+            lastTokensPerSec={lastTokensPerSec}
+            isStreaming={isStreaming}
+            onSubmit={(prompt, images, optimisticImages) =>
+              void handleSubmit(prompt, images, optimisticImages)
+            }
+            onStop={handleStop}
+            onHistoryUpdated={handleHistoryUpdated}
+            onNewConversation={handleNewConversation}
+            onOpenSettings={() => openSettings('appearance')}
+            onManageModels={() => openSettings('models')}
+            onClear={handleClear}
+            activeWorkspace={activeWorkspace}
+            gitBranch={runtimeConfig?.git_branch ?? null}
+            modelConfig={modelConfig}
+            onModelConfigChange={handleModelConfigChange}
+            sandboxMode={sandboxMode}
+            onSandboxModeChange={handleSandboxModeChange}
+            rightOpen={rightOpen}
+            onToggleRight={() => setRightOpen((o) => !o)}
+            pendingApprovals={pendingApprovals}
+            onOpenMobileMenu={() => setMobileDrawerOpen(true)}
+            onInspectAgent={handleInspectAgent}
+            onInspectDesktop={handleInspectDesktop}
+            onSaveAsBot={() => void handleSaveAsBot()}
+            savingAsBot={savingAsBot}
+            onOpenPreview={handleOpenPreview}
+            skills={skills}
+            controlMode={controlMode}
+            onControlModeChange={setControlMode}
+          />
+        </div>
+      )}
+
+      {section === 'computer' && (
+        <div className="zf-main">
+          <ComputerControlView onLaunchControlMode={() => setControlMode(true)} />
+        </div>
       )}
 
       {section === 'automations' && (
@@ -934,7 +943,6 @@ export function App() {
               previewUrl={previewUrl}
               onPreviewUrlChange={setPreviewUrl}
               detectedPreviewUrls={detectedPreviewUrls}
-              onLaunchControlMode={() => setControlMode(true)}
             />
           </aside>
         </>

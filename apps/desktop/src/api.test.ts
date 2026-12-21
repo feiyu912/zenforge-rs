@@ -130,15 +130,26 @@ test('computer-session APIs hit the /computer/session routes with the right shap
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(input), init: init ?? {} });
-    return new Response(JSON.stringify({ ok: true, active: true, session: null, steered: true, stopped: true }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return new Response(
+      JSON.stringify({ ok: true, active: true, session: null, steered: true, stopped: true, session_id: 'sess-1', goal: 'open the terminal' }),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
   }) as typeof fetch;
 
   try {
     const status = await api.computerSession();
     assert.equal(status.active, true);
+
+    const started = await api.startComputerSession('open the terminal', {
+      max_steps: 8,
+      max_duration_s: 30,
+      confirmed: true,
+    });
+    assert.equal(started.session_id, 'sess-1');
+    assert.equal(started.goal, 'open the terminal');
 
     const steer = await api.steerComputerSession('click the blue button');
     assert.equal(steer.steered, true);
@@ -149,14 +160,23 @@ test('computer-session APIs hit the /computer/session routes with the right shap
     globalThis.fetch = originalFetch;
   }
 
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.ok(calls[0].url.endsWith('/computer/session'));
   assert.equal(calls[0].init.method, 'GET');
 
-  assert.ok(calls[1].url.endsWith('/computer/session/steer'));
+  assert.ok(calls[1].url.endsWith('/computer/session/start'));
   assert.equal(calls[1].init.method, 'POST');
-  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { prompt: 'click the blue button' });
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), {
+    goal: 'open the terminal',
+    max_steps: 8,
+    max_duration_s: 30,
+    confirmed: true,
+  });
 
-  assert.ok(calls[2].url.endsWith('/computer/session/stop'));
+  assert.ok(calls[2].url.endsWith('/computer/session/steer'));
   assert.equal(calls[2].init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(calls[2].init.body)), { prompt: 'click the blue button' });
+
+  assert.ok(calls[3].url.endsWith('/computer/session/stop'));
+  assert.equal(calls[3].init.method, 'POST');
 });

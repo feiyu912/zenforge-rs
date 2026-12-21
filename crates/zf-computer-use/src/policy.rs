@@ -206,6 +206,8 @@ Each line uses `action` (or `kind`): \
 {\"action\":\"key_chord\",\"keys\":[\"cmd\",\"shift\",\"t\"],\"hold_ms\":100}; \
 {\"action\":\"type\",\"text\":\"...\"}; \
 {\"action\":\"scroll\",\"dx\":0,\"dy\":-3}; \
+{\"action\":\"open_url\",\"url\":\"https://...\"}; \
+{\"action\":\"open_app\",\"app\":\"Google Chrome\"}; \
 {\"action\":\"wait\",\"ms\":300}; \
 {\"action\":\"batch\",\"steps\":[{\"action\":\"click\",\"x\":0,\"y\":0},{\"action\":\"type\",\"text\":\"hi\"},{\"action\":\"key\",\"key\":\"return\"}]}; \
 {\"action\":\"vla_delegate\",\"instruction\":\"...\",\"max_cycles\":20}; \
@@ -477,6 +479,16 @@ fn parse_single_action(value: &Value) -> Result<ParsedAction> {
         "wait" => Ok(step(ComputerAction::Wait {
             ms: value_u64(value, "ms").unwrap_or(0),
         })),
+        "open_url" => Ok(step(ComputerAction::OpenUrl {
+            url: required_string(value, "url")?,
+        })),
+        "open_app" => Ok(step(ComputerAction::OpenApp {
+            app: optional_string(value, "app")
+                .or_else(|| optional_string(value, "name"))
+                .ok_or_else(|| {
+                    ComputerError::Policy("policy action requires non-empty string `app`".into())
+                })?,
+        })),
         "vla_delegate" | "delegate_vla" => {
             let instruction = required_string(value, "instruction")?;
             let max_cycles = value_u64(value, "max_cycles")
@@ -741,6 +753,80 @@ mod tests {
 
         // An empty batch is rejected.
         assert!(parse_policy_decision(&json!({"action": "batch", "steps": []}), deadline).is_err());
+    }
+
+    #[test]
+    fn parses_open_url_and_open_app_actions() {
+        let deadline = 1_000_000;
+        let url = parse_policy_decision(
+            &json!({"action": "open_url", "url": "https://example.com"}),
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            url,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::OpenUrl { url: "https://example.com".into() }
+        ));
+        assert!(parse_policy_decision(&json!({"action": "open_url"}), deadline).is_err());
+        assert!(
+            parse_policy_decision(&json!({"action": "open_url", "url": "   "}), deadline).is_err()
+        );
+
+        let app = parse_policy_decision(
+            &json!({"action": "open_app", "app": "Google Chrome"}),
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            app,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::OpenApp { app: "Google Chrome".into() }
+        ));
+        // `name` is accepted as a fallback key for `app`.
+        let name =
+            parse_policy_decision(&json!({"action": "open_app", "name": "Safari"}), deadline)
+                .unwrap();
+        assert!(matches!(
+            name,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::OpenApp { app: "Safari".into() }
+        ));
+        assert!(parse_policy_decision(&json!({"action": "open_app"}), deadline).is_err());
+        assert!(
+            parse_policy_decision(&json!({"action": "open_app", "app": "  "}), deadline).is_err()
+        );
+
+        // Both parse cleanly inside a `batch`.
+        let batch = parse_policy_decision(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "open_app", "app": "Google Chrome"},
+                    {"action": "open_url", "url": "https://example.com"}
+                ]
+            }),
+            deadline,
+        )
+        .unwrap();
+        match batch {
+            PolicyDecision::ExecuteBatch(batch) => {
+                assert_eq!(batch.steps.len(), 2);
+                assert_eq!(
+                    batch.steps[0].action,
+                    ComputerAction::OpenApp {
+                        app: "Google Chrome".into()
+                    }
+                );
+                assert_eq!(
+                    batch.steps[1].action,
+                    ComputerAction::OpenUrl {
+                        url: "https://example.com".into()
+                    }
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

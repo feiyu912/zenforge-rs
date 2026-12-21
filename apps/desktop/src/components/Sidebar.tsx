@@ -7,6 +7,7 @@ import {
   Folder,
   FolderOpen,
   MessageSquare,
+  Monitor,
   Puzzle,
   Search,
   Settings,
@@ -16,7 +17,7 @@ import {
 } from 'lucide-react';
 import { api, type RunSummary, type WorkspaceBrowse } from '../api';
 
-export type NavSection = 'chat' | 'automations' | 'teams' | 'extensions';
+export type NavSection = 'chat' | 'computer' | 'automations' | 'teams' | 'extensions';
 
 interface Props {
   section: NavSection;
@@ -171,6 +172,7 @@ export function Sidebar({
 
   const navItems: Array<{ id: NavSection; label: string; icon: typeof MessageSquare }> = [
     { id: 'chat', label: 'Chat', icon: MessageSquare },
+    { id: 'computer', label: 'Computer', icon: Monitor },
     { id: 'automations', label: 'Automations', icon: Clock },
     { id: 'teams', label: 'Teams', icon: Users },
     { id: 'extensions', label: 'Extensions', icon: Puzzle },

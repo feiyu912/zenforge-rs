@@ -1,0 +1,340 @@
+import { useEffect, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Loader2,
+  Monitor,
+  Play,
+  Square,
+  Sparkles,
+} from 'lucide-react';
+import {
+  api,
+  type ComputerSessionSnapshot,
+  type ComputerSessionStatus,
+} from '../api';
+import { DesktopDiagnostics, SessionPanel, spinStyle } from './RightPanel';
+import { InfraPanel } from './InfraPanel';
+
+interface Props {
+  /** Launches the Skydive-style floating desktop control bar. */
+  onLaunchControlMode?: () => void;
+}
+
+const HERO_GOAL_EXAMPLES = [
+  'Open Finder and show the Downloads folder',
+  'Open Safari and search for the weather in Tokyo',
+  'Open Notes and create a note called Meeting Ideas',
+];
+
+function sessionStateText(snap: ComputerSessionSnapshot | null): string {
+  if (!snap) return 'Idle';
+  switch (snap.state) {
+    case 'running':
+      return 'Running';
+    case 'completed':
+      return 'Completed';
+    case 'stopped':
+      return 'Stopped';
+    case 'failed':
+      return 'Failed';
+    default:
+      return 'Idle';
+  }
+}
+
+export function ComputerControlView({ onLaunchControlMode }: Props) {
+  const [goal, setGoal] = useState('');
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [launchNote, setLaunchNote] = useState<string | null>(null);
+  const [session, setSession] = useState<ComputerSessionStatus | null>(null);
+  const [stopBusy, setStopBusy] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+
+  const loadSession = async () => {
+    try {
+      const res = await api.computerSession();
+      setSession(res);
+    } catch {
+      /* status polling is best-effort */
+    }
+  };
+
+  // Keep the hero's live status pill fresh while the view is mounted.
+  useEffect(() => {
+    void loadSession();
+    const timer = window.setInterval(() => void loadSession(), 2000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const snap = session?.session ?? null;
+  const active = Boolean(session?.active);
+
+  const launchGoal = async () => {
+    const trimmed = goal.trim();
+    if (!trimmed || launching) return;
+    setLaunching(true);
+    setLaunchError(null);
+    setLaunchNote(null);
+    try {
+      const res = await api.startComputerSession(trimmed);
+      if (!res.ok) throw new Error('Could not start computer session');
+      setLaunchNote(`Session ${res.session_id} started`);
+      setGoal('');
+      await loadSession();
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLaunching(false);
+    }
+  };
+
+  const stopSession = async () => {
+    if (stopBusy) return;
+    setStopBusy(true);
+    setLaunchError(null);
+    try {
+      await api.stopComputerSession();
+      setLaunchNote('Stop requested');
+      await loadSession();
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStopBusy(false);
+    }
+  };
+
+  return (
+    <div className="zf-page">
+      <div className="zf-page-inner" style={{ maxWidth: 1040, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* ---------- Hero ---------- */}
+        <section
+          style={{
+            borderRadius: 16,
+            border: '1px solid var(--border-color)',
+            background:
+              'linear-gradient(135deg, rgba(37, 99, 235, 0.10), rgba(16, 185, 129, 0.07))',
+            padding: '20px 22px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+            <div
+              style={{
+                width: 42,
+                height: 42,
+                borderRadius: 12,
+                background: 'var(--accent)',
+                color: 'var(--accent-contrast)',
+                display: 'grid',
+                placeItems: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Monitor size={22} />
+            </div>
+            <div style={{ flex: 1, minWidth: 240 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <h1 className="zf-page-title" style={{ margin: 0 }}>
+                  Computer Control
+                </h1>
+                <span
+                  className="zf-badge"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--surface-bg)',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: active ? 'var(--diff-add-text)' : 'var(--text-muted)',
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      background: active ? 'var(--diff-add-text)' : 'var(--text-muted)',
+                    }}
+                  />
+                  {sessionStateText(snap)}
+                </span>
+              </div>
+              <p className="zf-page-sub" style={{ margin: '4px 0 0' }}>
+                An independent real-time vision runtime (ScreenCaptureKit capture + streaming
+                VLM) that drives this Mac on its own — fully decoupled from the coding chat
+                agent.
+              </p>
+            </div>
+            {onLaunchControlMode && (
+              <button
+                type="button"
+                className="zf-btn primary"
+                onClick={onLaunchControlMode}
+                title="Launch the floating Skydive Control Bar (⌥Space)"
+                style={{ padding: '9px 14px', fontSize: 13, fontWeight: 600, flexShrink: 0 }}
+              >
+                <Sparkles size={15} />
+                Launch Floating Control Bar
+              </button>
+            )}
+          </div>
+
+          {/* Inline quick-start goal input */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void launchGoal();
+            }}
+            style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
+          >
+            <input
+              type="text"
+              value={goal}
+              onChange={(e) => setGoal(e.target.value)}
+              placeholder="Describe a goal for the computer agent…"
+              disabled={launching}
+              aria-label="Computer control goal"
+              style={{
+                flex: 1,
+                minWidth: 240,
+                padding: '9px 12px',
+                borderRadius: 10,
+                border: '1px solid var(--border-color)',
+                background: 'var(--surface-bg)',
+                color: 'var(--text-primary)',
+                fontSize: 13,
+              }}
+            />
+            <button
+              type="submit"
+              className="zf-btn primary"
+              disabled={launching || !goal.trim()}
+              style={{ padding: '9px 14px', fontSize: 13, fontWeight: 600 }}
+            >
+              {launching ? <Loader2 size={14} style={spinStyle} /> : <Play size={14} />}
+              {launching ? 'Starting…' : 'Launch'}
+            </button>
+            {active && (
+              <button
+                type="button"
+                className="zf-btn"
+                disabled={stopBusy}
+                onClick={() => void stopSession()}
+                style={{
+                  padding: '9px 14px',
+                  fontSize: 13,
+                  color: 'var(--diff-del-text)',
+                  borderColor: 'var(--diff-del-text)',
+                }}
+                title="Stop the active computer-use session"
+              >
+                <Square size={13} />
+                Stop
+              </button>
+            )}
+          </form>
+
+          {/* Example goals */}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {HERO_GOAL_EXAMPLES.map((example) => (
+              <button
+                key={example}
+                type="button"
+                onClick={() => setGoal(example)}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--surface-bg)',
+                  color: 'var(--text-secondary)',
+                  fontSize: 11.5,
+                }}
+                title={example}
+              >
+                {example}
+              </button>
+            ))}
+          </div>
+
+          {launchError && (
+            <div style={{ fontSize: 12.5, color: 'var(--diff-del-text)' }}>{launchError}</div>
+          )}
+          {launchNote && !launchError && (
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{launchNote}</div>
+          )}
+        </section>
+
+        {/* ---------- Live Session Panel ---------- */}
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              color: 'var(--text-muted)',
+              textTransform: 'uppercase',
+              letterSpacing: '0.06em',
+              padding: '0 2px',
+            }}
+          >
+            Live Session
+          </div>
+          <SessionPanel />
+        </section>
+
+        {/* ---------- Collapsible Diagnostics & Hardware ---------- */}
+        <section
+          style={{
+            borderRadius: 14,
+            border: '1px solid var(--border-color)',
+            background: 'var(--surface-bg)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setDiagnosticsOpen((v) => !v)}
+            aria-expanded={diagnosticsOpen}
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '12px 14px',
+              textAlign: 'left',
+            }}
+          >
+            {diagnosticsOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            <span style={{ fontWeight: 600, fontSize: 13 }}>Diagnostics &amp; Hardware</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              Computer Use status, VLA endpoint, kill switch, workers &amp; models
+            </span>
+          </button>
+          {diagnosticsOpen && (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+                padding: '0 14px 14px',
+                borderTop: '1px solid var(--border-color)',
+                paddingTop: 12,
+              }}
+            >
+              <DesktopDiagnostics />
+              <InfraPanel compact />
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export default ComputerControlView;

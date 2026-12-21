@@ -360,6 +360,12 @@ export interface ComputerSessionSteerResponse {
   error?: string;
 }
 
+export interface ComputerSessionStartResponse {
+  ok: boolean;
+  session_id: string;
+  goal: string;
+}
+
 export interface ComputerSessionStopResponse {
   ok: boolean;
   stopped: boolean;
@@ -897,6 +903,14 @@ export const api = {
   setComputerConfig: (cfg: ComputerConfigUpdate) =>
     post<ComputerConfig>('/computer/config', cfg),
   computerSession: () => get<ComputerSessionStatus>('/computer/session'),
+  startComputerSession: (
+    goal: string,
+    opts?: { max_steps?: number; max_duration_s?: number; confirmed?: boolean },
+  ) =>
+    post<ComputerSessionStartResponse>('/computer/session/start', {
+      goal,
+      ...(opts ?? {}),
+    }),
   steerComputerSession: (prompt: string) =>
     post<ComputerSessionSteerResponse>('/computer/session/steer', { prompt }),
   stopComputerSession: () => post<ComputerSessionStopResponse>('/computer/session/stop'),

@@ -635,6 +635,7 @@ pub fn build_router(state: AppState) -> Router {
             get(computer_use::get_config).post(computer_use::set_config),
         )
         .route("/computer/session", get(computer_use::session_status))
+        .route("/computer/session/start", post(computer_use::session_start))
         .route("/computer/session/steer", post(computer_use::session_steer))
         .route("/computer/session/stop", post(computer_use::session_stop))
         .route("/infra/status", get(infra_api::status))
