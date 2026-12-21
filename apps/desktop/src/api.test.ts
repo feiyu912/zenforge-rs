@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  api,
   applyLiveEvent,
   emptyLiveState,
   liveTokensPerSec,
@@ -122,4 +123,40 @@ test('reported usage accepts the step delta and clamps to the reported ceiling',
     t,
   );
   assert.equal(fast.tokensPerSec, MAX_REPORTED_TOKENS_PER_SEC);
+});
+
+test('computer-session APIs hit the /computer/session routes with the right shapes', async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return new Response(JSON.stringify({ ok: true, active: true, session: null, steered: true, stopped: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const status = await api.computerSession();
+    assert.equal(status.active, true);
+
+    const steer = await api.steerComputerSession('click the blue button');
+    assert.equal(steer.steered, true);
+
+    const stopped = await api.stopComputerSession();
+    assert.equal(stopped.stopped, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(calls.length, 3);
+  assert.ok(calls[0].url.endsWith('/computer/session'));
+  assert.equal(calls[0].init.method, 'GET');
+
+  assert.ok(calls[1].url.endsWith('/computer/session/steer'));
+  assert.equal(calls[1].init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { prompt: 'click the blue button' });
+
+  assert.ok(calls[2].url.endsWith('/computer/session/stop'));
+  assert.equal(calls[2].init.method, 'POST');
 });

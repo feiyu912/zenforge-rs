@@ -322,6 +322,49 @@ export interface ComputerConfig {
   dry_run: boolean;
 }
 
+/** Rolling metrics of one `ComputerUseSession` run (`SessionMetrics`). */
+export interface ComputerSessionMetrics {
+  frames_captured: number;
+  frames_changed: number;
+  stale_frames_dropped: number;
+  perception_calls: number;
+  policy_calls: number;
+  actions_executed: number;
+  vla_delegations: number;
+  avg_perception_ms: number;
+  avg_policy_ms: number;
+  elapsed_ms?: number;
+}
+
+export type ComputerSessionState = 'idle' | 'running' | 'completed' | 'stopped' | 'failed';
+
+/** Point-in-time snapshot of a session (`SessionSnapshot`). */
+export interface ComputerSessionSnapshot {
+  session_id: string;
+  state: ComputerSessionState;
+  goal: string;
+  last_steer?: string | null;
+  detail?: string | null;
+  metrics: ComputerSessionMetrics;
+}
+
+/** `GET /computer/session`: whether a session is live plus the latest snapshot. */
+export interface ComputerSessionStatus {
+  active: boolean;
+  session: ComputerSessionSnapshot | null;
+}
+
+export interface ComputerSessionSteerResponse {
+  ok: boolean;
+  steered: boolean;
+  error?: string;
+}
+
+export interface ComputerSessionStopResponse {
+  ok: boolean;
+  stopped: boolean;
+}
+
 export type ComputeBackend = 'metal' | 'cuda' | 'cpu' | 'cloud_api' | 'remote_node';
 
 export interface AcceleratorInfo {
@@ -853,6 +896,10 @@ export const api = {
   computerConfig: () => get<ComputerConfig>('/computer/config'),
   setComputerConfig: (cfg: ComputerConfigUpdate) =>
     post<ComputerConfig>('/computer/config', cfg),
+  computerSession: () => get<ComputerSessionStatus>('/computer/session'),
+  steerComputerSession: (prompt: string) =>
+    post<ComputerSessionSteerResponse>('/computer/session/steer', { prompt }),
+  stopComputerSession: () => post<ComputerSessionStopResponse>('/computer/session/stop'),
   getModelConfig: () => get<ModelConfigDocument>('/config/model'),
   setModelConfig: (cfg: ModelConfigUpdate) => post<ModelConfigDocument>('/config/model', cfg),
   testModelConfig: (probe: ModelProbeRequest = {}) =>

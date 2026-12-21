@@ -1197,6 +1197,7 @@ function isDesktopTool(name: string): boolean {
     normalized === 'desktop_ax_tree' ||
     normalized === 'desktop_background_action' ||
     normalized === 'desktop_vla_task' ||
+    normalized === 'desktop_session_task' ||
     normalized === 'desktop_action'
   );
 }
@@ -3261,6 +3262,8 @@ export function ChatView(props: Props) {
           clearAutoSendTimer();
           pendingSendRef.current = null;
           onStop();
+          // Stop any independent ComputerUseSession running alongside the chat.
+          void api.stopComputerSession().catch(() => {});
           void api
             .computerKill()
             .then(() => window.setTimeout(() => void api.computerResume().catch(() => {}), 350))
@@ -3378,6 +3381,22 @@ export function ChatView(props: Props) {
         return typeof instr === 'string' && instr.trim()
           ? instr.trim()
           : 'Controlling desktop with Dexter-1…';
+      }
+      if (name === 'desktop_session_task') {
+        const rawArgs = runningTool.args;
+        let goal: unknown;
+        if (typeof rawArgs === 'string') {
+          try {
+            goal = (JSON.parse(rawArgs) as { goal?: unknown }).goal;
+          } catch {
+            goal = undefined;
+          }
+        } else if (rawArgs && typeof rawArgs === 'object') {
+          goal = (rawArgs as { goal?: unknown }).goal;
+        }
+        return typeof goal === 'string' && goal.trim()
+          ? goal.trim()
+          : 'Running desktop session…';
       }
       return `Running ${name}…`;
     }

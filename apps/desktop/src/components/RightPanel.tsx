@@ -10,9 +10,10 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
-import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
+import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerSessionSnapshot, type ComputerSessionStatus, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
 import { Markdown } from './Markdown';
 import { PreviewPane } from './PreviewPane';
 import { InfraPanel } from './InfraPanel';
@@ -1199,6 +1200,279 @@ function ArtifactsTab({
   );
 }
 
+const SESSION_POLL_MS = 2000;
+
+function sessionStateBadgeTone(state: ComputerSessionSnapshot['state']): BadgeTone {
+  switch (state) {
+    case 'running':
+      return 'busy';
+    case 'completed':
+      return 'ok';
+    case 'failed':
+      return 'warn';
+    default:
+      return 'idle';
+  }
+}
+
+function sessionStateLabel(state: ComputerSessionSnapshot['state']): string {
+  switch (state) {
+    case 'running':
+      return 'Running';
+    case 'completed':
+      return 'Completed';
+    case 'stopped':
+      return 'Stopped';
+    case 'failed':
+      return 'Failed';
+    default:
+      return 'Idle';
+  }
+}
+
+/** Formats a millisecond average for the compact metrics chips. */
+function formatMs(value: number | undefined | null): string {
+  if (!Number.isFinite(value ?? 0) || (value ?? 0) <= 0) return '0 ms';
+  const n = value as number;
+  return n >= 100 ? `${Math.round(n)} ms` : `${n.toFixed(1)} ms`;
+}
+
+function MetricChip({ label, value, title }: { label: string; value: string; title?: string }) {
+  return (
+    <span
+      title={title}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 4,
+        padding: '2px 7px',
+        borderRadius: 999,
+        border: '1px solid var(--border-color)',
+        background: 'var(--canvas-bg)',
+        fontSize: 11,
+        color: 'var(--text-secondary)',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      <span style={{ color: 'var(--text-muted)' }}>{label}</span>
+      <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{value}</span>
+    </span>
+  );
+}
+
+/** Live view + controls for the independent `ComputerUseSession` runtime:
+ * polls `GET /computer/session`, shows state/goal/latency telemetry and lets
+ * the operator steer or stop the session directly from the Desktop tab. */
+function SessionPanel() {
+  const [session, setSession] = useState<ComputerSessionStatus | null>(null);
+  const [steerDraft, setSteerDraft] = useState('');
+  const [steerBusy, setSteerBusy] = useState(false);
+  const [stopBusy, setStopBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.computerSession();
+      setSession(res);
+      setError(null);
+    } catch (err) {
+      // Older servers without the session routes answer 404; hide quietly.
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 404) {
+        setSession(null);
+        return;
+      }
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // Poll quickly while a session runs so latency/frame telemetry stays live,
+  // and slowly otherwise to discover a newly started session.
+  const active = Boolean(session?.active);
+  useEffect(() => {
+    const timer = window.setInterval(() => void load(), active ? SESSION_POLL_MS : 5000);
+    return () => window.clearInterval(timer);
+  }, [active, load]);
+
+  const steer = async () => {
+    const text = steerDraft.trim();
+    if (!text || steerBusy) return;
+    setSteerBusy(true);
+    setNote(null);
+    try {
+      await api.steerComputerSession(text);
+      setSteerDraft('');
+      setNote('Steer sent');
+      await load();
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSteerBusy(false);
+    }
+  };
+
+  const stop = async () => {
+    if (stopBusy) return;
+    setStopBusy(true);
+    setNote(null);
+    try {
+      await api.stopComputerSession();
+      setNote('Stop requested');
+      await load();
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStopBusy(false);
+    }
+  };
+
+  const snap = session?.session ?? null;
+  // Stay hidden when there is no session or snapshot (and not active).
+  if (!active && !snap) {
+    if (error) {
+      return <div style={{ fontSize: 12, color: 'var(--diff-del-text)', padding: '0 4px' }}>{error}</div>;
+    }
+    return null;
+  }
+
+  const m = snap?.metrics;
+  const frames = m ? `${m.frames_changed}/${m.frames_captured}` : '0/0';
+  const stale = m?.stale_frames_dropped ?? 0;
+  const actions = m?.actions_executed ?? 0;
+  const vla = m?.vla_delegations ?? 0;
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: '9px 10px',
+        borderRadius: 10,
+        border: '1px solid var(--border-color)',
+        background: 'var(--surface-bg)',
+        fontSize: 12.5,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+          Computer-Use Session
+        </span>
+        <div style={{ flex: 1 }} />
+        {snap && (
+          <span className="zf-badge" style={badgeStyle(sessionStateBadgeTone(snap.state))}>
+            {active && snap.state !== 'running' ? 'Active' : sessionStateLabel(snap.state)}
+          </span>
+        )}
+      </div>
+
+      {snap ? (
+        <>
+          <div
+            style={{
+              fontSize: 12,
+              color: snap.state === 'failed' ? 'var(--diff-del-text)' : 'var(--text-primary)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+            title={snap.goal || snap.detail || ''}
+          >
+            {snap.goal || 'No goal set'}
+          </div>
+          {snap.detail && snap.detail !== snap.goal && (
+            <div
+              style={{ fontSize: 11.5, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              title={snap.detail}
+            >
+              {snap.detail}
+            </div>
+          )}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+            <MetricChip label="frames" value={frames} title="Frames changed / frames captured" />
+            <MetricChip label="stale" value={String(stale)} title="Stale (unchanged) frames dropped" />
+            <MetricChip label="perception" value={formatMs(m?.avg_perception_ms)} title="Mean perception latency" />
+            <MetricChip label="policy" value={formatMs(m?.avg_policy_ms)} title="Mean policy latency" />
+            <MetricChip label="actions" value={String(actions)} title="Actions executed" />
+            <MetricChip label="VLA" value={String(vla)} title="VLA delegations" />
+          </div>
+        </>
+      ) : (
+        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Starting session…</div>
+      )}
+
+      {active && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <input
+              type="text"
+              value={steerDraft}
+              placeholder="Steer this session…"
+              disabled={steerBusy}
+              onChange={(e) => setSteerDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void steer();
+                }
+              }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: '5px 8px',
+                borderRadius: 7,
+                border: '1px solid var(--border-color)',
+                background: 'var(--canvas-bg)',
+                color: 'var(--text-primary)',
+                fontSize: 12,
+              }}
+            />
+            <button
+              type="button"
+              className="zf-btn primary"
+              disabled={steerBusy || !steerDraft.trim()}
+              onClick={() => void steer()}
+              title="Send steering message to the active session"
+              aria-label="Steer session"
+              style={{ padding: '5px 9px', fontSize: 12 }}
+            >
+              <Send size={13} />
+              Steer
+            </button>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="zf-btn"
+              disabled={stopBusy}
+              onClick={() => void stop()}
+              title="Stop the active computer-use session"
+              aria-label="Stop session"
+              style={{
+                padding: '5px 9px',
+                fontSize: 12,
+                color: 'var(--diff-del-text)',
+                borderColor: 'var(--diff-del-text)',
+              }}
+            >
+              <Square size={12} />
+              Stop Session
+            </button>
+            {note && <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{note}</span>}
+          </div>
+        </div>
+      )}
+      {!active && note && <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{note}</div>}
+      {error && <div style={{ fontSize: 12, color: 'var(--diff-del-text)' }}>{error}</div>}
+    </div>
+  );
+}
+
 function DesktopTab({ onLaunchControlMode }: { onLaunchControlMode?: () => void }) {
   const [status, setStatus] = useState<ComputerStatus | null>(null);
   const [caps, setCaps] = useState<ComputerCapabilities | null>(null);
@@ -1426,6 +1700,8 @@ function DesktopTab({ onLaunchControlMode }: { onLaunchControlMode?: () => void 
           </span>
         )}
       </div>
+
+      <SessionPanel />
 
       {config && (
         <div
