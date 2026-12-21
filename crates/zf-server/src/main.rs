@@ -717,7 +717,8 @@ async fn build_state(
         )));
         tools.register(Arc::new(
             zf_server::computer_use::DesktopSessionTaskTool::new(Arc::clone(&computer_vla))
-                .with_infra(Arc::clone(&infra)),
+                .with_infra(Arc::clone(&infra))
+                .with_model_config(model_config.clone()),
         ));
     }
 

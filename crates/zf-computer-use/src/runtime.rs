@@ -90,6 +90,9 @@ pub fn default_runtime() -> Arc<dyn DesktopRuntime> {
 const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
 /// Location of the macOS AppleScript runner used for input synthesis.
 const OSASCRIPT: &str = "/usr/bin/osascript";
+/// Location of the macOS `sips` image processor used to downscale captures.
+#[cfg(target_os = "macos")]
+const SIPS: &str = "/usr/bin/sips";
 /// Location of the macOS `open` launcher used for `open_url` / `open_app`.
 #[cfg(target_os = "macos")]
 const OPEN: &str = "/usr/bin/open";
@@ -369,11 +372,13 @@ impl Default for MacOsRuntime {
 impl DesktopRuntime for MacOsRuntime {
     async fn observe(&self, seq: u64) -> Result<FrameObservation> {
         let tmp = std::env::temp_dir().join(format!(
-            "zf-cu-frame-{}-{seq}.png",
+            "zf-cu-frame-{}-{seq}.jpg",
             uuid::Uuid::now_v7().simple()
         ));
         let output = tokio::process::Command::new(SCREENCAPTURE)
             .arg("-x")
+            .arg("-t")
+            .arg("jpg")
             .arg(&tmp)
             .output()
             .await
@@ -382,6 +387,21 @@ impl DesktopRuntime for MacOsRuntime {
             let _ = std::fs::remove_file(&tmp);
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(runtime_err(screencapture_error(&stderr)));
+        }
+        // Downscale the JPEG in place to keep payloads small for low-latency
+        // VLM round-trips; the best-effort downscale leaves the captured JPEG
+        // untouched if `sips` is missing or fails.
+        #[cfg(target_os = "macos")]
+        if std::path::Path::new(SIPS).exists() {
+            let _ = tokio::process::Command::new(SIPS)
+                .arg("-Z")
+                .arg("1280")
+                .arg("-s")
+                .arg("formatOptions")
+                .arg("70")
+                .arg(&tmp)
+                .output()
+                .await;
         }
         let png_bytes = tokio::fs::read(&tmp)
             .await

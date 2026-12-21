@@ -5,7 +5,7 @@
 //! A provider is pluggable via [`VlaInferenceProvider`]; [`HttpVlaProvider`]
 //! speaks JSON over `reqwest` to a local (MLX/CUDA, `127.0.0.1`) or an
 //! authorized remote/LAN inference server. [`VlaController`] drives the loop:
-//! observe → predict → execute up to 4 steps per chunk at ~33 ms intervals,
+//! observe → predict → execute up to 16 steps per chunk at ~33 ms intervals,
 //! checking the kill switch and cancellation between every step and releasing
 //! mouse buttons on any abort.
 
@@ -29,7 +29,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 1500;
 /// Default delay between predicted steps (~30 Hz control rate).
 pub const STEP_INTERVAL_MS: u64 = 33;
 /// Maximum steps executed from a single chunk before re-observing.
-pub const MAX_STEPS_PER_CHUNK: usize = 4;
+pub const MAX_STEPS_PER_CHUNK: usize = 16;
 
 /// Health outcome of one inference endpoint probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

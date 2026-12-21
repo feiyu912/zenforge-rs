@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use zf_computer_use::{
     BackgroundAction, ComputerAction, ComputerConfig, ComputerConfigUpdate, ComputerError,
-    ComputerUseSession, DesktopRuntime, HttpVlmPerceptionBackend, HttpVlmPolicyBackend,
+    ComputerUseSession, DesktopRuntime, HttpVlmPolicyBackend, PassthroughPerceptionBackend,
     SessionConfig, SessionCoordinator, SessionHandle, SessionId, SessionSnapshot, SessionState,
     default_runtime, is_sensitive_action,
 };
@@ -37,6 +37,7 @@ use zf_store::LocalArtifactStore;
 use zf_tools::Tool;
 
 use crate::AppState;
+use crate::model_config::{ModelConfigManager, OPENCODE_PUBLIC_KEY, ProviderKind};
 
 /// File name of the persisted computer-use configuration inside the data dir.
 pub const COMPUTER_CONFIG_FILE: &str = "computer-config.json";
@@ -721,9 +722,8 @@ impl Tool for DesktopScreenshotTool {
             .map_err(|error| ZfError::Tool(format!("failed to store screenshot: {error}")))?;
         Ok(format!(
             "[artifact:image id={} url=/artifacts/{} mime=image/png bytes={}]\n\
-             (Note: screenshots are saved as artifacts and are not visible to text-only models; \
-             to visually locate and click webpage buttons, popups/X close icons, or games on screen, \
-             call `desktop_vla_task` with a short instruction — it runs the local Dexter-1 vision-action model.)",
+             (Note: for interactive visual desktop control — clicking webpage/app UI, popups/X \
+             close icons, or playing games on screen — call `desktop_session_task`.)",
             meta.id,
             meta.id,
             bytes.len()
@@ -1368,14 +1368,16 @@ impl Tool for DesktopVlaTaskTool {
 /// against the desktop.
 ///
 /// Perception and policy are delegated to an OpenAI-compatible vision model
-/// (a ready `local-vlm` managed worker when present, else `vlm_endpoint` /
-/// `ZENFORGE_VLM_ENDPOINT`). The session handle is registered on the shared
-/// [`VlaRuntime`] while the loop runs so `POST /computer/session/steer`,
+/// in single-pass mode (an explicit `vlm_endpoint`, a ready `local-vlm`
+/// managed worker, `ZENFORGE_VLM_ENDPOINT`, or the active OpenAI-compatible
+/// chat model). The session handle is registered on the shared [`VlaRuntime`]
+/// while the loop runs so `POST /computer/session/steer`,
 /// `POST /computer/session/stop`, `GET /computer/session` and
 /// `POST /runs/{id}/steer` can reach it mid-session.
 pub struct DesktopSessionTaskTool {
     runtime: Arc<VlaRuntime>,
     infra: Option<Arc<zf_infra::InfraManager>>,
+    model_config: Option<ModelConfigManager>,
 }
 
 impl DesktopSessionTaskTool {
@@ -1383,6 +1385,7 @@ impl DesktopSessionTaskTool {
         Self {
             runtime,
             infra: None,
+            model_config: None,
         }
     }
 
@@ -1393,14 +1396,71 @@ impl DesktopSessionTaskTool {
         self
     }
 
+    /// Also consults the active multimodal chat model as a VLM fallback.
+    pub fn with_model_config(mut self, model_config: ModelConfigManager) -> Self {
+        self.model_config = Some(model_config);
+        self
+    }
+
+    /// Resolves the active OpenAI-compatible chat model (OpenCode / OpenAI)
+    /// as a VLM fallback `(endpoint, model, api_key)`.
+    ///
+    /// Returns `None` for the `Fake` and `Anthropic` providers, which are not
+    /// OpenAI chat-completions wire format.
+    fn active_chat_model_vlm(
+        &self,
+        explicit_model: Option<&str>,
+    ) -> Option<(String, String, Option<String>)> {
+        let cfg = self
+            .model_config
+            .as_ref()
+            .map(ModelConfigManager::snapshot)?;
+        match cfg.provider {
+            ProviderKind::Openai | ProviderKind::Opencode => {}
+            ProviderKind::Fake | ProviderKind::Anthropic => return None,
+        }
+        let endpoint = {
+            let base_url = cfg.base_url.trim();
+            if base_url.is_empty() {
+                cfg.provider.default_base_url().to_string()
+            } else {
+                base_url.to_string()
+            }
+        };
+        let model = explicit_model
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let configured = cfg.model.trim();
+                if configured.is_empty() {
+                    cfg.provider.default_model().to_string()
+                } else {
+                    configured.to_string()
+                }
+            });
+        let api_key = {
+            let key = cfg.api_key.trim();
+            if !key.is_empty() {
+                Some(key.to_string())
+            } else if cfg.provider == ProviderKind::Opencode {
+                Some(OPENCODE_PUBLIC_KEY.to_string())
+            } else {
+                None
+            }
+        };
+        Some((endpoint, model, api_key))
+    }
+
     /// Ensures the managed `local-vlm` worker is running when the caller did
     /// not pass an explicit `vlm_endpoint`.
     ///
     /// A stopped `local-vlm` worker is auto-started only when
     /// `ZENFORGE_AUTO_START_LOCAL_VLM` is truthy or when the process has no
-    /// ambient `ZENFORGE_VLM_ENDPOINT` (see [`should_auto_start_local_vlm`]).
+    /// ambient `ZENFORGE_VLM_ENDPOINT` and no active OpenAI-compatible chat
+    /// model (see [`should_auto_start_local_vlm`]).
     /// Returns the ready worker's endpoint + model, or `None`.
-    async fn ensure_local_vlm(&self, args: &Value) -> Option<(String, String)> {
+    async fn ensure_local_vlm(&self, args: &Value) -> Option<(String, String, Option<String>)> {
         let explicit = args
             .get("vlm_endpoint")
             .and_then(Value::as_str)
@@ -1418,10 +1478,12 @@ impl DesktopSessionTaskTool {
             let auto_start_flag = std::env::var("ZENFORGE_AUTO_START_LOCAL_VLM")
                 .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"));
             let ambient_endpoint = std::env::var("ZENFORGE_VLM_ENDPOINT").ok();
+            let active_chat_model = self.active_chat_model_vlm(None).is_some();
             if should_auto_start_local_vlm(
                 &worker.state,
                 auto_start_flag,
                 ambient_endpoint.as_deref(),
+                active_chat_model,
             ) {
                 eprintln!(
                     "[zf-server] auto-starting local-vlm worker on demand for desktop_session_task"
@@ -1459,12 +1521,13 @@ impl DesktopSessionTaskTool {
                 worker.model_ref.clone()
             }
         });
-        Some((worker.endpoint, model))
+        Some((worker.endpoint, model, None))
     }
 
-    /// Resolves the VLM endpoint + model: an explicit `vlm_endpoint` wins,
-    /// then a ready `local-vlm` managed worker, then `ZENFORGE_VLM_ENDPOINT`.
-    fn resolve_vlm(&self, args: &Value) -> Option<(String, String)> {
+    /// Resolves the VLM endpoint + model + optional API key: an explicit
+    /// `vlm_endpoint` wins, then a ready `local-vlm` managed worker, then
+    /// `ZENFORGE_VLM_ENDPOINT`, then the active OpenAI-compatible chat model.
+    fn resolve_vlm(&self, args: &Value) -> Option<(String, String, Option<String>)> {
         let explicit = args
             .get("vlm_endpoint")
             .and_then(Value::as_str)
@@ -1478,7 +1541,11 @@ impl DesktopSessionTaskTool {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(endpoint) = explicit {
-            return Some((endpoint, explicit_model.unwrap_or_else(default_vlm_model)));
+            return Some((
+                endpoint,
+                explicit_model.unwrap_or_else(default_vlm_model),
+                None,
+            ));
         }
         if let Some(infra) = &self.infra
             && let Some(worker) = infra.workers().get("local-vlm")
@@ -1492,13 +1559,20 @@ impl DesktopSessionTaskTool {
                     worker.model_ref.clone()
                 }
             });
-            return Some((worker.endpoint, model));
+            return Some((worker.endpoint, model, None));
         }
-        std::env::var("ZENFORGE_VLM_ENDPOINT")
+        if let Some(endpoint) = std::env::var("ZENFORGE_VLM_ENDPOINT")
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .map(|endpoint| (endpoint, explicit_model.unwrap_or_else(default_vlm_model)))
+        {
+            return Some((
+                endpoint,
+                explicit_model.unwrap_or_else(default_vlm_model),
+                None,
+            ));
+        }
+        self.active_chat_model_vlm(explicit_model.as_deref())
     }
 }
 
@@ -1510,22 +1584,23 @@ fn default_vlm_model() -> String {
 /// Decides whether a `local-vlm` worker in `state` should be auto-started on
 /// demand for `desktop_session_task`.
 ///
-/// Only a `Stopped` worker is ever auto-started. When no ambient
-/// `ZENFORGE_VLM_ENDPOINT` is configured the local worker is the only way
-/// `desktop_session_task` can find a VLM, so it starts by default. An ambient
-/// endpoint means an operator explicitly configured a VLM (typically a remote
-/// vLLM node); that deployment is never silently replaced unless
-/// `ZENFORGE_AUTO_START_LOCAL_VLM` is turned on.
+/// Only a `Stopped` worker is ever auto-started. When neither an ambient
+/// `ZENFORGE_VLM_ENDPOINT` nor an active OpenAI-compatible chat model is
+/// configured the local worker is the only way `desktop_session_task` can
+/// find a VLM, so it starts by default. An ambient endpoint or active chat
+/// model means the operator already configured a VLM; that deployment is
+/// never silently replaced unless `ZENFORGE_AUTO_START_LOCAL_VLM` is on.
 fn should_auto_start_local_vlm(
     state: &zf_infra::WorkerState,
     auto_start_flag: bool,
     ambient_endpoint: Option<&str>,
+    active_chat_model: bool,
 ) -> bool {
     if *state != zf_infra::WorkerState::Stopped {
         return false;
     }
     let ambient_configured = ambient_endpoint.is_some_and(|value| !value.trim().is_empty());
-    auto_start_flag || !ambient_configured
+    auto_start_flag || (!ambient_configured && !active_chat_model)
 }
 
 #[async_trait]
@@ -1535,10 +1610,11 @@ impl Tool for DesktopSessionTaskTool {
     }
 
     fn description(&self) -> &str {
-        "Run a full computer-use session (observe -> perceive -> decide -> act loop) toward a \
-         natural-language goal on the desktop. Uses an OpenAI-compatible vision model for \
-         perception and policy, honors the kill switch, dry-run mode and the sensitive-action \
-         confirmation guard, and can be steered or stopped mid-session."
+        "Primary tool for interactive visual desktop tasks: click buttons/links inside webpages \
+         or app UI, dismiss popups and X close icons, and continuously play games using the \
+         active multimodal vision model. Runs a single-pass observe -> decide -> act loop \
+         toward a natural-language goal, honors the kill switch, dry-run mode and the \
+         sensitive-action confirmation guard, and can be steered or stopped mid-session."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1624,30 +1700,24 @@ impl Tool for DesktopSessionTaskTool {
 
         let local_vlm = self.ensure_local_vlm(&args).await;
 
-        let Some((endpoint, model)) = local_vlm.or_else(|| self.resolve_vlm(&args)) else {
+        let Some((endpoint, model, api_key)) = local_vlm.or_else(|| self.resolve_vlm(&args)) else {
             return Err(ZfError::Tool(
                 "no vision (VLM) endpoint available for `desktop_session_task`: start a \
-                 `local-vlm` worker, pass `vlm_endpoint`, or set ZENFORGE_VLM_ENDPOINT"
+                 `local-vlm` worker, pass `vlm_endpoint`, set ZENFORGE_VLM_ENDPOINT, or \
+                 configure an OpenAI-compatible chat model"
                     .into(),
             ));
         };
 
         let timeout_ms = self.runtime.config().max_vla_rtt_ms.max(15_000);
         let perception: Arc<dyn zf_computer_use::PerceptionBackend> =
-            Arc::new(HttpVlmPerceptionBackend::new(
-                "http-vlm-perception",
-                endpoint.clone(),
-                model.clone(),
-                timeout_ms,
-            ));
-        let policy: Arc<dyn zf_computer_use::PolicyBackend> = Arc::new(HttpVlmPolicyBackend::new(
-            "http-vlm-policy",
-            endpoint,
-            model,
-            timeout_ms,
-        ));
-
-        self.runtime.ensure_local_vla_started().await;
+            Arc::new(PassthroughPerceptionBackend::new("single-pass"));
+        let mut policy = HttpVlmPolicyBackend::new("http-vlm-policy", endpoint, model, timeout_ms)
+            .with_max_tokens(256);
+        if let Some(key) = api_key {
+            policy = policy.with_api_key(key);
+        }
+        let policy: Arc<dyn zf_computer_use::PolicyBackend> = Arc::new(policy);
 
         let session = ComputerUseSession::new(
             default_runtime(),
@@ -1659,7 +1729,8 @@ impl Tool for DesktopSessionTaskTool {
         .with_config(
             SessionConfig::new(goal)
                 .with_max_steps(max_steps)
-                .with_max_duration_ms(max_duration_s.saturating_mul(1000)),
+                .with_max_duration_ms(max_duration_s.saturating_mul(1000))
+                .with_frame_interval_ms(80),
         );
         let handle = session.handle();
         self.runtime.set_active_session(handle);
@@ -2776,20 +2847,22 @@ mod tests {
         let tool = session_tool_with_local_vlm(Arc::clone(&vla), &endpoint, true).await;
 
         // An explicit `vlm_endpoint` always wins and pairs with the default model.
-        let (resolved, model) = tool
+        let (resolved, model, key) = tool
             .resolve_vlm(&json!({ "vlm_endpoint": "http://10.0.0.5:8000" }))
             .unwrap();
         assert_eq!(resolved, "http://10.0.0.5:8000");
         assert_eq!(model, default_vlm_model());
+        assert!(key.is_none());
 
         // With no explicit endpoint, a ready `local-vlm` worker is used with
         // its model_ref.
-        let (resolved, model) = tool.resolve_vlm(&json!({})).unwrap();
+        let (resolved, model, key) = tool.resolve_vlm(&json!({})).unwrap();
         assert_eq!(resolved, endpoint);
         assert_eq!(model, "mlx-community/Qwen2.5-VL-7B-Instruct-4bit");
+        assert!(key.is_none());
 
         // An explicit model overrides the worker's model_ref.
-        let (_, model) = tool
+        let (_, model, _) = tool
             .resolve_vlm(&json!({ "vlm_model": "custom-vlm" }))
             .unwrap();
         assert_eq!(model, "custom-vlm");
@@ -2804,9 +2877,10 @@ mod tests {
         let tool = session_tool_with_local_vlm(Arc::clone(&vla), &endpoint, true).await;
 
         // Already Ready: returns the endpoint + model directly.
-        let (resolved, model) = tool.ensure_local_vlm(&json!({})).await.unwrap();
+        let (resolved, model, key) = tool.ensure_local_vlm(&json!({})).await.unwrap();
         assert_eq!(resolved, endpoint);
         assert_eq!(model, "mlx-community/Qwen2.5-VL-7B-Instruct-4bit");
+        assert!(key.is_none());
 
         // An explicit `vlm_endpoint` opts out of the local-worker path.
         assert!(
@@ -2818,38 +2892,57 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_local_vlm_auto_starts_stopped_worker() {
-        // Policy: only a Stopped worker starts; no ambient endpoint or an
-        // explicit auto-start flag enables it, a configured remote endpoint
-        // does not unless the flag is on.
+        // Policy: only a Stopped worker starts; no ambient endpoint, no
+        // active OpenAI-compatible chat model, or an explicit auto-start flag
+        // enables it, a configured remote endpoint or active chat model does
+        // not unless the flag is on.
         assert!(should_auto_start_local_vlm(
             &zf_infra::WorkerState::Stopped,
             false,
-            None
+            None,
+            false
         ));
         assert!(should_auto_start_local_vlm(
             &zf_infra::WorkerState::Stopped,
             false,
-            Some("   ")
+            Some("   "),
+            false
         ));
         assert!(should_auto_start_local_vlm(
             &zf_infra::WorkerState::Stopped,
             true,
-            Some("http://10.0.0.5:8000")
+            Some("http://10.0.0.5:8000"),
+            false
         ));
         assert!(!should_auto_start_local_vlm(
             &zf_infra::WorkerState::Stopped,
             false,
-            Some("http://10.0.0.5:8000")
+            Some("http://10.0.0.5:8000"),
+            false
+        ));
+        assert!(!should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Stopped,
+            false,
+            None,
+            true
+        ));
+        assert!(should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Stopped,
+            true,
+            None,
+            true
         ));
         assert!(!should_auto_start_local_vlm(
             &zf_infra::WorkerState::Ready,
             true,
-            None
+            None,
+            false
         ));
         assert!(!should_auto_start_local_vlm(
             &zf_infra::WorkerState::Error,
             true,
-            None
+            None,
+            false
         ));
 
         // End-to-end: a Stopped worker with a 200-OK health probe reaches
@@ -2880,12 +2973,13 @@ mod tests {
                 .state,
             zf_infra::WorkerState::Stopped
         );
-        let (resolved, model) = tool
+        let (resolved, model, key) = tool
             .ensure_local_vlm(&json!({}))
             .await
             .expect("stopped local-vlm should auto-start");
         assert_eq!(resolved, endpoint);
         assert_eq!(model, "mlx-community/Qwen2.5-VL-7B-Instruct-4bit");
+        assert!(key.is_none());
         assert_eq!(
             tool.infra
                 .as_ref()
@@ -2896,6 +2990,79 @@ mod tests {
                 .state,
             zf_infra::WorkerState::Ready
         );
+    }
+
+    #[tokio::test]
+    async fn session_task_tool_reuses_active_opencode_chat_model_as_vlm_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let swappable = Arc::new(zf_model::SwappableModelClient::new(Arc::new(
+            zf_model::FakeModel::new(vec![]),
+        )));
+        let manager = crate::model_config::ModelConfigManager::new(
+            swappable,
+            crate::model_config::ModelConfig {
+                provider: ProviderKind::Opencode,
+                base_url: "https://opencode.ai/zen/v1".into(),
+                model: "hy4-flash".into(),
+                api_key: "sk-opencode-bearer".into(),
+                ..crate::model_config::ModelConfig::fake()
+            },
+            dir.path(),
+        );
+
+        // No local-vlm worker and no explicit endpoint: the active OpenCode
+        // chat model is resolved as the VLM fallback.
+        let tool = DesktopSessionTaskTool::new(Arc::clone(&vla)).with_model_config(manager.clone());
+        let (endpoint, model, key) = tool.resolve_vlm(&json!({})).unwrap();
+        assert_eq!(endpoint, "https://opencode.ai/zen/v1");
+        assert_eq!(model, "hy4-flash");
+        assert_eq!(key.as_deref(), Some("sk-opencode-bearer"));
+
+        // An explicit model overrides the configured chat model.
+        let (_, model, _) = tool
+            .resolve_vlm(&json!({ "vlm_model": "deepseek-v4.1-flash" }))
+            .unwrap();
+        assert_eq!(model, "deepseek-v4.1-flash");
+
+        // A blank key on the OpenCode provider falls back to the public key.
+        let public = crate::model_config::ModelConfig {
+            provider: ProviderKind::Opencode,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            ..crate::model_config::ModelConfig::fake()
+        };
+        let public_manager = crate::model_config::ModelConfigManager::new(
+            Arc::new(zf_model::SwappableModelClient::new(Arc::new(
+                zf_model::FakeModel::new(vec![]),
+            ))),
+            public,
+            dir.path(),
+        );
+        let public_tool =
+            DesktopSessionTaskTool::new(Arc::clone(&vla)).with_model_config(public_manager);
+        let (endpoint, model, key) = public_tool.resolve_vlm(&json!({})).unwrap();
+        assert_eq!(endpoint, ProviderKind::Opencode.default_base_url());
+        assert_eq!(model, ProviderKind::Opencode.default_model());
+        assert_eq!(key.as_deref(), Some(OPENCODE_PUBLIC_KEY));
+
+        // An explicit `vlm_endpoint` still wins over the active chat model.
+        let (endpoint, _, key) = tool
+            .resolve_vlm(&json!({ "vlm_endpoint": "http://10.0.0.5:8000" }))
+            .unwrap();
+        assert_eq!(endpoint, "http://10.0.0.5:8000");
+        assert!(key.is_none());
+
+        // A ready local-vlm worker still wins over the active chat model.
+        let (worker_endpoint, _shutdown) = stub_health_server().await;
+        let worker_tool = session_tool_with_local_vlm(Arc::clone(&vla), &worker_endpoint, true)
+            .await
+            .with_model_config(manager);
+        let (endpoint, _, key) = worker_tool.resolve_vlm(&json!({})).unwrap();
+        assert_eq!(endpoint, worker_endpoint);
+        assert!(key.is_none());
     }
 
     /// Minimal policy for tests: completes on the first decision.

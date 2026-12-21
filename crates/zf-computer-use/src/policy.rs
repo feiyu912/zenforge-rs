@@ -114,6 +114,12 @@ impl HttpVlmPolicyBackend {
         self
     }
 
+    /// Overrides the `max_tokens` budget sent to the chat-completions endpoint.
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.config.max_tokens = max_tokens;
+        self
+    }
+
     /// The configured endpoint URL.
     pub fn endpoint(&self) -> &str {
         &self.config.endpoint
@@ -126,17 +132,28 @@ impl HttpVlmPolicyBackend {
 }
 
 const POLICY_SYSTEM_PROMPT: &str = "You are the policy stage of a computer-use runtime. \
-Reply with exactly one JSON object and no prose. Choose one action using `action` (or `kind`): \
+You can see the screenshot directly: analyze it and decide the next action in ONE reply, without \
+any separate perception step. Reply with exactly one JSON object and no prose. \
+Coordinates: every (x, y) MUST be in logical screen points matching the Frame WxH reported in the \
+user message, with a top-left origin, so 0 <= x <= W and 0 <= y <= H. \
+Choose one action using `action` (or `kind`): \
 {\"action\":\"click\",\"x\":0,\"y\":0}; \
+{\"action\":\"double_click\",\"x\":0,\"y\":0}; \
+{\"action\":\"right_click\",\"x\":0,\"y\":0}; \
+{\"action\":\"move\",\"x\":0,\"y\":0}; \
 {\"action\":\"key\",\"key\":\"return\"} or {\"action\":\"key\",\"keys\":[\"cmd\",\"l\"]}; \
 {\"action\":\"key_chord\",\"keys\":[\"cmd\",\"shift\",\"t\"],\"hold_ms\":100}; \
 {\"action\":\"type\",\"text\":\"...\"}; \
 {\"action\":\"scroll\",\"dx\":0,\"dy\":-3}; \
 {\"action\":\"wait\",\"ms\":300}; \
+{\"action\":\"batch\",\"steps\":[{\"action\":\"click\",\"x\":0,\"y\":0},{\"action\":\"type\",\"text\":\"hi\"},{\"action\":\"key\",\"key\":\"return\"}]}; \
 {\"action\":\"vla_delegate\",\"instruction\":\"...\",\"max_cycles\":20}; \
 {\"action\":\"done\",\"summary\":\"...\"}; \
 {\"action\":\"impossible\",\"reason\":\"...\"}. \
-Prefer a single deterministic action per turn and use vla_delegate for fine pointer/drag/game control.";
+Prefer direct, instant actions (click, key, type, scroll, batch) for buttons, popups such as \
+X close icons, forms, and keyboard games (for example 2048 arrow keys: up, down, left, right); \
+use `batch` with a `steps` array to chain several actions in one turn (e.g. click a field then \
+type then press return). Only use vla_delegate for continuous visual pointer tracking or dragging.";
 
 #[async_trait]
 impl PolicyBackend for HttpVlmPolicyBackend {
@@ -228,69 +245,140 @@ pub fn parse_policy_content(content: &str, default_deadline_ms: u64) -> Result<P
 }
 
 /// Maps one declarative policy JSON object onto [`PolicyDecision`].
+///
+/// In addition to single actions, it accepts `{"action":"batch","steps":[...]}`
+/// (or a bare `{"steps":[...]}` envelope) whose steps are each parsed with the
+/// same single-action grammar and executed as one timed [`ActionBatch`].
 pub fn parse_policy_decision(value: &Value, default_deadline_ms: u64) -> Result<PolicyDecision> {
     if let Ok(decision) = serde_json::from_value::<PolicyDecision>(value.clone()) {
         return Ok(decision);
     }
-    let action = value
+    let deadline_ms = value
+        .get("deadline_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(default_deadline_ms);
+    // A `batch` (or `steps`) decision carries an ordered list of sub-actions;
+    // a bare `{"steps":[...]}` envelope without `action` is accepted too.
+    let steps_envelope = value_action(value)
+        .map(|action| action == "batch" || action == "steps")
+        .unwrap_or_else(|_| value.get("steps").is_some());
+    if steps_envelope {
+        let items = value
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ComputerError::Policy("`batch` policy action requires a `steps` array".into())
+            })?;
+        let steps = parse_batch_steps(items)?;
+        return Ok(PolicyDecision::ExecuteBatch(ActionBatch {
+            steps,
+            deadline_ms,
+        }));
+    }
+
+    match parse_single_action(value)? {
+        ParsedAction::Decision(decision) => Ok(decision),
+        ParsedAction::Batch(steps) => Ok(PolicyDecision::ExecuteBatch(ActionBatch {
+            steps,
+            deadline_ms,
+        })),
+    }
+}
+
+/// Extracts the normalized lowercase `action`/`kind`/`type` discriminator.
+fn value_action(value: &Value) -> Result<String> {
+    value
         .get("action")
         .or_else(|| value.get("kind"))
         .or_else(|| value.get("type"))
         .and_then(Value::as_str)
         .map(|text| text.trim().to_ascii_lowercase())
         .filter(|text| !text.is_empty())
-        .ok_or_else(|| {
-            ComputerError::Policy("policy JSON is missing string field `action`".into())
-        })?;
+        .ok_or_else(|| ComputerError::Policy("policy JSON is missing string field `action`".into()))
+}
 
-    let deadline_ms = value
-        .get("deadline_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(default_deadline_ms);
+/// Parses an ordered `steps` array into a flat list of timed actions.
+fn parse_batch_steps(items: &[Value]) -> Result<Vec<TimedAction>> {
+    let mut steps = Vec::with_capacity(items.len());
+    for item in items {
+        match parse_single_action(item)? {
+            ParsedAction::Batch(nested) => steps.extend(nested),
+            ParsedAction::Decision(_) => {
+                return Err(ComputerError::Policy(
+                    "`batch` steps must each be a concrete input action".into(),
+                ));
+            }
+        }
+    }
+    if steps.is_empty() {
+        return Err(ComputerError::Policy(
+            "`batch` policy action requires at least one step".into(),
+        ));
+    }
+    Ok(steps)
+}
 
-    let batch = |action: ComputerAction| -> PolicyDecision {
-        PolicyDecision::ExecuteBatch(ActionBatch {
-            steps: vec![TimedAction {
-                action,
-                delay_ms: value_u64(value, "delay_ms").unwrap_or(0),
-            }],
-            deadline_ms,
-        })
+/// Internal result of parsing one action object: either a terminal decision
+/// (delegation/done/impossible) or a concrete action step to batch.
+enum ParsedAction {
+    Decision(PolicyDecision),
+    Batch(Vec<TimedAction>),
+}
+
+/// Parses one single-action JSON object into a [`ParsedAction`].
+fn parse_single_action(value: &Value) -> Result<ParsedAction> {
+    let action = value_action(value)?;
+
+    let step = |action: ComputerAction| -> ParsedAction {
+        ParsedAction::Batch(vec![TimedAction {
+            action,
+            delay_ms: value_u64(value, "delay_ms").unwrap_or(0),
+        }])
     };
 
+    if action == "batch" || action == "steps" {
+        let items = value
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ComputerError::Policy("`batch` policy action requires a `steps` array".into())
+            })?;
+        return Ok(ParsedAction::Batch(parse_batch_steps(items)?));
+    }
+
     match action.as_str() {
-        "click" => Ok(batch(ComputerAction::Click {
+        "click" => Ok(step(ComputerAction::Click {
             x: required_i32(value, "x")?,
             y: required_i32(value, "y")?,
         })),
-        "double_click" => Ok(batch(ComputerAction::DoubleClick {
+        "double_click" => Ok(step(ComputerAction::DoubleClick {
             x: required_i32(value, "x")?,
             y: required_i32(value, "y")?,
         })),
-        "right_click" => Ok(batch(ComputerAction::RightClick {
+        "right_click" => Ok(step(ComputerAction::RightClick {
             x: required_i32(value, "x")?,
             y: required_i32(value, "y")?,
         })),
-        "move" => Ok(batch(ComputerAction::Move {
+        "move" => Ok(step(ComputerAction::Move {
             x: required_i32(value, "x")?,
             y: required_i32(value, "y")?,
         })),
         "key" => {
             let keys = key_list(value)?;
-            Ok(batch(ComputerAction::KeyCombo { keys }))
+            Ok(step(ComputerAction::KeyCombo { keys }))
         }
-        "key_down" => Ok(batch(ComputerAction::KeyDown {
+        "key_down" => Ok(step(ComputerAction::KeyDown {
             key: required_string(value, "key")?,
         })),
-        "key_up" => Ok(batch(ComputerAction::KeyUp {
+        "key_up" => Ok(step(ComputerAction::KeyUp {
             key: required_string(value, "key")?,
         })),
         "key_chord" => {
             let keys = key_list(value)?;
             let hold_ms = value_u64(value, "hold_ms").unwrap_or(0);
-            Ok(batch(ComputerAction::KeyChord { keys, hold_ms }))
+            Ok(step(ComputerAction::KeyChord { keys, hold_ms }))
         }
-        "type" | "type_text" => Ok(batch(ComputerAction::TypeText {
+        "type" | "type_text" => Ok(step(ComputerAction::TypeText {
             text: required_string(value, "text")?,
         })),
         "scroll" => {
@@ -301,9 +389,9 @@ pub fn parse_policy_decision(value: &Value, default_deadline_ms: u64) -> Result<
                     "`scroll` policy action requires non-zero `dx` or `dy`".into(),
                 ));
             }
-            Ok(batch(ComputerAction::Scroll { dx, dy }))
+            Ok(step(ComputerAction::Scroll { dx, dy }))
         }
-        "wait" => Ok(batch(ComputerAction::Wait {
+        "wait" => Ok(step(ComputerAction::Wait {
             ms: value_u64(value, "ms").unwrap_or(0),
         })),
         "vla_delegate" | "delegate_vla" => {
@@ -312,17 +400,17 @@ pub fn parse_policy_decision(value: &Value, default_deadline_ms: u64) -> Result<
                 .map(|cycles| cycles as usize)
                 .filter(|cycles| *cycles > 0)
                 .unwrap_or(DEFAULT_VLA_DELEGATE_CYCLES);
-            Ok(PolicyDecision::DelegateVla {
+            Ok(ParsedAction::Decision(PolicyDecision::DelegateVla {
                 instruction,
                 max_cycles,
-            })
+            }))
         }
-        "done" => Ok(PolicyDecision::Done {
+        "done" => Ok(ParsedAction::Decision(PolicyDecision::Done {
             summary: optional_string(value, "summary").unwrap_or_default(),
-        }),
-        "impossible" => Ok(PolicyDecision::Impossible {
+        })),
+        "impossible" => Ok(ParsedAction::Decision(PolicyDecision::Impossible {
             reason: optional_string(value, "reason").unwrap_or_default(),
-        }),
+        })),
         other => Err(ComputerError::Policy(format!(
             "unsupported policy action `{other}`"
         ))),
@@ -495,6 +583,81 @@ mod tests {
                 reason: "blocked".into()
             }
         );
+    }
+
+    #[test]
+    fn parses_batch_of_multiple_actions_in_order() {
+        let deadline = 1_000_000;
+        let batch = parse_policy_decision(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "click", "x": 10, "y": 20},
+                    {"action": "type", "text": "hello", "delay_ms": 30},
+                    {"action": "key", "key": "return"}
+                ]
+            }),
+            deadline,
+        )
+        .unwrap();
+        match batch {
+            PolicyDecision::ExecuteBatch(batch) => {
+                assert_eq!(batch.deadline_ms, deadline);
+                assert_eq!(batch.steps.len(), 3);
+                assert_eq!(
+                    batch.steps[0].action,
+                    ComputerAction::Click { x: 10, y: 20 }
+                );
+                assert_eq!(
+                    batch.steps[1].action,
+                    ComputerAction::TypeText {
+                        text: "hello".into()
+                    }
+                );
+                assert_eq!(batch.steps[1].delay_ms, 30);
+                assert_eq!(
+                    batch.steps[2].action,
+                    ComputerAction::KeyCombo {
+                        keys: vec!["return".into()]
+                    }
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Multiple key presses in one turn (e.g. a keyboard game).
+        let keys = parse_policy_decision(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "key", "key": "up"},
+                    {"action": "key", "key": "left"},
+                    {"action": "key", "key": "down"}
+                ]
+            }),
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            keys,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. }) if steps.len() == 3
+                && steps[0].action == ComputerAction::KeyCombo { keys: vec!["up".into()] }
+                && steps[2].action == ComputerAction::KeyCombo { keys: vec!["down".into()] }
+        ));
+
+        // A bare `steps` envelope (no `action`) is also accepted.
+        let envelope = parse_policy_decision(
+            &json!({"steps": [{"action": "click", "x": 1, "y": 2}, {"action": "wait", "ms": 5}]}),
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            envelope,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. }) if steps.len() == 2
+        ));
+
+        // An empty batch is rejected.
+        assert!(parse_policy_decision(&json!({"action": "batch", "steps": []}), deadline).is_err());
     }
 
     #[test]

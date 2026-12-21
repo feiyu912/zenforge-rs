@@ -22,12 +22,32 @@ pub(crate) fn chat_completions_url(endpoint: &str) -> String {
 /// Builds a bounded HTTP client for one VLM backend.
 pub(crate) fn build_client(timeout_ms: u64) -> reqwest::Client {
     reqwest::Client::builder()
+        .user_agent("zenforge/0.1")
         .timeout(Duration::from_millis(timeout_ms.max(1)))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// Sends one system + user message (with an optional PNG screenshot) and
+/// Returns the `data:` URL media type for a raw image payload, sniffing JPEG
+/// (`FF D8 FF`) from magic bytes and otherwise assuming PNG.
+fn image_media_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else {
+        "image/png"
+    }
+}
+
+/// Builds the `data:image/...;base64,...` URL for `bytes` using [`image_media_type`].
+pub(crate) fn image_data_url(bytes: &[u8]) -> String {
+    format!(
+        "data:{};base64,{}",
+        image_media_type(bytes),
+        encode_base64(bytes)
+    )
+}
+
+/// Sends one system + user message (with an optional PNG/JPEG screenshot) and
 /// returns the assistant text content.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_chat(
@@ -46,7 +66,7 @@ pub(crate) async fn post_chat(
     {
         user_content.push(json!({
             "type": "image_url",
-            "image_url": { "url": format!("data:image/png;base64,{}", encode_base64(png)) }
+            "image_url": { "url": image_data_url(png) }
         }));
     }
     let body = json!({
@@ -144,6 +164,12 @@ impl VlmHttpConfig {
             max_tokens: 1024,
         }
     }
+
+    /// Overrides the `max_tokens` budget sent to the chat-completions endpoint.
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -192,5 +218,16 @@ mod tests {
             Some("{\"action\":\"done\",\"summary\":\"ok\"}")
         );
         assert_eq!(extract_json_object("no json here"), None);
+    }
+
+    #[test]
+    fn data_url_detects_jpeg_vs_png_from_magic_bytes() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A];
+        assert!(image_data_url(&jpeg).starts_with("data:image/jpeg;base64,"));
+        assert!(image_data_url(&png).starts_with("data:image/png;base64,"));
+        // Non-JPEG payloads (including short ones) fall back to PNG.
+        assert!(image_data_url(&[0x89, b'P']).starts_with("data:image/png;base64,"));
+        assert!(image_data_url(&[]).starts_with("data:image/png;base64,"));
     }
 }
