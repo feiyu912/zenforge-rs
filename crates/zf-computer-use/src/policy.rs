@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::http_vlm::{VlmHttpConfig, build_client, extract_json_object, post_chat};
+use crate::http_vlm::{
+    VlmHttpConfig, build_client, extract_json_object, post_chat, post_chat_stream,
+};
 use crate::perception::PerceptionSnapshot;
 use crate::runtime::now_ms;
 use crate::types::{
@@ -72,6 +74,26 @@ pub trait PolicyBackend: Send + Sync {
         let _ = frame;
         self.decide(goal, perception, history, steer).await
     }
+
+    /// Streams one or more decisions for `goal`, sending each as it becomes
+    /// available so the caller can act immediately instead of waiting for the
+    /// full reply. Defaults to a single [`PolicyBackend::decide_with_frame`]
+    /// call forwarded over `tx`.
+    async fn decide_stream(
+        &self,
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        frame: Option<&FrameObservation>,
+        history: &[String],
+        steer: Option<&str>,
+        tx: tokio::sync::mpsc::UnboundedSender<PolicyDecision>,
+    ) -> Result<()> {
+        let decision = self
+            .decide_with_frame(goal, perception, frame, history, steer)
+            .await?;
+        let _ = tx.send(decision);
+        Ok(())
+    }
 }
 
 /// OpenAI-compatible vision/text policy backend.
@@ -129,6 +151,43 @@ impl HttpVlmPolicyBackend {
     pub fn model(&self) -> &str {
         &self.config.model
     }
+
+    fn user_text(
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        history: &[String],
+        steer: Option<&str>,
+    ) -> String {
+        let history_text = if history.is_empty() {
+            "(none)".to_string()
+        } else {
+            let start = history.len().saturating_sub(8);
+            history[start..]
+                .iter()
+                .map(|step| format!("- {step}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let steer_text = steer
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("\nOperator steer (highest priority): {text}"))
+            .unwrap_or_default();
+        let elements =
+            serde_json::to_string(&perception.elements).unwrap_or_else(|_| "[]".to_string());
+        format!(
+            "Goal: {}\nFrame seq={} {}x{} changed={}\nPerception summary: {}\nElements: {}{}\nRecent steps:\n{}\nReturn the next JSON decision.",
+            goal.trim(),
+            perception.seq,
+            perception.width,
+            perception.height,
+            perception.frame_changed,
+            perception.summary,
+            elements,
+            steer_text,
+            history_text
+        )
+    }
 }
 
 const POLICY_SYSTEM_PROMPT: &str = "You are the policy stage of a computer-use runtime. \
@@ -152,8 +211,10 @@ Choose one action using `action` (or `kind`): \
 {\"action\":\"impossible\",\"reason\":\"...\"}. \
 Prefer direct, instant actions (click, key, type, scroll, batch) for buttons, popups such as \
 X close icons, forms, and keyboard games (for example 2048 arrow keys: up, down, left, right); \
-use `batch` with a `steps` array to chain several actions in one turn (e.g. click a field then \
-type then press return). Only use vla_delegate for continuous visual pointer tracking or dragging.";
+use the `batch` with a `steps` array to chain several actions in one turn (e.g. click a field then \
+type then press return). Multiple compact single-line JSON actions (NDJSON, one JSON object per \
+line) are also allowed: each line is executed immediately as it is streamed. Only use \
+vla_delegate for continuous visual pointer tracking or dragging.";
 
 #[async_trait]
 impl PolicyBackend for HttpVlmPolicyBackend {
@@ -181,35 +242,7 @@ impl PolicyBackend for HttpVlmPolicyBackend {
         steer: Option<&str>,
     ) -> Result<PolicyDecision> {
         let started = Instant::now();
-        let history_text = if history.is_empty() {
-            "(none)".to_string()
-        } else {
-            let start = history.len().saturating_sub(8);
-            history[start..]
-                .iter()
-                .map(|step| format!("- {step}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let steer_text = steer
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(|text| format!("\nOperator steer (highest priority): {text}"))
-            .unwrap_or_default();
-        let elements =
-            serde_json::to_string(&perception.elements).unwrap_or_else(|_| "[]".to_string());
-        let user_text = format!(
-            "Goal: {}\nFrame seq={} {}x{} changed={}\nPerception summary: {}\nElements: {}{}\nRecent steps:\n{}\nReturn the next JSON decision.",
-            goal.trim(),
-            perception.seq,
-            perception.width,
-            perception.height,
-            perception.frame_changed,
-            perception.summary,
-            elements,
-            steer_text,
-            history_text
-        );
+        let user_text = Self::user_text(goal, perception, history, steer);
         let image = frame.map(|frame| frame.png_bytes.as_slice());
         let content = post_chat(
             &self.client,
@@ -228,6 +261,51 @@ impl PolicyBackend for HttpVlmPolicyBackend {
 
         let decision = parse_policy_content(&content, now_ms() + self.decision_ttl_ms)?;
         Ok(decision)
+    }
+
+    async fn decide_stream(
+        &self,
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        frame: Option<&FrameObservation>,
+        history: &[String],
+        steer: Option<&str>,
+        tx: tokio::sync::mpsc::UnboundedSender<PolicyDecision>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let user_text = Self::user_text(goal, perception, history, steer);
+        let image = frame.map(|frame| frame.png_bytes.as_slice());
+        let mut emitted_any = false;
+        let full_text = post_chat_stream(
+            &self.client,
+            &self.config.endpoint,
+            self.config.api_key.as_deref(),
+            &self.config.model,
+            POLICY_SYSTEM_PROMPT,
+            &user_text,
+            image,
+            self.config.max_tokens,
+            |line| {
+                let trimmed = line.trim();
+                if trimmed.starts_with('{')
+                    && trimmed.ends_with('}')
+                    && let Ok(decision) =
+                        parse_policy_content(trimmed, now_ms() + self.decision_ttl_ms)
+                {
+                    emitted_any = true;
+                    let _ = tx.send(decision);
+                }
+            },
+        )
+        .await
+        .map_err(|error| {
+            ComputerError::Policy(format!("{}: {error}", started.elapsed().as_millis()))
+        })?;
+        if !emitted_any {
+            let decision = parse_policy_content(&full_text, now_ms() + self.decision_ttl_ms)?;
+            let _ = tx.send(decision);
+        }
+        Ok(())
     }
 }
 
@@ -668,5 +746,76 @@ mod tests {
         assert!(parse_policy_decision(&json!({"action":"scroll","dx":0,"dy":0}), 0).is_err());
         assert!(parse_policy_content("no json at all", 0).is_err());
         assert!(parse_policy_content("```json\n{\"action\":\"done\"}\n```", 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn decide_stream_emits_multiple_ndjson_decisions_in_order() {
+        use crate::perception::PerceptionSnapshot;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Drain the request headers/body (best effort) before replying.
+            let mut scratch = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut scratch).await;
+            let chunks = [
+                json!({"choices":[{"delta":{"content":"{\"action\":\"click\",\"x\":1,\"y\":2}\n"}}]}),
+                json!({"choices":[{"delta":{"content":"{\"action\":\"click\",\"x\":3,\"y\":4}\n"}}]}),
+                json!({"choices":[{"delta":{"content":"{\"action\":\"done\",\"summary\":\"ok\"}"}}]}),
+            ];
+            let mut body = String::new();
+            for chunk in chunks {
+                body.push_str(&format!("data: {chunk}\n\n"));
+            }
+            body.push_str("data: [DONE]\n\n");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, header.as_bytes()).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, body.as_bytes()).await;
+        });
+
+        let backend =
+            HttpVlmPolicyBackend::new("stub", format!("http://{addr}"), "stub-model", 5000);
+        let perception = PerceptionSnapshot {
+            seq: 1,
+            timestamp_ms: 0,
+            width: 100,
+            height: 50,
+            summary: "test".into(),
+            elements: Vec::new(),
+            structured: None,
+            frame_changed: true,
+            latency_ms: 0,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        backend
+            .decide_stream("goal", &perception, None, &[], None, tx)
+            .await
+            .unwrap();
+
+        let mut decisions = Vec::new();
+        while let Ok(decision) = rx.try_recv() {
+            decisions.push(decision);
+        }
+        assert_eq!(decisions.len(), 3, "got {decisions:?}");
+        assert!(matches!(
+            &decisions[0],
+            PolicyDecision::ExecuteBatch(ActionBatch { steps, .. })
+                if steps[0].action == ComputerAction::Click { x: 1, y: 2 }
+        ));
+        assert!(matches!(
+            &decisions[1],
+            PolicyDecision::ExecuteBatch(ActionBatch { steps, .. })
+                if steps[0].action == ComputerAction::Click { x: 3, y: 4 }
+        ));
+        assert_eq!(
+            decisions[2],
+            PolicyDecision::Done {
+                summary: "ok".into()
+            }
+        );
     }
 }

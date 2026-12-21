@@ -73,6 +73,14 @@ swiftc -O \
 log "Generating AppIcon.icns"
 swiftc -O apps/macos-shell/make_icon.swift -o "$BUILD_TMP/make_icon" -framework AppKit \
   || die "icon generator compile failed"
+
+# 4b. Compile the native ScreenCaptureKit helper
+log "Compiling zf-screencap (swiftc -O)"
+swiftc -O \
+  apps/macos-shell/ScreenCapHelper.swift \
+  -o "$BUILD_TMP/zf-screencap" \
+  -framework ScreenCaptureKit -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework AppKit \
+  || die "zf-screencap compile failed"
 "$BUILD_TMP/make_icon" "$BUILD_TMP/AppIcon.icns" || die "icon generation failed"
 
 # 5. Assemble dist/ZenForge.app
@@ -86,6 +94,9 @@ chmod 755 "$APP_CONTENTS/MacOS/ZenForge"
 
 cp target/release/zf-server "$APP_CONTENTS/Resources/bin/zf-server"
 chmod 755 "$APP_CONTENTS/Resources/bin/zf-server"
+
+cp "$BUILD_TMP/zf-screencap" "$APP_CONTENTS/Resources/bin/zf-screencap"
+chmod 755 "$APP_CONTENTS/Resources/bin/zf-screencap"
 
 # Managed local VLA worker: zf-server locates it at Resources/workers/vla-worker.
 if [ -d workers/vla-worker ]; then
@@ -184,11 +195,13 @@ if [ -n "$SIGN_ID" ]; then
   fi
   log "Signing dist/ZenForge.app with identity: $SIGN_ID"
   codesign "${SIGN_ARGS[@]}" "$APP_CONTENTS/Resources/bin/zf-server" || die "codesign zf-server failed"
+  codesign "${SIGN_ARGS[@]}" "$APP_CONTENTS/Resources/bin/zf-screencap" || die "codesign zf-screencap failed"
   codesign "${SIGN_ARGS[@]}" "$APP_CONTENTS/MacOS/ZenForge" || die "codesign launcher failed"
   codesign "${SIGN_ARGS[@]}" "$BUNDLE" || die "codesign bundle failed"
 else
   log "Ad-hoc signing dist/ZenForge.app (tip: run ./scripts/setup-local-signing-cert.sh so macOS TCC permissions persist across rebuilds)"
   codesign --force --sign - "$APP_CONTENTS/Resources/bin/zf-server" || die "codesign zf-server failed"
+  codesign --force --sign - "$APP_CONTENTS/Resources/bin/zf-screencap" || die "codesign zf-screencap failed"
   codesign --force --sign - "$APP_CONTENTS/MacOS/ZenForge" || die "codesign launcher failed"
   codesign --force --sign - "$BUNDLE" || die "codesign failed"
 fi

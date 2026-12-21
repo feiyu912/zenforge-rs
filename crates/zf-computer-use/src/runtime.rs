@@ -86,8 +86,122 @@ pub fn default_runtime() -> Arc<dyn DesktopRuntime> {
 // macOS runtime
 // ---------------------------------------------------------------------------
 
+/// Client for the optional native `zf-screencap` ScreenCaptureKit helper.
+///
+/// The helper keeps one persistent ScreenCaptureKit stream and serves the
+/// latest JPEG frame over a tiny binary stdin/stdout protocol (`"F\n"` →
+/// big-endian `u32` length + JPEG bytes), so capture needs no disk I/O or
+/// process spawn per frame. Each method that fails tears the child down so a
+/// later capture can respawn it or fall back to `screencapture`.
+#[cfg(target_os = "macos")]
+struct ScreenCapClient {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+}
+
+#[cfg(target_os = "macos")]
+impl ScreenCapClient {
+    /// Resolves the helper binary: `ZENFORGE_SCREENCAP_BIN`, then a sibling of
+    /// the current executable (`Contents/Resources/bin/zf-screencap` sits
+    /// next to `zf-server`), then the repository `dist/ZenForge.app` bundle.
+    fn locate() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("ZENFORGE_SCREENCAP_BIN")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.exists())
+        {
+            return Some(path);
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(SCREENCAP_HELPER);
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+        let bundled =
+            std::path::Path::new("dist/ZenForge.app/Contents/Resources/bin").join(SCREENCAP_HELPER);
+        if bundled.exists() {
+            return Some(bundled);
+        }
+        None
+    }
+
+    /// Spawns the helper with piped stdin/stdout and a null stderr.
+    fn spawn() -> Option<Self> {
+        use std::process::Stdio;
+
+        let path = Self::locate()?;
+        let mut child = tokio::process::Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        Some(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    /// Requests the latest JPEG frame from the helper.
+    ///
+    /// Returns `None` when the helper exits, times out, or reports an invalid
+    /// length; the caller drops the client so the next capture respawns or
+    /// falls back to `screencapture`.
+    async fn fetch_frame(&mut self) -> Option<Vec<u8>> {
+        match self.request_frame().await {
+            Some(bytes) => Some(bytes),
+            None => {
+                let _ = self.child.kill().await;
+                None
+            }
+        }
+    }
+
+    async fn request_frame(&mut self) -> Option<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let exchange = async {
+            self.stdin.write_all(b"F\n").await.ok()?;
+            self.stdin.flush().await.ok()?;
+            let mut len_buf = [0u8; 4];
+            self.stdout.read_exact(&mut len_buf).await.ok()?;
+            let len = u32::from_be_bytes(len_buf);
+            if len == 0 || len > SCREENCAP_MAX_FRAME_BYTES {
+                return None;
+            }
+            let mut bytes = vec![0u8; len as usize];
+            self.stdout.read_exact(&mut bytes).await.ok()?;
+            Some(bytes)
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(SCREENCAP_READ_TIMEOUT_MS),
+            exchange,
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
 /// Location of the macOS system capture utility.
 const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
+/// Name of the optional native ScreenCaptureKit in-memory frame helper.
+#[cfg(target_os = "macos")]
+const SCREENCAP_HELPER: &str = "zf-screencap";
+/// Largest frame payload the capture helper may return (16 MB).
+#[cfg(target_os = "macos")]
+const SCREENCAP_MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+/// Deadline for one helper frame request/response round trip.
+#[cfg(target_os = "macos")]
+const SCREENCAP_READ_TIMEOUT_MS: u64 = 1_500;
 /// Location of the macOS AppleScript runner used for input synthesis.
 const OSASCRIPT: &str = "/usr/bin/osascript";
 /// Location of the macOS `sips` image processor used to downscale captures.
@@ -265,6 +379,9 @@ pub struct MacOsRuntime {
     /// Keys currently held down through [`ComputerAction::KeyDown`] or an
     /// in-progress [`ComputerAction::KeyChord`].
     held_keys: Mutex<Vec<String>>,
+    /// Lazily spawned ScreenCaptureKit helper client (macOS only).
+    #[cfg(target_os = "macos")]
+    screencap: tokio::sync::Mutex<Option<ScreenCapClient>>,
 }
 
 impl MacOsRuntime {
@@ -273,7 +390,73 @@ impl MacOsRuntime {
         Self {
             button_down: Mutex::new(false),
             held_keys: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            screencap: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Fetches one in-memory JPEG frame from the native capture helper,
+    /// spawning it lazily on first use.
+    ///
+    /// Returns `None` when the helper binary is absent or a request fails (the
+    /// dead child is dropped so the next call can respawn it); callers then
+    /// fall back to `screencapture`.
+    #[cfg(target_os = "macos")]
+    async fn capture_via_helper(&self) -> Option<Vec<u8>> {
+        let mut guard = self.screencap.lock().await;
+        if guard.is_none() {
+            *guard = ScreenCapClient::spawn();
+        }
+        let client = guard.as_mut()?;
+        match client.fetch_frame().await {
+            Some(bytes) => Some(bytes),
+            None => {
+                *guard = None;
+                None
+            }
+        }
+    }
+
+    /// Legacy capture path: `screencapture -x -t jpg` to a temp file, a
+    /// best-effort `sips` downscale, then read into memory.
+    async fn capture_via_screencapture(&self, seq: u64) -> Result<Vec<u8>> {
+        let tmp = std::env::temp_dir().join(format!(
+            "zf-cu-frame-{}-{seq}.jpg",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let output = tokio::process::Command::new(SCREENCAPTURE)
+            .arg("-x")
+            .arg("-t")
+            .arg("jpg")
+            .arg(&tmp)
+            .output()
+            .await
+            .map_err(|error| runtime_err(format!("failed to run screencapture: {error}")))?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(runtime_err(screencapture_error(&stderr)));
+        }
+        // Downscale the JPEG in place to keep payloads small for low-latency
+        // VLM round-trips; the best-effort downscale leaves the captured JPEG
+        // untouched if `sips` is missing or fails.
+        #[cfg(target_os = "macos")]
+        if std::path::Path::new(SIPS).exists() {
+            let _ = tokio::process::Command::new(SIPS)
+                .arg("-Z")
+                .arg("1280")
+                .arg("-s")
+                .arg("formatOptions")
+                .arg("70")
+                .arg(&tmp)
+                .output()
+                .await;
+        }
+        let bytes = tokio::fs::read(&tmp)
+            .await
+            .map_err(|error| runtime_err(format!("failed to read screenshot: {error}")))?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(bytes)
     }
 
     fn remember_key(&self, key: &str) {
@@ -371,42 +554,17 @@ impl Default for MacOsRuntime {
 #[async_trait]
 impl DesktopRuntime for MacOsRuntime {
     async fn observe(&self, seq: u64) -> Result<FrameObservation> {
-        let tmp = std::env::temp_dir().join(format!(
-            "zf-cu-frame-{}-{seq}.jpg",
-            uuid::Uuid::now_v7().simple()
-        ));
-        let output = tokio::process::Command::new(SCREENCAPTURE)
-            .arg("-x")
-            .arg("-t")
-            .arg("jpg")
-            .arg(&tmp)
-            .output()
-            .await
-            .map_err(|error| runtime_err(format!("failed to run screencapture: {error}")))?;
-        if !output.status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(runtime_err(screencapture_error(&stderr)));
-        }
-        // Downscale the JPEG in place to keep payloads small for low-latency
-        // VLM round-trips; the best-effort downscale leaves the captured JPEG
-        // untouched if `sips` is missing or fails.
+        // Prefer the native in-memory helper (~2-5 ms, no disk I/O); fall back
+        // to the screencapture + sips path when the helper is unavailable.
         #[cfg(target_os = "macos")]
-        if std::path::Path::new(SIPS).exists() {
-            let _ = tokio::process::Command::new(SIPS)
-                .arg("-Z")
-                .arg("1280")
-                .arg("-s")
-                .arg("formatOptions")
-                .arg("70")
-                .arg(&tmp)
-                .output()
-                .await;
-        }
-        let png_bytes = tokio::fs::read(&tmp)
-            .await
-            .map_err(|error| runtime_err(format!("failed to read screenshot: {error}")))?;
-        let _ = std::fs::remove_file(&tmp);
+        let helper_bytes = self.capture_via_helper().await;
+        #[cfg(not(target_os = "macos"))]
+        let helper_bytes: Option<Vec<u8>> = None;
+
+        let png_bytes = match helper_bytes {
+            Some(bytes) => bytes,
+            None => self.capture_via_screencapture(seq).await?,
+        };
 
         #[cfg(target_os = "macos")]
         let (width, height) = cg_mouse::main_display_size()

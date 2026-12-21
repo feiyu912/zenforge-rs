@@ -367,6 +367,8 @@ pub struct SessionConfig {
     pub frame_interval_ms: u64,
     /// Budget for consecutive unchanged frames, in milliseconds.
     pub max_stale_ms: u64,
+    /// Whether to pause (stop) the session when the user takes over the mouse.
+    pub pause_on_user_mouse: bool,
 }
 
 impl SessionConfig {
@@ -378,6 +380,7 @@ impl SessionConfig {
             max_duration_ms: DEFAULT_MAX_SESSION_DURATION_MS,
             frame_interval_ms: DEFAULT_FRAME_INTERVAL_MS,
             max_stale_ms: DEFAULT_MAX_STALE_MS,
+            pause_on_user_mouse: false,
         }
     }
 
@@ -402,6 +405,12 @@ impl SessionConfig {
     /// Overrides the stale-frame budget.
     pub fn with_max_stale_ms(mut self, max_stale_ms: u64) -> Self {
         self.max_stale_ms = max_stale_ms;
+        self
+    }
+
+    /// Enables or disables pausing when the user takes over the mouse.
+    pub fn with_pause_on_user_mouse(mut self, enabled: bool) -> Self {
+        self.pause_on_user_mouse = enabled;
         self
     }
 }
@@ -724,6 +733,9 @@ impl ComputerUseSession {
 
         let mut ran_steps = 0usize;
         let mut stale_since: Option<Instant> = None;
+        let mut acted_since_last_frame = false;
+        let mut stale_after_action_retries: u8 = 0;
+        let mut expected_cursor: Option<(i32, i32)> = None;
 
         loop {
             if let Some(control_error) = self.check_control(&lease) {
@@ -772,8 +784,37 @@ impl ComputerUseSession {
                 }
             }
 
+            // User mouse takeover: when enabled, a captured pointer far from
+            // the position our last pointer action left it means the user took
+            // over, so release inputs and pause immediately. Checked before the
+            // stale gate so takeover pauses even when pixels are unchanged.
+            if self.config.pause_on_user_mouse
+                && let Some((ex, ey)) = expected_cursor
+                && (frame.cursor.x - ex).abs() + (frame.cursor.y - ey).abs() > 140
+            {
+                self.release_inputs(&mut lease).await;
+                return SessionOutcome::Stopped("paused: user moved the mouse".to_string());
+            }
+
             if changed {
                 stale_since = None;
+            } else if acted_since_last_frame {
+                // Fast UI / High refresh (e.g. 120 Hz): the screen may not have
+                // repainted yet right after our action. Wait one short interval
+                // for the next frame; if it is still unchanged, stop waiting
+                // and let perception/policy retry with different guidance
+                // instead of burning the whole stale budget.
+                if stale_after_action_retries == 0 {
+                    stale_after_action_retries = 1;
+                    self.wait_for_change(&mut stop_rx, self.config.frame_interval_ms)
+                        .await;
+                    continue;
+                }
+                stale_since = None;
+                history.push(
+                    "screen unchanged after last action; try a different action or direction"
+                        .to_string(),
+                );
             } else {
                 // Stale frame within budget: wait for a change or an operator
                 // steer, then capture again without re-perceiving.
@@ -781,6 +822,7 @@ impl ComputerUseSession {
                 if self.config.max_stale_ms > 0
                     && since.elapsed() >= Duration::from_millis(self.config.max_stale_ms)
                 {
+                    self.release_inputs(&mut lease).await;
                     return SessionOutcome::Stopped(format!(
                         "screen unchanged for max_stale_ms ({})",
                         self.config.max_stale_ms
@@ -790,6 +832,11 @@ impl ComputerUseSession {
                     .await;
                 continue;
             }
+
+            // A frame reached perception/policy: the post-action stale streak
+            // is over and the next action must be judged against a fresh frame.
+            acted_since_last_frame = false;
+            stale_after_action_retries = 0;
 
             // Perception.
             let perception_started = Instant::now();
@@ -811,94 +858,129 @@ impl ComputerUseSession {
 
             let steer = self.control.lock().last_steer.clone();
             let policy_started = Instant::now();
-            let decision = {
-                let decide = self.policy.decide_with_frame(
-                    &self.goal,
-                    &perception,
-                    Some(&frame),
-                    &history,
-                    steer.as_deref(),
-                );
-                tokio::pin!(decide);
-                tokio::select! {
+            let (policy_handle, mut decisions) = {
+                let policy = Arc::clone(&self.policy);
+                let goal = self.goal.clone();
+                let perception = perception.clone();
+                let frame = frame.clone();
+                let history = history.clone();
+                let steer = steer.clone();
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let handle = tokio::spawn(async move {
+                    policy
+                        .decide_stream(
+                            &goal,
+                            &perception,
+                            Some(&frame),
+                            &history,
+                            steer.as_deref(),
+                            tx,
+                        )
+                        .await
+                });
+                (handle, rx)
+            };
+
+            loop {
+                let decision = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow_and_update() {
+                            self.record_policy(policy_started.elapsed());
+                            policy_handle.abort();
+                            let _ = policy_handle.await;
                             self.release_inputs(&mut lease).await;
                             let control_error = self
                                 .check_control(&lease)
                                 .unwrap_or(ControlError::Stopped);
                             return control_error.into_outcome();
                         }
-                        // Not an actual stop; finish awaiting the decision.
-                        decide.await
+                        continue;
                     }
-                    decision = &mut decide => decision,
-                }
-            };
-            let decision = match decision {
-                Ok(decision) => decision,
-                Err(error) => {
-                    if let Some(control_error) = self.check_control(&lease) {
-                        self.release_inputs(&mut lease).await;
-                        return control_error.into_outcome();
-                    }
-                    self.release_inputs(&mut lease).await;
-                    return SessionOutcome::Failed(format!(
-                        "policy backend `{}` failed: {error}",
-                        self.policy.name()
-                    ));
-                }
-            };
-            self.record_policy(policy_started.elapsed());
-            ran_steps += 1;
+                    decision = decisions.recv() => match decision {
+                        Some(decision) => decision,
+                        None => break,
+                    },
+                };
+                ran_steps += 1;
 
-            match decision {
-                PolicyDecision::Done { summary } => {
-                    return SessionOutcome::Completed(summary);
-                }
-                PolicyDecision::Impossible { reason } => {
-                    self.release_inputs(&mut lease).await;
-                    return SessionOutcome::Failed(format!("policy reported impossible: {reason}"));
-                }
-                PolicyDecision::ExecuteBatch(batch) => {
-                    let feedback = self
-                        .execute_batch(batch, &mut lease, &mut stop_rx, &mut history)
-                        .await;
-                    if let Some(control_error) = feedback.control_error {
-                        return control_error.into_outcome();
+                match decision {
+                    PolicyDecision::Done { summary } => {
+                        self.record_policy(policy_started.elapsed());
+                        policy_handle.abort();
+                        let _ = policy_handle.await;
+                        return SessionOutcome::Completed(summary);
                     }
-                    if let Some(message) = feedback.error {
-                        // Step failure aborts the session and releases inputs.
-                        self.release_inputs(&mut lease).await;
-                        return SessionOutcome::Failed(message);
-                    }
-                    if feedback.stale_dropped {
-                        history.push("batch dropped as stale".to_string());
-                    }
-                    if feedback.stopped {
-                        return SessionOutcome::Stopped("stopped during action batch".to_string());
-                    }
-                    if feedback.executed > 0 {
-                        let mut summary = format!("executed {} action(s)", feedback.executed);
-                        if let Some(last) = feedback.last_action {
-                            summary = format!("{summary}: {last}");
-                        }
-                        history.push(summary);
-                    }
-                }
-                PolicyDecision::DelegateVla {
-                    instruction,
-                    max_cycles,
-                } => {
-                    let cycles = max_cycles.max(1);
-                    self.control.lock().metrics.vla_delegations += 1;
-                    if self.vla.is_none() {
+                    PolicyDecision::Impossible { reason } => {
+                        self.record_policy(policy_started.elapsed());
+                        policy_handle.abort();
+                        let _ = policy_handle.await;
                         self.release_inputs(&mut lease).await;
                         return SessionOutcome::Failed(format!(
-                            "policy requested VLA delegation but no provider is attached: {instruction}"
+                            "policy reported impossible: {reason}"
                         ));
-                    } else {
+                    }
+                    PolicyDecision::ExecuteBatch(batch) => {
+                        let mut batch_expected_cursor = expected_cursor;
+                        let feedback = self
+                            .execute_batch(
+                                batch,
+                                &mut lease,
+                                &mut stop_rx,
+                                &mut history,
+                                &mut batch_expected_cursor,
+                            )
+                            .await;
+                        if let Some(control_error) = feedback.control_error {
+                            self.record_policy(policy_started.elapsed());
+                            policy_handle.abort();
+                            let _ = policy_handle.await;
+                            return control_error.into_outcome();
+                        }
+                        if let Some(message) = feedback.error {
+                            self.record_policy(policy_started.elapsed());
+                            policy_handle.abort();
+                            let _ = policy_handle.await;
+                            // Step failure aborts the session and releases inputs.
+                            self.release_inputs(&mut lease).await;
+                            return SessionOutcome::Failed(message);
+                        }
+                        if feedback.stale_dropped {
+                            history.push("batch dropped as stale".to_string());
+                        }
+                        if feedback.stopped {
+                            self.record_policy(policy_started.elapsed());
+                            policy_handle.abort();
+                            let _ = policy_handle.await;
+                            return SessionOutcome::Stopped(
+                                "stopped during action batch".to_string(),
+                            );
+                        }
+                        if feedback.executed > 0 {
+                            let mut summary = format!("executed {} action(s)", feedback.executed);
+                            if let Some(last) = feedback.last_action {
+                                summary = format!("{summary}: {last}");
+                            }
+                            history.push(summary);
+                            acted_since_last_frame = true;
+                            expected_cursor = batch_expected_cursor;
+                        }
+                    }
+                    PolicyDecision::DelegateVla {
+                        instruction,
+                        max_cycles,
+                    } => {
+                        let cycles = max_cycles.max(1);
+                        self.control.lock().metrics.vla_delegations += 1;
+                        if self.vla.is_none() {
+                            self.record_policy(policy_started.elapsed());
+                            policy_handle.abort();
+                            let _ = policy_handle.await;
+                            self.release_inputs(&mut lease).await;
+                            return SessionOutcome::Failed(format!(
+                                "policy requested VLA delegation but no provider is attached: {instruction}"
+                            ));
+                        }
                         history.push(format!("delegate to VLA ({cycles} cycles): {instruction}"));
                         // Each delegation drives the Dexter-1 fast loop inside the
                         // cycle budget; a full run is counted as the step.
@@ -910,12 +992,20 @@ impl ComputerUseSession {
                                 history.push(format!(
                                     "VLA executed {steps} step(s), status={status:?}"
                                 ));
+                                acted_since_last_frame = true;
+                                expected_cursor = None;
                             }
                             Err(DelegationError::Control(error)) => {
+                                self.record_policy(policy_started.elapsed());
+                                policy_handle.abort();
+                                let _ = policy_handle.await;
                                 self.release_inputs(&mut lease).await;
                                 return error.into_outcome();
                             }
                             Err(DelegationError::Backend(message)) => {
+                                self.record_policy(policy_started.elapsed());
+                                policy_handle.abort();
+                                let _ = policy_handle.await;
                                 self.release_inputs(&mut lease).await;
                                 return SessionOutcome::Failed(message);
                             }
@@ -924,6 +1014,28 @@ impl ComputerUseSession {
                 }
             }
 
+            self.record_policy(policy_started.elapsed());
+            match policy_handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if let Some(control_error) = self.check_control(&lease) {
+                        self.release_inputs(&mut lease).await;
+                        return control_error.into_outcome();
+                    }
+                    self.release_inputs(&mut lease).await;
+                    return SessionOutcome::Failed(format!(
+                        "policy backend `{}` failed: {error}",
+                        self.policy.name()
+                    ));
+                }
+                Err(error) => {
+                    self.release_inputs(&mut lease).await;
+                    return SessionOutcome::Failed(format!(
+                        "policy backend `{}` failed: {error}",
+                        self.policy.name()
+                    ));
+                }
+            }
             let interval = self.config.frame_interval_ms;
             if interval > 0 {
                 tokio::select! {
@@ -1003,6 +1115,7 @@ impl ComputerUseSession {
         lease: &mut SessionLease,
         stop_rx: &mut watch::Receiver<bool>,
         history: &mut Vec<String>,
+        expected_cursor: &mut Option<(i32, i32)>,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
         let started = Instant::now();
@@ -1052,6 +1165,7 @@ impl ComputerUseSession {
                 Ok(()) => {
                     self.control.lock().metrics.actions_executed += 1;
                     outcome.executed += 1;
+                    track_expected_cursor(expected_cursor, &timed.action);
                     outcome.last_action = Some(format!("{:?}", timed.action));
                     history.push(format!("{:?}", timed.action));
                 }
@@ -1151,6 +1265,21 @@ impl ComputerUseSession {
         }
         state.metrics.elapsed_ms = started.elapsed().as_millis() as u64;
         state.snapshot(&self.session_id, &self.goal)
+    }
+}
+
+/// Updates the pointer position the session expects after executing `action`
+/// so a later observation can detect a user mouse takeover.
+fn track_expected_cursor(expected: &mut Option<(i32, i32)>, action: &ComputerAction) {
+    match action {
+        ComputerAction::Move { x, y }
+        | ComputerAction::Click { x, y }
+        | ComputerAction::DoubleClick { x, y }
+        | ComputerAction::RightClick { x, y }
+        | ComputerAction::MouseDown { x, y }
+        | ComputerAction::MouseUp { x, y } => *expected = Some((*x, *y)),
+        ComputerAction::Drag { to, .. } => *expected = Some(*to),
+        _ => {}
     }
 }
 
@@ -1765,5 +1894,265 @@ mod tests {
         assert_eq!(snapshot.metrics.policy_calls, 3);
         assert_eq!(snapshot.metrics.actions_executed, 1);
         assert_eq!(snapshot.metrics.frames_captured, 4);
+    }
+
+    #[tokio::test]
+    async fn stale_frame_after_action_recovers_and_notifies_policy() {
+        /// Runtime whose captures are a fixed sequence and whose actions never
+        /// change the screen (models a UI that ignores or is slow to react).
+        struct StaticAfterActionRuntime {
+            frames: Mutex<VecDeque<Vec<u8>>>,
+            last_frame: Mutex<Vec<u8>>,
+        }
+
+        impl StaticAfterActionRuntime {
+            fn new(frames: Vec<&[u8]>) -> Self {
+                let frames: Vec<Vec<u8>> = frames.into_iter().map(|f| f.to_vec()).collect();
+                let last = frames.last().cloned().unwrap_or_default();
+                Self {
+                    frames: Mutex::new(frames.into()),
+                    last_frame: Mutex::new(last),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl DesktopRuntime for StaticAfterActionRuntime {
+            async fn observe(&self, seq: u64) -> Result<FrameObservation> {
+                let mut queue = self.frames.lock().unwrap();
+                if let Some(next) = queue.pop_front() {
+                    *self.last_frame.lock().unwrap() = next;
+                }
+                let bytes = self.last_frame.lock().unwrap().clone();
+                Ok(FrameObservation {
+                    seq,
+                    timestamp_ms: now_ms(),
+                    width: 100,
+                    height: 50,
+                    png_bytes: bytes,
+                    cursor: CursorSample {
+                        x: 0,
+                        y: 0,
+                        button_down: false,
+                        timestamp_ms: now_ms(),
+                    },
+                    fovea_png_bytes: None,
+                })
+            }
+
+            async fn execute(
+                &self,
+                action: &ComputerAction,
+            ) -> Result<crate::types::ActionReceipt> {
+                // Actions do not change the screen: the next capture repeats.
+                Ok(crate::types::ActionReceipt::ok(
+                    SessionId("static".into()),
+                    format!("{action:?}"),
+                ))
+            }
+
+            async fn release_all_buttons(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn permissions(&self) -> crate::types::PermissionStatus {
+                crate::types::PermissionStatus::default()
+            }
+        }
+
+        /// Policy that records whether the stale-recovery hint reached it.
+        struct RecordingPolicy {
+            decisions: Mutex<VecDeque<PolicyDecision>>,
+            saw_stale_hint: Mutex<bool>,
+        }
+
+        #[async_trait]
+        impl PolicyBackend for RecordingPolicy {
+            fn name(&self) -> &str {
+                "recording"
+            }
+
+            async fn decide(
+                &self,
+                _goal: &str,
+                _perception: &PerceptionSnapshot,
+                history: &[String],
+                _steer: Option<&str>,
+            ) -> Result<PolicyDecision> {
+                if history
+                    .iter()
+                    .any(|entry| entry.contains("screen unchanged after last action"))
+                {
+                    *self.saw_stale_hint.lock().unwrap() = true;
+                }
+                let mut decisions = self.decisions.lock().unwrap();
+                Ok(decisions.pop_front().unwrap_or(PolicyDecision::Done {
+                    summary: "done".into(),
+                }))
+            }
+        }
+
+        // Captures: A (changed) -> policy clicks; the next two captures repeat
+        // A: the first is survived by one short retry, the second triggers
+        // stale-after-action recovery instead of waiting out max_stale_ms.
+        // Policy is notified and returns Done.
+        let runtime: Arc<dyn DesktopRuntime> =
+            Arc::new(StaticAfterActionRuntime::new(vec![b"frame-A"]));
+        let policy = Arc::new(RecordingPolicy {
+            decisions: Mutex::new(
+                vec![
+                    click_batch(5, 5),
+                    PolicyDecision::Done {
+                        summary: "recovered".into(),
+                    },
+                ]
+                .into(),
+            ),
+            saw_stale_hint: Mutex::new(false),
+        });
+        let config = SessionConfig::new("stuck goal")
+            .with_max_steps(5)
+            .with_frame_interval_ms(1)
+            .with_max_stale_ms(10_000);
+        let session = ComputerUseSession::with_goal(
+            SessionId("sess-stale-action".into()),
+            "stuck goal",
+            runtime,
+            Arc::new(crate::perception::PassthroughPerceptionBackend::default()),
+            policy.clone(),
+            SessionCoordinator::new(),
+            KillSwitch::new(),
+        )
+        .with_config(config);
+        let snapshot = session.run().await;
+
+        assert_eq!(snapshot.state, SessionState::Completed);
+        assert_eq!(snapshot.detail.as_deref(), Some("recovered"));
+        // Perception/policy ran on frame A and again on the unchanged frame
+        // after recovery, rather than dropping frames until max_stale_ms.
+        assert_eq!(snapshot.metrics.perception_calls, 2);
+        assert_eq!(snapshot.metrics.policy_calls, 2);
+        assert!(
+            *policy.saw_stale_hint.lock().unwrap(),
+            "policy history carried the stale-after-action recovery hint"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_mouse_movement_pauses_session_when_enabled() {
+        use std::sync::atomic::AtomicUsize;
+
+        /// Runtime whose cursor moves away from the session's last click once
+        /// the agent has acted, simulating the user taking over the mouse.
+        struct TakeoverCursorRuntime {
+            cursor: Mutex<(i32, i32)>,
+            execute_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl DesktopRuntime for TakeoverCursorRuntime {
+            async fn observe(&self, seq: u64) -> Result<FrameObservation> {
+                let (x, y) = if self.execute_calls.load(Ordering::SeqCst) >= 1 {
+                    (600, 600)
+                } else {
+                    *self.cursor.lock().unwrap()
+                };
+                let version = seq as u8;
+                Ok(FrameObservation {
+                    seq,
+                    timestamp_ms: now_ms(),
+                    width: 100,
+                    height: 50,
+                    png_bytes: vec![0x89, b'P', b'N', b'G', version],
+                    cursor: CursorSample {
+                        x,
+                        y,
+                        button_down: false,
+                        timestamp_ms: now_ms(),
+                    },
+                    fovea_png_bytes: None,
+                })
+            }
+
+            async fn execute(
+                &self,
+                action: &ComputerAction,
+            ) -> Result<crate::types::ActionReceipt> {
+                if let ComputerAction::Click { x, y } = action {
+                    // The session's own click lands at the requested point.
+                    *self.cursor.lock().unwrap() = (*x, *y);
+                }
+                self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::types::ActionReceipt::ok(
+                    SessionId("takeover".into()),
+                    format!("{action:?}"),
+                ))
+            }
+
+            async fn release_all_buttons(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn permissions(&self) -> crate::types::PermissionStatus {
+                crate::types::PermissionStatus::default()
+            }
+        }
+
+        /// Policy that always returns the same click so the session keeps
+        /// looping until the user mouse takeover pauses it.
+        struct TakeoverPolicy {
+            clicks: Mutex<usize>,
+        }
+
+        #[async_trait]
+        impl PolicyBackend for TakeoverPolicy {
+            fn name(&self) -> &str {
+                "takeover"
+            }
+
+            async fn decide(
+                &self,
+                _goal: &str,
+                _perception: &PerceptionSnapshot,
+                _history: &[String],
+                _steer: Option<&str>,
+            ) -> Result<PolicyDecision> {
+                *self.clicks.lock().unwrap() += 1;
+                Ok(click_batch(200, 200))
+            }
+        }
+
+        let runtime = Arc::new(TakeoverCursorRuntime {
+            cursor: Mutex::new((200, 200)),
+            execute_calls: AtomicUsize::new(0),
+        });
+        let policy = Arc::new(TakeoverPolicy {
+            clicks: Mutex::new(0),
+        });
+        let config = SessionConfig::new("go")
+            .with_max_steps(10)
+            .with_frame_interval_ms(1)
+            .with_pause_on_user_mouse(true);
+        let session = ComputerUseSession::with_goal(
+            SessionId("sess-takeover".into()),
+            "go",
+            runtime.clone() as Arc<dyn DesktopRuntime>,
+            Arc::new(crate::perception::PassthroughPerceptionBackend::default()),
+            policy,
+            SessionCoordinator::new(),
+            KillSwitch::new(),
+        )
+        .with_config(config);
+
+        // The runtime reports the cursor at (600, 600) on the first observe
+        // after the agent's initial click, simulating the user grabbing the
+        // mouse right after the first action.
+        let snapshot = session.run().await;
+
+        assert_eq!(snapshot.state, SessionState::Stopped);
+        assert_eq!(
+            snapshot.detail.as_deref(),
+            Some("paused: user moved the mouse")
+        );
     }
 }

@@ -1730,7 +1730,8 @@ impl Tool for DesktopSessionTaskTool {
             SessionConfig::new(goal)
                 .with_max_steps(max_steps)
                 .with_max_duration_ms(max_duration_s.saturating_mul(1000))
-                .with_frame_interval_ms(80),
+                .with_frame_interval_ms(40)
+                .with_pause_on_user_mouse(true),
         );
         let handle = session.handle();
         self.runtime.set_active_session(handle);

@@ -104,6 +104,149 @@ pub(crate) async fn post_chat(
         .ok_or_else(|| "chat completions response had no assistant content".to_string())
 }
 
+/// Extracts incremental assistant text from one streamed SSE delta chunk.
+fn extract_sse_delta(body: &Value) -> Option<String> {
+    let delta = body.pointer("/choices/0/delta")?;
+    if let Some(text) = delta.get("content").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    let parts = delta.get("content")?.as_array()?;
+    let joined: String = parts
+        .iter()
+        .filter_map(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .or_else(|| part.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Sends the same chat-completions request as [`post_chat`] with
+/// `"stream": true`. When the server answers with `text/event-stream`, each
+/// completed line of assistant text is emitted to `on_line` the moment it
+/// arrives so callers can execute actions without waiting for the full
+/// response. Servers that ignore streaming and return plain JSON fall back to
+/// line-splitting the complete content before returning it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_chat_stream<F>(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    system: &str,
+    user_text: &str,
+    image_png: Option<&[u8]>,
+    max_tokens: u32,
+    mut on_line: F,
+) -> std::result::Result<String, String>
+where
+    F: FnMut(&str) + Send,
+{
+    let mut user_content = vec![json!({ "type": "text", "text": user_text })];
+    if let Some(png) = image_png
+        && !png.is_empty()
+    {
+        user_content.push(json!({
+            "type": "image_url",
+            "image_url": { "url": image_data_url(png) }
+        }));
+    }
+    let body = json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "stream": true,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user_content }
+        ]
+    });
+    let url = chat_completions_url(endpoint);
+    let mut request = client.post(&url).json(&body);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|error| format!("chat completions request failed: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let raw = response.text().await.unwrap_or_default();
+        let preview: String = raw.chars().take(240).collect();
+        return Err(format!(
+            "chat completions returned HTTP {status}: {preview}"
+        ));
+    }
+
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|content_type| content_type.contains("text/event-stream"));
+    if !is_sse {
+        let raw = response
+            .text()
+            .await
+            .map_err(|error| format!("chat completions response read failed: {error}"))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("invalid chat completions JSON: {error}"))?;
+        let content = extract_content(&parsed)
+            .ok_or_else(|| "chat completions response had no assistant content".to_string())?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                on_line(trimmed);
+            }
+        }
+        return Ok(content);
+    }
+
+    let mut full_text = String::new();
+    let mut line_buf = String::new();
+    let mut sse_buf = String::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("chat completions stream read failed: {error}"))?
+    {
+        sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(newline) = sse_buf.find('\n') {
+            let raw_line: String = sse_buf.drain(..=newline).collect();
+            let raw_line = raw_line.trim_end_matches(['\r', '\n']);
+            let Some(data) = raw_line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let Some(delta) = extract_sse_delta(&parsed) else {
+                continue;
+            };
+            full_text.push_str(&delta);
+            line_buf.push_str(&delta);
+            while let Some(newline) = line_buf.find('\n') {
+                let line: String = line_buf.drain(..=newline).collect();
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    on_line(trimmed);
+                }
+            }
+        }
+    }
+    let trailing = line_buf.trim();
+    if !trailing.is_empty() {
+        on_line(trailing);
+    }
+    Ok(full_text)
+}
+
 /// Extracts assistant text from an OpenAI-compatible response body.
 fn extract_content(body: &Value) -> Option<String> {
     let message = body.pointer("/choices/0/message")?;
@@ -218,6 +361,33 @@ mod tests {
             Some("{\"action\":\"done\",\"summary\":\"ok\"}")
         );
         assert_eq!(extract_json_object("no json here"), None);
+    }
+
+    #[test]
+    fn extracts_text_from_sse_delta() {
+        let string_delta = json!({
+            "choices": [{ "delta": { "content": "{\"action\":\"done\"}" } }]
+        });
+        assert_eq!(
+            extract_sse_delta(&string_delta).as_deref(),
+            Some("{\"action\":\"done\"}")
+        );
+
+        let block_delta = json!({
+            "choices": [{
+                "delta": { "content": [
+                    { "type": "text", "text": "a" },
+                    { "type": "text", "text": "b" }
+                ] }
+            }]
+        });
+        assert_eq!(extract_sse_delta(&block_delta).as_deref(), Some("a\nb"));
+
+        // Non-content deltas (role-only / empty) yield nothing to emit.
+        let role_only = json!({ "choices": [{ "delta": { "role": "assistant" } }] });
+        assert_eq!(extract_sse_delta(&role_only), None);
+        let no_choices = json!({});
+        assert_eq!(extract_sse_delta(&no_choices), None);
     }
 
     #[test]

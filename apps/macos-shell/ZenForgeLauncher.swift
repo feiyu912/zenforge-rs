@@ -623,6 +623,20 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
         statusPillView.isHidden = false
     }
 
+    /// Updates only the status pill text when the Control Bar is currently
+    /// visible; a no-op otherwise so hidden-bar key hints never surface it.
+    func setStatusPillIfVisible(_ text: String) {
+        let apply = {
+            guard self.isVisible else { return }
+            self.updateStatusPill(text)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     private func positionAtTopCenter() {
         let screen = NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
@@ -910,6 +924,18 @@ final class ZfServerProcess {
         }
     }
 
+    /// Requests the active computer-use session stop through
+    /// `POST /computer/session/stop`. Best-effort, async, loopback only.
+    static func stopComputerSession(port: Int) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/computer/session/stop") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 1.5
+        URLSession.shared.dataTask(with: request).resume()
+    }
+
     func stop() {
         guard let process else { return }
         self.process = nil
@@ -984,7 +1010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let now = Date()
         if let last = lastEscAt, now.timeIntervalSince(last) <= doubleEscWindow {
             lastEscAt = nil
-            ZfServerProcess.engageKillSwitch(port: server.port)
+            ZfServerProcess.stopComputerSession(port: server.port)
+            FloatingVoiceHUD.shared.setStatusPillIfVisible("Stopped (Esc×2)")
         } else {
             lastEscAt = now
         }
