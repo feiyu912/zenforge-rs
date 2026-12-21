@@ -54,6 +54,7 @@ fn build_chat_body(
     system: &str,
     user_content: Vec<Value>,
     stream: bool,
+    thinking: bool,
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -67,7 +68,7 @@ fn build_chat_body(
     if stream {
         body["stream"] = json!(true);
     }
-    if is_opencode_endpoint(url) {
+    if is_opencode_endpoint(url) && !thinking {
         body["thinking"] = json!({ "type": "disabled" });
         body["reasoning_effort"] = json!("none");
     }
@@ -105,6 +106,7 @@ pub(crate) async fn post_chat(
     user_text: &str,
     image_png: Option<&[u8]>,
     max_tokens: u32,
+    thinking: bool,
 ) -> std::result::Result<String, String> {
     let mut user_content = vec![json!({ "type": "text", "text": user_text })];
     if let Some(png) = image_png
@@ -116,7 +118,15 @@ pub(crate) async fn post_chat(
         }));
     }
     let url = chat_completions_url(endpoint);
-    let body = build_chat_body(&url, model, max_tokens, system, user_content, false);
+    let body = build_chat_body(
+        &url,
+        model,
+        max_tokens,
+        system,
+        user_content,
+        false,
+        thinking,
+    );
     let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
@@ -177,6 +187,7 @@ pub(crate) async fn post_chat_stream<F>(
     user_text: &str,
     image_png: Option<&[u8]>,
     max_tokens: u32,
+    thinking: bool,
     mut on_line: F,
 ) -> std::result::Result<String, String>
 where
@@ -192,7 +203,15 @@ where
         }));
     }
     let url = chat_completions_url(endpoint);
-    let body = build_chat_body(&url, model, max_tokens, system, user_content, true);
+    let body = build_chat_body(
+        &url,
+        model,
+        max_tokens,
+        system,
+        user_content,
+        true,
+        thinking,
+    );
     let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
@@ -318,6 +337,7 @@ pub struct VlmHttpConfig {
     pub api_key: Option<String>,
     pub timeout_ms: u64,
     pub max_tokens: u32,
+    pub thinking: bool,
 }
 
 impl VlmHttpConfig {
@@ -334,12 +354,19 @@ impl VlmHttpConfig {
             api_key: None,
             timeout_ms,
             max_tokens: 1024,
+            thinking: false,
         }
     }
 
     /// Overrides the `max_tokens` budget sent to the chat-completions endpoint.
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Enables or disables model thinking on endpoints that support it.
+    pub fn with_thinking(mut self, thinking: bool) -> Self {
+        self.thinking = thinking;
         self
     }
 }
@@ -443,12 +470,14 @@ mod tests {
         ));
 
         let opencode_url = "https://opencode.ai/zen/go/v1/chat/completions";
+        // Fast / no-think (thinking = false) explicitly disables thinking.
         let opencode_body = build_chat_body(
             opencode_url,
             "deepseek-v4.1-flash",
             512,
             "sys",
             vec![json!({ "type": "text", "text": "hi" })],
+            false,
             false,
         );
         assert_eq!(
@@ -463,6 +492,20 @@ mod tests {
         );
         assert!(opencode_body.get("stream").is_none());
 
+        // Smart Thinking (thinking = true) omits the disable fields so the
+        // model reasons normally.
+        let thinking_body = build_chat_body(
+            opencode_url,
+            "deepseek-v4.1-flash",
+            2048,
+            "sys",
+            vec![json!({ "type": "text", "text": "hi" })],
+            false,
+            true,
+        );
+        assert!(thinking_body.get("thinking").is_none());
+        assert!(thinking_body.get("reasoning_effort").is_none());
+
         let generic_url = "https://api.example.com/v1/chat/completions";
         let generic_body = build_chat_body(
             generic_url,
@@ -471,6 +514,7 @@ mod tests {
             "sys",
             vec![json!({ "type": "text", "text": "hi" })],
             true,
+            false,
         );
         assert!(generic_body.get("thinking").is_none());
         assert!(generic_body.get("reasoning_effort").is_none());

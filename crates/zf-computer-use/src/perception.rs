@@ -199,6 +199,7 @@ impl PerceptionBackend for HttpVlmPerceptionBackend {
             &user_text,
             Some(&frame.png_bytes),
             self.config.max_tokens,
+            false,
         )
         .await
         .map_err(ComputerError::Perception)?;

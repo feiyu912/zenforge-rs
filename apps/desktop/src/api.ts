@@ -320,6 +320,7 @@ export interface ComputerConfig {
   remote_screenshot_consent: boolean;
   max_vla_rtt_ms: number;
   dry_run: boolean;
+  vlm_thinking?: boolean;
 }
 
 /** Rolling metrics of one `ComputerUseSession` run (`SessionMetrics`). */
@@ -902,10 +903,17 @@ export const api = {
   computerConfig: () => get<ComputerConfig>('/computer/config'),
   setComputerConfig: (cfg: ComputerConfigUpdate) =>
     post<ComputerConfig>('/computer/config', cfg),
+  updateComputerConfig: (patch: ComputerConfigUpdate) =>
+    post<ComputerConfig>('/computer/config', patch),
   computerSession: () => get<ComputerSessionStatus>('/computer/session'),
   startComputerSession: (
     goal: string,
-    opts?: { max_steps?: number; max_duration_s?: number; confirmed?: boolean },
+    opts?: {
+      max_steps?: number;
+      max_duration_s?: number;
+      confirmed?: boolean;
+      thinking?: boolean;
+    },
   ) =>
     post<ComputerSessionStartResponse>('/computer/session/start', {
       goal,

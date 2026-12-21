@@ -311,6 +311,7 @@ impl VlaRuntime {
             remote_screenshot_consent: update.remote_screenshot_consent,
             max_vla_rtt_ms: update.max_vla_rtt_ms,
             dry_run: update.dry_run,
+            vlm_thinking: update.vlm_thinking,
         };
         let updated = self
             .controller
@@ -789,6 +790,7 @@ async fn ensure_local_vlm(
 /// model and optional API key, configured with `max_steps` and
 /// `max_duration_ms`. Shared by `desktop_session_task` and
 /// `POST /computer/session/start`.
+#[allow(clippy::too_many_arguments)]
 fn build_vlm_session(
     vla: &VlaRuntime,
     goal: &str,
@@ -797,12 +799,14 @@ fn build_vlm_session(
     api_key: Option<String>,
     max_steps: usize,
     max_duration_ms: u64,
+    thinking: bool,
 ) -> ComputerUseSession {
     let timeout_ms = vla.config().max_vla_rtt_ms.max(15_000);
     let perception: Arc<dyn zf_computer_use::PerceptionBackend> =
         Arc::new(PassthroughPerceptionBackend::new("single-pass"));
     let mut policy = HttpVlmPolicyBackend::new("http-vlm-policy", endpoint, model, timeout_ms)
-        .with_max_tokens(320);
+        .with_thinking(thinking)
+        .with_max_tokens(if thinking { 2048 } else { 320 });
     if let Some(key) = api_key {
         policy = policy.with_api_key(key);
     }
@@ -906,6 +910,7 @@ pub async fn session_start(
     };
     let max_steps = body.max_steps.unwrap_or(10_000);
     let max_duration_ms = body.max_duration_s.unwrap_or(0).saturating_mul(1000);
+    let thinking = body.thinking.unwrap_or(vla.config().vlm_thinking);
     let session = build_vlm_session(
         vla.as_ref(),
         &goal,
@@ -914,6 +919,7 @@ pub async fn session_start(
         api_key,
         max_steps,
         max_duration_ms,
+        thinking,
     );
     let session_id = session.session_id().0.clone();
     let handle = session.handle();
@@ -938,6 +944,7 @@ pub struct SessionStartRequest {
     pub max_steps: Option<usize>,
     pub max_duration_s: Option<u64>,
     pub confirmed: Option<bool>,
+    pub thinking: Option<bool>,
 }
 
 /// Shared pre-flight check: refuse when the kill switch is engaged or when
@@ -1910,6 +1917,7 @@ impl Tool for DesktopSessionTaskTool {
             api_key,
             max_steps,
             max_duration_s.saturating_mul(1000),
+            self.runtime.config().vlm_thinking,
         );
         let handle = session.handle();
         self.runtime.set_active_session(handle);

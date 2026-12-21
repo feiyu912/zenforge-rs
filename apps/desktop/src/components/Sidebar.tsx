@@ -172,7 +172,7 @@ export function Sidebar({
 
   const navItems: Array<{ id: NavSection; label: string; icon: typeof MessageSquare }> = [
     { id: 'chat', label: 'Chat', icon: MessageSquare },
-    { id: 'computer', label: 'Computer', icon: Monitor },
+    { id: 'computer', label: 'ZenPilot', icon: Monitor },
     { id: 'automations', label: 'Automations', icon: Clock },
     { id: 'teams', label: 'Teams', icon: Users },
     { id: 'extensions', label: 'Extensions', icon: Puzzle },

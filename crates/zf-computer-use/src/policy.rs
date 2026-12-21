@@ -142,6 +142,12 @@ impl HttpVlmPolicyBackend {
         self
     }
 
+    /// Enables or disables model thinking on endpoints that support it.
+    pub fn with_thinking(mut self, thinking: bool) -> Self {
+        self.config.thinking = thinking;
+        self
+    }
+
     /// The configured endpoint URL.
     pub fn endpoint(&self) -> &str {
         &self.config.endpoint
@@ -261,6 +267,7 @@ impl PolicyBackend for HttpVlmPolicyBackend {
             &user_text,
             image,
             self.config.max_tokens,
+            self.config.thinking,
         )
         .await
         .map_err(|error| {
@@ -293,6 +300,7 @@ impl PolicyBackend for HttpVlmPolicyBackend {
             &user_text,
             image,
             self.config.max_tokens,
+            self.config.thinking,
             |line| {
                 let trimmed = line.trim();
                 if trimmed.starts_with('{')

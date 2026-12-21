@@ -55,6 +55,10 @@ pub struct ComputerConfig {
     /// instead of performing any OS side effect.
     #[serde(default)]
     pub dry_run: bool,
+    /// When true, the VLM is allowed to think (Smart Thinking) instead of
+    /// Fast no-think inference.
+    #[serde(default)]
+    pub vlm_thinking: bool,
 }
 
 fn default_max_vla_rtt_ms() -> u64 {
@@ -69,6 +73,7 @@ impl Default for ComputerConfig {
             remote_screenshot_consent: false,
             max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
             dry_run: false,
+            vlm_thinking: false,
         }
     }
 }
@@ -82,6 +87,7 @@ pub struct ComputerConfigUpdate {
     pub remote_screenshot_consent: Option<bool>,
     pub max_vla_rtt_ms: Option<u64>,
     pub dry_run: Option<bool>,
+    pub vlm_thinking: Option<bool>,
 }
 
 /// Outcome of a routed task attempt.
@@ -260,6 +266,9 @@ impl ComputerUseController {
         }
         if let Some(dry_run) = update.dry_run {
             current.dry_run = dry_run;
+        }
+        if let Some(vlm_thinking) = update.vlm_thinking {
+            current.vlm_thinking = vlm_thinking;
         }
         self.remote_consent
             .store(current.remote_screenshot_consent, Ordering::SeqCst);
@@ -656,6 +665,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
 
         let outcome = controller
@@ -692,6 +702,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
 
         let outcome = controller
@@ -727,6 +738,7 @@ mod tests {
                 remote_screenshot_consent: true,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
         let outcome = controller
             .vla_task(SessionId("remote-ok".into()), "click", 1)
@@ -748,6 +760,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
         let outcome = controller
             .vla_task(SessionId("auto-unhealthy".into()), "drag", 3)
@@ -777,6 +790,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
         let outcome = controller
             .vla_task(SessionId("local-ok".into()), "click", 1)
@@ -820,6 +834,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
         let outcome = controller
             .vla_task(SessionId("trad".into()), "click", 3)
@@ -863,6 +878,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
         // Hold a lease so the report names its holder.
         let _lease = controller
@@ -903,6 +919,7 @@ mod tests {
                 remote_screenshot_consent: false,
                 max_vla_rtt_ms: DEFAULT_MAX_VLA_RTT_MS,
                 dry_run: false,
+                vlm_thinking: false,
             });
         let _held = controller
             .coordinator
@@ -932,6 +949,7 @@ mod tests {
             remote_screenshot_consent: true,
             max_vla_rtt_ms: 900,
             dry_run: false,
+            vlm_thinking: false,
         };
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["mode"], "remote_vla");

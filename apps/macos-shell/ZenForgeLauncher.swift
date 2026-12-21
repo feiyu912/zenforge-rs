@@ -393,7 +393,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
         dotView.layer?.backgroundColor = NSColor.systemGray.cgColor
 
         textField = NSTextField(frame: NSRect(x: 34, y: 11, width: 300, height: 22))
-        textField.placeholderString = "Control computer"
+        textField.placeholderString = "Ask ZenPilot..."
         textField.font = NSFont.systemFont(ofSize: 14, weight: .regular)
         textField.textColor = .labelColor
         textField.isBordered = false

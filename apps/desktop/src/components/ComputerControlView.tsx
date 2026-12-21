@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Brain,
   ChevronDown,
   ChevronRight,
   Loader2,
@@ -7,6 +8,7 @@ import {
   Play,
   Square,
   Sparkles,
+  Zap,
 } from 'lucide-react';
 import {
   api,
@@ -26,6 +28,21 @@ const HERO_GOAL_EXAMPLES = [
   'Open Safari and search for the weather in Tokyo',
   'Open Notes and create a note called Meeting Ideas',
 ];
+
+const REASONING_MODES = [
+  {
+    value: false,
+    label: 'Fast (No-Think)',
+    hint: '~1s · best for quick clicks & rapid actions',
+    icon: Zap,
+  },
+  {
+    value: true,
+    label: 'Smart (Thinking)',
+    hint: 'Deeper reasoning for strategy games & complex UI',
+    icon: Brain,
+  },
+] as const;
 
 function sessionStateText(snap: ComputerSessionSnapshot | null): string {
   if (!snap) return 'Idle';
@@ -51,6 +68,8 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
   const [session, setSession] = useState<ComputerSessionStatus | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [vlmThinking, setVlmThinking] = useState(false);
+  const [thinkingBusy, setThinkingBusy] = useState(false);
 
   const loadSession = async () => {
     try {
@@ -68,6 +87,36 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
     return () => window.clearInterval(timer);
   }, []);
 
+  // Load the persisted VLM thinking mode once on mount.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cfg = await api.computerConfig();
+        if (!cancelled) setVlmThinking(Boolean(cfg.vlm_thinking));
+      } catch {
+        /* config is best-effort; default to Fast */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const selectThinking = async (next: boolean) => {
+    if (thinkingBusy || next === vlmThinking) return;
+    setThinkingBusy(true);
+    setLaunchError(null);
+    try {
+      await api.updateComputerConfig({ vlm_thinking: next });
+      setVlmThinking(next);
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setThinkingBusy(false);
+    }
+  };
+
   const snap = session?.session ?? null;
   const active = Boolean(session?.active);
 
@@ -78,7 +127,7 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
     setLaunchError(null);
     setLaunchNote(null);
     try {
-      const res = await api.startComputerSession(trimmed);
+      const res = await api.startComputerSession(trimmed, { thinking: vlmThinking });
       if (!res.ok) throw new Error('Could not start computer session');
       setLaunchNote(`Session ${res.session_id} started`);
       setGoal('');
@@ -139,7 +188,7 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
             <div style={{ flex: 1, minWidth: 240 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <h1 className="zf-page-title" style={{ margin: 0 }}>
-                  Computer Control
+                  ZenPilot
                 </h1>
                 <span
                   className="zf-badge"
@@ -168,9 +217,7 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
                 </span>
               </div>
               <p className="zf-page-sub" style={{ margin: '4px 0 0' }}>
-                An independent real-time vision runtime (ScreenCaptureKit capture + streaming
-                VLM) that drives this Mac on its own — fully decoupled from the coding chat
-                agent.
+                Independent real-time desktop control runtime · ScreenCaptureKit + streaming vision
               </p>
             </div>
             {onLaunchControlMode && (
@@ -178,13 +225,85 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
                 type="button"
                 className="zf-btn primary"
                 onClick={onLaunchControlMode}
-                title="Launch the floating Skydive Control Bar (⌥Space)"
+                title="Launch ZenPilot (⌥Space)"
                 style={{ padding: '9px 14px', fontSize: 13, fontWeight: 600, flexShrink: 0 }}
               >
                 <Sparkles size={15} />
-                Launch Floating Control Bar
+                Launch ZenPilot
               </button>
             )}
+          </div>
+
+          {/* Reasoning mode: Fast (No-Think) vs Smart (Thinking) */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                color: 'var(--text-muted)',
+                textTransform: 'uppercase',
+                letterSpacing: '0.06em',
+              }}
+            >
+              Mode
+            </span>
+            <div
+              role="group"
+              aria-label="ZenPilot reasoning mode"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: 3,
+                borderRadius: 11,
+                border: '1px solid var(--border-color)',
+                background: 'var(--surface-bg)',
+              }}
+            >
+              {REASONING_MODES.map((opt) => {
+                const selected = vlmThinking === opt.value;
+                const Icon = opt.icon;
+                return (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    disabled={thinkingBusy}
+                    onClick={() => void selectThinking(opt.value)}
+                    aria-pressed={selected}
+                    title={opt.hint}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '7px 12px',
+                      borderRadius: 8,
+                      border: `1px solid ${selected ? 'var(--accent)' : 'transparent'}`,
+                      background: selected ? 'var(--accent-soft)' : 'transparent',
+                      color: selected ? 'var(--accent)' : 'var(--text-secondary)',
+                      fontSize: 12.5,
+                      fontWeight: selected ? 600 : 500,
+                      cursor: thinkingBusy ? 'default' : 'pointer',
+                      transition: 'background 0.15s ease, color 0.15s ease, border-color 0.15s ease',
+                    }}
+                  >
+                    <Icon size={14} />
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              {vlmThinking
+                ? 'Deeper reasoning for strategy games & complex UI'
+                : '~1s · best for quick clicks & rapid actions'}
+            </span>
           </div>
 
           {/* Inline quick-start goal input */}
