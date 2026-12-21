@@ -25,7 +25,7 @@ pub(crate) fn is_opencode_endpoint(url: &str) -> bool {
     url.to_ascii_lowercase().contains("opencode.ai")
 }
 
-/// `x-opencode-session` header value shared by every request from one client.
+/// Fresh `x-opencode-session` value pinned once per client by [`build_client_for_endpoint`].
 fn opencode_session_value() -> String {
     format!("ses_{}", uuid::Uuid::now_v7().simple())
 }
@@ -121,9 +121,6 @@ pub(crate) async fn post_chat(
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
     }
-    if is_opencode_endpoint(&url) {
-        request = request.header("x-opencode-session", opencode_session_value());
-    }
     let response = request
         .send()
         .await
@@ -199,9 +196,6 @@ where
     let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
-    }
-    if is_opencode_endpoint(&url) {
-        request = request.header("x-opencode-session", opencode_session_value());
     }
     let mut response = request
         .send()

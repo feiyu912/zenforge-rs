@@ -176,7 +176,7 @@ impl HttpVlmPolicyBackend {
         let elements =
             serde_json::to_string(&perception.elements).unwrap_or_else(|_| "[]".to_string());
         format!(
-            "Goal: {}\nFrame seq={} {}x{} changed={}\nPerception summary: {}\nElements: {}{}\nRecent steps:\n{}\nReturn the next JSON decision.",
+            "Goal: {}\nFrame seq={} {}x{} changed={}\nPerception summary: {}\nElements: {}{}\nRecent steps:\n{}\nOutput 1 to 6 compact single-line JSON actions (NDJSON, no prose) to execute immediately.",
             goal.trim(),
             perception.seq,
             perception.width,
@@ -191,11 +191,13 @@ impl HttpVlmPolicyBackend {
 }
 
 const POLICY_SYSTEM_PROMPT: &str = "You are the policy stage of a computer-use runtime. \
-You can see the screenshot directly: analyze it and decide the next action in ONE reply, without \
-any separate perception step. Reply with exactly one JSON object and no prose. \
+You can see the screenshot directly: analyze it and decide the next actions in ONE reply, without \
+any separate perception step. \
+Output compact NDJSON: one single-line JSON action per line, no prose, no markdown fences. Each \
+line is executed immediately as it streams, so order the lines exactly as they should run. \
 Coordinates: every (x, y) MUST be in logical screen points matching the Frame WxH reported in the \
 user message, with a top-left origin, so 0 <= x <= W and 0 <= y <= H. \
-Choose one action using `action` (or `kind`): \
+Each line uses `action` (or `kind`): \
 {\"action\":\"click\",\"x\":0,\"y\":0}; \
 {\"action\":\"double_click\",\"x\":0,\"y\":0}; \
 {\"action\":\"right_click\",\"x\":0,\"y\":0}; \
@@ -210,10 +212,13 @@ Choose one action using `action` (or `kind`): \
 {\"action\":\"done\",\"summary\":\"...\"}; \
 {\"action\":\"impossible\",\"reason\":\"...\"}. \
 Prefer direct, instant actions (click, key, type, scroll, batch) for buttons, popups such as \
-X close icons, forms, and keyboard games (for example 2048 arrow keys: up, down, left, right); \
-use the `batch` with a `steps` array to chain several actions in one turn (e.g. click a field then \
-type then press return). Multiple compact single-line JSON actions (NDJSON, one JSON object per \
-line) are also allowed: each line is executed immediately as it is streamed. Only use \
+X close icons, forms, and keyboard games (for example 2048 arrow keys: up, down, left, right). \
+Emit multi-action bursts of 3 to 6 lines per turn whenever consecutive actions are predictable \
+without re-observing the screen: click a field then type then press Return; close a popup X then \
+start the next action; in keyboard/arcade games like 2048, output a burst of 4 to 6 arrow-key \
+moves per look (e.g. {\"action\":\"key\",\"key\":\"down\"} then {\"action\":\"key\",\"key\":\"left\"} \
+...) so gameplay is fast and fluid, then re-observe the updated board. \
+Use a single line only for uncertain clicks or navigation, `done`, and `impossible`. Only use \
 vla_delegate for continuous visual pointer tracking or dragging.";
 
 #[async_trait]

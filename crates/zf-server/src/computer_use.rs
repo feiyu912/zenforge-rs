@@ -1713,7 +1713,7 @@ impl Tool for DesktopSessionTaskTool {
         let perception: Arc<dyn zf_computer_use::PerceptionBackend> =
             Arc::new(PassthroughPerceptionBackend::new("single-pass"));
         let mut policy = HttpVlmPolicyBackend::new("http-vlm-policy", endpoint, model, timeout_ms)
-            .with_max_tokens(256);
+            .with_max_tokens(320);
         if let Some(key) = api_key {
             policy = policy.with_api_key(key);
         }

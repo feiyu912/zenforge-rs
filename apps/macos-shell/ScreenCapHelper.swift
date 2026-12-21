@@ -66,7 +66,7 @@ final class ScreenCapHelper: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func makeConfiguration(for filter: SCContentFilter) -> SCStreamConfiguration {
         let sourceSize = filter.contentRect.size
-        let maxEdge: CGFloat = 1280
+        let maxEdge: CGFloat = 960
         let scale = min(1, maxEdge / max(sourceSize.width, sourceSize.height, 1))
         let width = max(2, Int((sourceSize.width * scale).rounded(.down)))
         let height = max(2, Int((sourceSize.height * scale).rounded(.down)))
@@ -90,7 +90,7 @@ final class ScreenCapHelper: NSObject, SCStreamOutput, SCStreamDelegate {
         let ciImage = CIImage(cvImageBuffer: imageBuffer)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let options: [CIImageRepresentationOption: Any] = [
-            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.72
+            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.62
         ]
         guard let jpeg = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: options) else {
             return
