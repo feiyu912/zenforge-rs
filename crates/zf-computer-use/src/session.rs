@@ -369,6 +369,9 @@ pub struct SessionConfig {
     pub max_stale_ms: u64,
     /// Whether to pause (stop) the session when the user takes over the mouse.
     pub pause_on_user_mouse: bool,
+    /// Budget for consecutive transient policy errors that are retried before
+    /// the session gives up. `0` aborts on the first error.
+    pub max_consecutive_policy_errors: u8,
 }
 
 impl SessionConfig {
@@ -381,6 +384,7 @@ impl SessionConfig {
             frame_interval_ms: DEFAULT_FRAME_INTERVAL_MS,
             max_stale_ms: DEFAULT_MAX_STALE_MS,
             pause_on_user_mouse: false,
+            max_consecutive_policy_errors: 0,
         }
     }
 
@@ -411,6 +415,13 @@ impl SessionConfig {
     /// Enables or disables pausing when the user takes over the mouse.
     pub fn with_pause_on_user_mouse(mut self, enabled: bool) -> Self {
         self.pause_on_user_mouse = enabled;
+        self
+    }
+
+    /// Overrides the budget for consecutive transient policy errors that are
+    /// retried before the session aborts.
+    pub fn with_max_consecutive_policy_errors(mut self, retries: u8) -> Self {
+        self.max_consecutive_policy_errors = retries;
         self
     }
 }
@@ -736,6 +747,7 @@ impl ComputerUseSession {
         let mut stale_since: Option<Instant> = None;
         let mut acted_since_last_frame = false;
         let mut stale_after_action_retries: u8 = 0;
+        let mut consecutive_policy_errors: u8 = 0;
         let mut expected_cursor: Option<(i32, i32)> = None;
 
         loop {
@@ -1018,11 +1030,34 @@ impl ComputerUseSession {
 
             self.record_policy(policy_started.elapsed());
             match policy_handle.await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    consecutive_policy_errors = 0;
+                }
                 Ok(Err(error)) => {
                     if let Some(control_error) = self.check_control(&lease) {
                         self.release_inputs(&mut lease).await;
                         return control_error.into_outcome();
+                    }
+                    if consecutive_policy_errors < self.config.max_consecutive_policy_errors {
+                        consecutive_policy_errors += 1;
+                        history.push(format!(
+                            "policy error (retrying {consecutive_policy_errors}/{}): {error}",
+                            self.config.max_consecutive_policy_errors
+                        ));
+                        let retry_delay = Duration::from_millis(250);
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow_and_update() {
+                                    let control_error = self.check_control(&lease)
+                                        .unwrap_or(ControlError::Stopped);
+                                    self.release_inputs(&mut lease).await;
+                                    return control_error.into_outcome();
+                                }
+                            }
+                            _ = tokio::time::sleep(retry_delay) => {}
+                        }
+                        continue;
                     }
                     self.release_inputs(&mut lease).await;
                     return SessionOutcome::Failed(format!(
@@ -2165,6 +2200,125 @@ mod tests {
         assert_eq!(
             snapshot.detail.as_deref(),
             Some("paused: user moved the mouse")
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_transient_policy_errors_up_to_budget() {
+        use std::sync::atomic::AtomicUsize;
+
+        /// Runtime returning a distinct payload per capture so every loop
+        /// iteration observes a changed frame and reaches the policy.
+        struct CounterFrameRuntime {
+            captures: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl DesktopRuntime for CounterFrameRuntime {
+            async fn observe(&self, seq: u64) -> Result<FrameObservation> {
+                let capture = self.captures.fetch_add(1, Ordering::SeqCst);
+                Ok(FrameObservation {
+                    seq,
+                    timestamp_ms: now_ms(),
+                    width: 100,
+                    height: 50,
+                    png_bytes: format!("frame-{capture}").into_bytes(),
+                    cursor: CursorSample {
+                        x: 0,
+                        y: 0,
+                        button_down: false,
+                        timestamp_ms: now_ms(),
+                    },
+                    fovea_png_bytes: None,
+                })
+            }
+
+            async fn execute(
+                &self,
+                action: &ComputerAction,
+            ) -> Result<crate::types::ActionReceipt> {
+                Ok(crate::types::ActionReceipt::ok(
+                    SessionId("retry".into()),
+                    format!("{action:?}"),
+                ))
+            }
+
+            async fn release_all_buttons(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn permissions(&self) -> crate::types::PermissionStatus {
+                crate::types::PermissionStatus::default()
+            }
+        }
+
+        /// Policy that fails its first two calls, then completes.
+        struct FlakyPolicy {
+            calls: AtomicUsize,
+            saw_retry_hint: Mutex<bool>,
+        }
+
+        #[async_trait]
+        impl PolicyBackend for FlakyPolicy {
+            fn name(&self) -> &str {
+                "flaky"
+            }
+
+            async fn decide(
+                &self,
+                _goal: &str,
+                _perception: &PerceptionSnapshot,
+                history: &[String],
+                _steer: Option<&str>,
+            ) -> Result<PolicyDecision> {
+                if history
+                    .iter()
+                    .any(|entry| entry.contains("policy error (retrying"))
+                {
+                    *self.saw_retry_hint.lock().unwrap() = true;
+                }
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call < 2 {
+                    return Err(crate::types::ComputerError::Policy(format!(
+                        "transient error {call}"
+                    )));
+                }
+                Ok(PolicyDecision::Done {
+                    summary: "recovered".into(),
+                })
+            }
+        }
+
+        let runtime: Arc<dyn DesktopRuntime> = Arc::new(CounterFrameRuntime {
+            captures: AtomicUsize::new(0),
+        });
+        let policy = Arc::new(FlakyPolicy {
+            calls: AtomicUsize::new(0),
+            saw_retry_hint: Mutex::new(false),
+        });
+        let config = SessionConfig::new("retry goal")
+            .with_max_steps(10)
+            .with_frame_interval_ms(1)
+            .with_max_consecutive_policy_errors(3);
+        let session = ComputerUseSession::with_goal(
+            SessionId("sess-retry".into()),
+            "retry goal",
+            runtime,
+            Arc::new(crate::perception::PassthroughPerceptionBackend::default()),
+            policy.clone(),
+            SessionCoordinator::new(),
+            KillSwitch::new(),
+        )
+        .with_config(config);
+        let snapshot = session.run().await;
+
+        assert_eq!(snapshot.state, SessionState::Completed);
+        assert_eq!(snapshot.detail.as_deref(), Some("recovered"));
+        assert_eq!(policy.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(snapshot.metrics.policy_calls, 3);
+        assert!(
+            *policy.saw_retry_hint.lock().unwrap(),
+            "retry hint reached the policy history"
         );
     }
 }

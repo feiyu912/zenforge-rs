@@ -68,9 +68,13 @@ fn build_chat_body(
     if stream {
         body["stream"] = json!(true);
     }
-    if is_opencode_endpoint(url) && !thinking {
-        body["thinking"] = json!({ "type": "disabled" });
-        body["reasoning_effort"] = json!("none");
+    if is_opencode_endpoint(url) {
+        if thinking {
+            body["reasoning_effort"] = json!("low");
+        } else {
+            body["thinking"] = json!({ "type": "disabled" });
+            body["reasoning_effort"] = json!("none");
+        }
     }
     body
 }
@@ -492,19 +496,24 @@ mod tests {
         );
         assert!(opencode_body.get("stream").is_none());
 
-        // Smart Thinking (thinking = true) omits the disable fields so the
-        // model reasons normally.
+        // Smart Thinking (thinking = true) caps reasoning effort at "low" so it
+        // stays focused and fast, and omits the disable field.
         let thinking_body = build_chat_body(
             opencode_url,
             "deepseek-v4.1-flash",
-            2048,
+            4096,
             "sys",
             vec![json!({ "type": "text", "text": "hi" })],
             false,
             true,
         );
         assert!(thinking_body.get("thinking").is_none());
-        assert!(thinking_body.get("reasoning_effort").is_none());
+        assert_eq!(
+            thinking_body
+                .get("reasoning_effort")
+                .and_then(Value::as_str),
+            Some("low")
+        );
 
         let generic_url = "https://api.example.com/v1/chat/completions";
         let generic_body = build_chat_body(

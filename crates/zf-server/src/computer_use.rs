@@ -801,12 +801,17 @@ fn build_vlm_session(
     max_duration_ms: u64,
     thinking: bool,
 ) -> ComputerUseSession {
-    let timeout_ms = vla.config().max_vla_rtt_ms.max(15_000);
+    // Thinking mode burns reasoning tokens before emitting content, so give it
+    // a longer timeout and a larger completion budget than fast mode.
+    let timeout_ms = vla
+        .config()
+        .max_vla_rtt_ms
+        .max(if thinking { 45_000 } else { 15_000 });
     let perception: Arc<dyn zf_computer_use::PerceptionBackend> =
         Arc::new(PassthroughPerceptionBackend::new("single-pass"));
     let mut policy = HttpVlmPolicyBackend::new("http-vlm-policy", endpoint, model, timeout_ms)
         .with_thinking(thinking)
-        .with_max_tokens(if thinking { 2048 } else { 320 });
+        .with_max_tokens(if thinking { 4096 } else { 320 });
     if let Some(key) = api_key {
         policy = policy.with_api_key(key);
     }
@@ -824,7 +829,8 @@ fn build_vlm_session(
             .with_max_steps(max_steps)
             .with_max_duration_ms(max_duration_ms)
             .with_frame_interval_ms(40)
-            .with_pause_on_user_mouse(true),
+            .with_pause_on_user_mouse(true)
+            .with_max_consecutive_policy_errors(3),
     )
 }
 
