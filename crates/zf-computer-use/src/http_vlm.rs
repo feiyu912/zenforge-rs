@@ -19,13 +19,59 @@ pub(crate) fn chat_completions_url(endpoint: &str) -> String {
     }
 }
 
-/// Builds a bounded HTTP client for one VLM backend.
-pub(crate) fn build_client(timeout_ms: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+/// Returns `true` when `url` targets the OpenCode gateway, which requires an
+/// `x-opencode-session` header and benefits from explicit thinking opt-out.
+pub(crate) fn is_opencode_endpoint(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("opencode.ai")
+}
+
+/// `x-opencode-session` header value shared by every request from one client.
+fn opencode_session_value() -> String {
+    format!("ses_{}", uuid::Uuid::now_v7().simple())
+}
+
+/// Builds a bounded HTTP client for one VLM backend, pinning a stable OpenCode
+/// session per client so concurrent frames keep KV-cache routing affinity.
+pub(crate) fn build_client_for_endpoint(timeout_ms: u64, endpoint: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .user_agent("zenforge/0.1")
-        .timeout(Duration::from_millis(timeout_ms.max(1)))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .timeout(Duration::from_millis(timeout_ms.max(1)));
+    if is_opencode_endpoint(endpoint) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&opencode_session_value()) {
+            headers.insert("x-opencode-session", value);
+        }
+        builder = builder.default_headers(headers);
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Builds the request body for one chat-completions call.
+fn build_chat_body(
+    url: &str,
+    model: &str,
+    max_tokens: u32,
+    system: &str,
+    user_content: Vec<Value>,
+    stream: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user_content }
+        ]
+    });
+    if stream {
+        body["stream"] = json!(true);
+    }
+    if is_opencode_endpoint(url) {
+        body["thinking"] = json!({ "type": "disabled" });
+        body["reasoning_effort"] = json!("none");
+    }
+    body
 }
 
 /// Returns the `data:` URL media type for a raw image payload, sniffing JPEG
@@ -69,19 +115,14 @@ pub(crate) async fn post_chat(
             "image_url": { "url": image_data_url(png) }
         }));
     }
-    let body = json!({
-        "model": model,
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user_content }
-        ]
-    });
     let url = chat_completions_url(endpoint);
+    let body = build_chat_body(&url, model, max_tokens, system, user_content, false);
     let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
+    }
+    if is_opencode_endpoint(&url) {
+        request = request.header("x-opencode-session", opencode_session_value());
     }
     let response = request
         .send()
@@ -153,20 +194,14 @@ where
             "image_url": { "url": image_data_url(png) }
         }));
     }
-    let body = json!({
-        "model": model,
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user_content }
-        ]
-    });
     let url = chat_completions_url(endpoint);
+    let body = build_chat_body(&url, model, max_tokens, system, user_content, true);
     let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
+    }
+    if is_opencode_endpoint(&url) {
+        request = request.header("x-opencode-session", opencode_session_value());
     }
     let mut response = request
         .send()
@@ -399,5 +434,52 @@ mod tests {
         // Non-JPEG payloads (including short ones) fall back to PNG.
         assert!(image_data_url(&[0x89, b'P']).starts_with("data:image/png;base64,"));
         assert!(image_data_url(&[]).starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn opencode_endpoint_disables_thinking() {
+        assert!(is_opencode_endpoint(
+            "https://opencode.ai/zen/go/v1/chat/completions"
+        ));
+        assert!(is_opencode_endpoint(
+            "https://OpenCode.AI/zen/go/v1/chat/completions"
+        ));
+        assert!(!is_opencode_endpoint(
+            "https://api.example.com/v1/chat/completions"
+        ));
+
+        let opencode_url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let opencode_body = build_chat_body(
+            opencode_url,
+            "deepseek-v4.1-flash",
+            512,
+            "sys",
+            vec![json!({ "type": "text", "text": "hi" })],
+            false,
+        );
+        assert_eq!(
+            opencode_body.get("thinking"),
+            Some(&json!({ "type": "disabled" }))
+        );
+        assert_eq!(
+            opencode_body
+                .get("reasoning_effort")
+                .and_then(Value::as_str),
+            Some("none")
+        );
+        assert!(opencode_body.get("stream").is_none());
+
+        let generic_url = "https://api.example.com/v1/chat/completions";
+        let generic_body = build_chat_body(
+            generic_url,
+            "generic-model",
+            512,
+            "sys",
+            vec![json!({ "type": "text", "text": "hi" })],
+            true,
+        );
+        assert!(generic_body.get("thinking").is_none());
+        assert!(generic_body.get("reasoning_effort").is_none());
+        assert_eq!(generic_body.get("stream"), Some(&json!(true)));
     }
 }

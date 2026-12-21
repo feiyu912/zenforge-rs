@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::http_vlm::{VlmHttpConfig, build_client, extract_json_object, post_chat};
+use crate::http_vlm::{VlmHttpConfig, build_client_for_endpoint, extract_json_object, post_chat};
 use crate::types::{ComputerError, FrameObservation, Result};
 
 /// One UI element surfaced by a perception backend.
@@ -147,7 +147,7 @@ impl HttpVlmPerceptionBackend {
 
     /// Creates a backend from a shared HTTP VLM configuration.
     pub fn from_config(config: VlmHttpConfig) -> Self {
-        let client = build_client(config.timeout_ms);
+        let client = build_client_for_endpoint(config.timeout_ms, &config.endpoint);
         Self { config, client }
     }
 

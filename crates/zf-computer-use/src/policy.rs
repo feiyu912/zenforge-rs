@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::http_vlm::{
-    VlmHttpConfig, build_client, extract_json_object, post_chat, post_chat_stream,
+    VlmHttpConfig, build_client_for_endpoint, extract_json_object, post_chat, post_chat_stream,
 };
 use crate::perception::PerceptionSnapshot;
 use crate::runtime::now_ms;
@@ -116,7 +116,7 @@ impl HttpVlmPolicyBackend {
 
     /// Creates a policy backend from a shared HTTP VLM configuration.
     pub fn from_config(config: VlmHttpConfig) -> Self {
-        let client = build_client(config.timeout_ms);
+        let client = build_client_for_endpoint(config.timeout_ms, &config.endpoint);
         Self {
             config,
             client,
