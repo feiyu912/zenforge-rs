@@ -1,0 +1,509 @@
+//! Policy backend trait and the HTTP VLM policy implementation.
+//!
+//! The policy layer sits at the medium-speed loop: it receives the current
+//! perception snapshot, the goal, recent step history and an optional
+//! mid-session steering message, and returns a [`PolicyDecision`]. The HTTP
+//! backend asks an OpenAI-compatible vision/text endpoint for one strict JSON
+//! decision and maps it onto the unified [`ActionBatch`] protocol or a
+//! Dexter-1 VLA delegation.
+
+use std::time::Instant;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::http_vlm::{VlmHttpConfig, build_client, extract_json_object, post_chat};
+use crate::perception::PerceptionSnapshot;
+use crate::runtime::now_ms;
+use crate::types::{
+    ActionBatch, ComputerAction, ComputerError, FrameObservation, Result, TimedAction,
+};
+
+/// Default VLA cycles delegated when the policy omits `max_cycles`.
+pub const DEFAULT_VLA_DELEGATE_CYCLES: usize = 30;
+/// Default lifetime of a policy-issued batch before it is considered stale.
+pub const DEFAULT_DECISION_TTL_MS: u64 = 5000;
+
+/// High-level decision returned by a [`PolicyBackend`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDecision {
+    /// Execute a bounded batch of timed input actions.
+    ExecuteBatch(ActionBatch),
+    /// Hand fine-grained control to the Dexter-1 VLA loop.
+    DelegateVla {
+        instruction: String,
+        max_cycles: usize,
+    },
+    /// The goal is complete.
+    Done { summary: String },
+    /// The goal cannot be completed on the current screen.
+    Impossible { reason: String },
+}
+
+/// Pluggable policy backend (medium-speed loop, decision stage).
+#[async_trait]
+pub trait PolicyBackend: Send + Sync {
+    /// Human-readable backend name.
+    fn name(&self) -> &str;
+
+    /// Chooses the next decision for `goal` from `perception`, recent step
+    /// `history` and an optional mid-session `steer` message.
+    async fn decide(
+        &self,
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        history: &[String],
+        steer: Option<&str>,
+    ) -> Result<PolicyDecision>;
+
+    /// Variant of [`PolicyBackend::decide`] that also carries the raw frame
+    /// (so vision policy backends can send the screenshot). Defaults to
+    /// calling `decide` for backends that only need the perception snapshot.
+    async fn decide_with_frame(
+        &self,
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        frame: Option<&FrameObservation>,
+        history: &[String],
+        steer: Option<&str>,
+    ) -> Result<PolicyDecision> {
+        let _ = frame;
+        self.decide(goal, perception, history, steer).await
+    }
+}
+
+/// OpenAI-compatible vision/text policy backend.
+pub struct HttpVlmPolicyBackend {
+    config: VlmHttpConfig,
+    client: reqwest::Client,
+    decision_ttl_ms: u64,
+}
+
+impl HttpVlmPolicyBackend {
+    /// Creates an HTTP VLM policy backend.
+    pub fn new(
+        name: impl Into<String>,
+        endpoint: impl Into<String>,
+        model: impl Into<String>,
+        timeout_ms: u64,
+    ) -> Self {
+        Self::from_config(VlmHttpConfig::new(name, endpoint, model, timeout_ms))
+    }
+
+    /// Creates a policy backend from a shared HTTP VLM configuration.
+    pub fn from_config(config: VlmHttpConfig) -> Self {
+        let client = build_client(config.timeout_ms);
+        Self {
+            config,
+            client,
+            decision_ttl_ms: DEFAULT_DECISION_TTL_MS,
+        }
+    }
+
+    /// Attaches a bearer API key.
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.config.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Overrides how long a returned batch stays fresh before becoming stale.
+    pub fn with_decision_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.decision_ttl_ms = ttl_ms.max(1);
+        self
+    }
+
+    /// The configured endpoint URL.
+    pub fn endpoint(&self) -> &str {
+        &self.config.endpoint
+    }
+
+    /// The configured model name.
+    pub fn model(&self) -> &str {
+        &self.config.model
+    }
+}
+
+const POLICY_SYSTEM_PROMPT: &str = "You are the policy stage of a computer-use runtime. \
+Reply with exactly one JSON object and no prose. Choose one action using `action` (or `kind`): \
+{\"action\":\"click\",\"x\":0,\"y\":0}; \
+{\"action\":\"key\",\"key\":\"return\"} or {\"action\":\"key\",\"keys\":[\"cmd\",\"l\"]}; \
+{\"action\":\"key_chord\",\"keys\":[\"cmd\",\"shift\",\"t\"],\"hold_ms\":100}; \
+{\"action\":\"type\",\"text\":\"...\"}; \
+{\"action\":\"scroll\",\"dx\":0,\"dy\":-3}; \
+{\"action\":\"wait\",\"ms\":300}; \
+{\"action\":\"vla_delegate\",\"instruction\":\"...\",\"max_cycles\":20}; \
+{\"action\":\"done\",\"summary\":\"...\"}; \
+{\"action\":\"impossible\",\"reason\":\"...\"}. \
+Prefer a single deterministic action per turn and use vla_delegate for fine pointer/drag/game control.";
+
+#[async_trait]
+impl PolicyBackend for HttpVlmPolicyBackend {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    async fn decide(
+        &self,
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        history: &[String],
+        steer: Option<&str>,
+    ) -> Result<PolicyDecision> {
+        self.decide_with_frame(goal, perception, None, history, steer)
+            .await
+    }
+
+    async fn decide_with_frame(
+        &self,
+        goal: &str,
+        perception: &PerceptionSnapshot,
+        frame: Option<&FrameObservation>,
+        history: &[String],
+        steer: Option<&str>,
+    ) -> Result<PolicyDecision> {
+        let started = Instant::now();
+        let history_text = if history.is_empty() {
+            "(none)".to_string()
+        } else {
+            let start = history.len().saturating_sub(8);
+            history[start..]
+                .iter()
+                .map(|step| format!("- {step}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let steer_text = steer
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("\nOperator steer (highest priority): {text}"))
+            .unwrap_or_default();
+        let elements =
+            serde_json::to_string(&perception.elements).unwrap_or_else(|_| "[]".to_string());
+        let user_text = format!(
+            "Goal: {}\nFrame seq={} {}x{} changed={}\nPerception summary: {}\nElements: {}{}\nRecent steps:\n{}\nReturn the next JSON decision.",
+            goal.trim(),
+            perception.seq,
+            perception.width,
+            perception.height,
+            perception.frame_changed,
+            perception.summary,
+            elements,
+            steer_text,
+            history_text
+        );
+        let image = frame.map(|frame| frame.png_bytes.as_slice());
+        let content = post_chat(
+            &self.client,
+            &self.config.endpoint,
+            self.config.api_key.as_deref(),
+            &self.config.model,
+            POLICY_SYSTEM_PROMPT,
+            &user_text,
+            image,
+            self.config.max_tokens,
+        )
+        .await
+        .map_err(|error| {
+            ComputerError::Policy(format!("{}: {error}", started.elapsed().as_millis()))
+        })?;
+
+        let decision = parse_policy_content(&content, now_ms() + self.decision_ttl_ms)?;
+        Ok(decision)
+    }
+}
+
+/// Parses model text into a [`PolicyDecision`].
+pub fn parse_policy_content(content: &str, default_deadline_ms: u64) -> Result<PolicyDecision> {
+    let json_text = extract_json_object(content).ok_or_else(|| {
+        ComputerError::Policy(format!(
+            "policy response did not contain a JSON object: {}",
+            content.trim()
+        ))
+    })?;
+    let value: Value = serde_json::from_str(json_text)
+        .map_err(|error| ComputerError::Policy(format!("invalid policy JSON: {error}")))?;
+    parse_policy_decision(&value, default_deadline_ms)
+}
+
+/// Maps one declarative policy JSON object onto [`PolicyDecision`].
+pub fn parse_policy_decision(value: &Value, default_deadline_ms: u64) -> Result<PolicyDecision> {
+    if let Ok(decision) = serde_json::from_value::<PolicyDecision>(value.clone()) {
+        return Ok(decision);
+    }
+    let action = value
+        .get("action")
+        .or_else(|| value.get("kind"))
+        .or_else(|| value.get("type"))
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_ascii_lowercase())
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            ComputerError::Policy("policy JSON is missing string field `action`".into())
+        })?;
+
+    let deadline_ms = value
+        .get("deadline_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(default_deadline_ms);
+
+    let batch = |action: ComputerAction| -> PolicyDecision {
+        PolicyDecision::ExecuteBatch(ActionBatch {
+            steps: vec![TimedAction {
+                action,
+                delay_ms: value_u64(value, "delay_ms").unwrap_or(0),
+            }],
+            deadline_ms,
+        })
+    };
+
+    match action.as_str() {
+        "click" => Ok(batch(ComputerAction::Click {
+            x: required_i32(value, "x")?,
+            y: required_i32(value, "y")?,
+        })),
+        "double_click" => Ok(batch(ComputerAction::DoubleClick {
+            x: required_i32(value, "x")?,
+            y: required_i32(value, "y")?,
+        })),
+        "right_click" => Ok(batch(ComputerAction::RightClick {
+            x: required_i32(value, "x")?,
+            y: required_i32(value, "y")?,
+        })),
+        "move" => Ok(batch(ComputerAction::Move {
+            x: required_i32(value, "x")?,
+            y: required_i32(value, "y")?,
+        })),
+        "key" => {
+            let keys = key_list(value)?;
+            Ok(batch(ComputerAction::KeyCombo { keys }))
+        }
+        "key_down" => Ok(batch(ComputerAction::KeyDown {
+            key: required_string(value, "key")?,
+        })),
+        "key_up" => Ok(batch(ComputerAction::KeyUp {
+            key: required_string(value, "key")?,
+        })),
+        "key_chord" => {
+            let keys = key_list(value)?;
+            let hold_ms = value_u64(value, "hold_ms").unwrap_or(0);
+            Ok(batch(ComputerAction::KeyChord { keys, hold_ms }))
+        }
+        "type" | "type_text" => Ok(batch(ComputerAction::TypeText {
+            text: required_string(value, "text")?,
+        })),
+        "scroll" => {
+            let dx = value_i32(value, "dx").unwrap_or(0);
+            let dy = value_i32(value, "dy").unwrap_or(0);
+            if dx == 0 && dy == 0 {
+                return Err(ComputerError::Policy(
+                    "`scroll` policy action requires non-zero `dx` or `dy`".into(),
+                ));
+            }
+            Ok(batch(ComputerAction::Scroll { dx, dy }))
+        }
+        "wait" => Ok(batch(ComputerAction::Wait {
+            ms: value_u64(value, "ms").unwrap_or(0),
+        })),
+        "vla_delegate" | "delegate_vla" => {
+            let instruction = required_string(value, "instruction")?;
+            let max_cycles = value_u64(value, "max_cycles")
+                .map(|cycles| cycles as usize)
+                .filter(|cycles| *cycles > 0)
+                .unwrap_or(DEFAULT_VLA_DELEGATE_CYCLES);
+            Ok(PolicyDecision::DelegateVla {
+                instruction,
+                max_cycles,
+            })
+        }
+        "done" => Ok(PolicyDecision::Done {
+            summary: optional_string(value, "summary").unwrap_or_default(),
+        }),
+        "impossible" => Ok(PolicyDecision::Impossible {
+            reason: optional_string(value, "reason").unwrap_or_default(),
+        }),
+        other => Err(ComputerError::Policy(format!(
+            "unsupported policy action `{other}`"
+        ))),
+    }
+}
+
+fn required_string(value: &Value, field: &str) -> Result<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ComputerError::Policy(format!("policy action requires non-empty string `{field}`"))
+        })
+}
+
+fn optional_string(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn key_list(value: &Value) -> Result<Vec<String>> {
+    if let Some(keys) = value.get("keys").and_then(Value::as_array) {
+        let keys: Vec<String> = keys
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !keys.is_empty() {
+            return Ok(keys);
+        }
+    }
+    if let Some(key) = value
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return Ok(vec![key.to_string()]);
+    }
+    Err(ComputerError::Policy(
+        "policy key action requires `key` or `keys`".into(),
+    ))
+}
+
+fn required_i32(value: &Value, field: &str) -> Result<i32> {
+    value_i32(value, field)
+        .ok_or_else(|| ComputerError::Policy(format!("policy action requires integer `{field}`")))
+}
+
+fn value_i32(value: &Value, field: &str) -> Option<i32> {
+    value
+        .get(field)
+        .and_then(Value::as_i64)
+        .and_then(|number| i32::try_from(number).ok())
+}
+
+fn value_u64(value: &Value, field: &str) -> Option<u64> {
+    value.get(field).and_then(Value::as_u64)
+}
+
+/// Convenience shared handle for a policy backend.
+pub type SharedPolicyBackend = std::sync::Arc<dyn PolicyBackend>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_click_key_chord_type_scroll_wait_and_control_decisions() {
+        let deadline = 1_000_000;
+        let click = parse_policy_decision(
+            &json!({"action":"click","x":10,"y":20,"delay_ms":50}),
+            deadline,
+        )
+        .unwrap();
+        match click {
+            PolicyDecision::ExecuteBatch(batch) => {
+                assert_eq!(batch.deadline_ms, deadline);
+                assert_eq!(batch.steps.len(), 1);
+                assert_eq!(batch.steps[0].delay_ms, 50);
+                assert_eq!(
+                    batch.steps[0].action,
+                    ComputerAction::Click { x: 10, y: 20 }
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let chord = parse_policy_decision(
+            &json!({"kind":"key_chord","keys":["cmd","shift","t"],"hold_ms":120}),
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            chord,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::KeyChord {
+                    keys: vec!["cmd".into(), "shift".into(), "t".into()],
+                    hold_ms: 120,
+                }
+        ));
+
+        let key = parse_policy_decision(&json!({"action":"key","key":"return"}), deadline).unwrap();
+        assert!(matches!(
+            key,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::KeyCombo { keys: vec!["return".into()] }
+        ));
+
+        let typed =
+            parse_policy_decision(&json!({"action":"type","text":"hello"}), deadline).unwrap();
+        assert!(matches!(
+            typed,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::TypeText { text: "hello".into() }
+        ));
+
+        let scroll = parse_policy_decision(&json!({"action":"scroll","dy":-3}), deadline).unwrap();
+        assert!(matches!(
+            scroll,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::Scroll { dx: 0, dy: -3 }
+        ));
+
+        let wait = parse_policy_decision(&json!({"action":"wait","ms":250}), deadline).unwrap();
+        assert!(matches!(
+            wait,
+            PolicyDecision::ExecuteBatch(ActionBatch { ref steps, .. })
+                if steps[0].action == ComputerAction::Wait { ms: 250 }
+        ));
+
+        let vla = parse_policy_decision(
+            &json!({"action":"vla_delegate","instruction":"drag slider","max_cycles":12}),
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(
+            vla,
+            PolicyDecision::DelegateVla {
+                instruction: "drag slider".into(),
+                max_cycles: 12
+            }
+        );
+
+        let done =
+            parse_policy_decision(&json!({"action":"done","summary":"all set"}), deadline).unwrap();
+        assert_eq!(
+            done,
+            PolicyDecision::Done {
+                summary: "all set".into()
+            }
+        );
+
+        let impossible =
+            parse_policy_decision(&json!({"action":"impossible","reason":"blocked"}), deadline)
+                .unwrap();
+        assert_eq!(
+            impossible,
+            PolicyDecision::Impossible {
+                reason: "blocked".into()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_and_malformed_policy_actions() {
+        assert!(parse_policy_decision(&json!({"x":1}), 0).is_err());
+        assert!(parse_policy_decision(&json!({"action":"bogus"}), 0).is_err());
+        assert!(parse_policy_decision(&json!({"action":"click","x":1}), 0).is_err());
+        assert!(parse_policy_decision(&json!({"action":"scroll","dx":0,"dy":0}), 0).is_err());
+        assert!(parse_policy_content("no json at all", 0).is_err());
+        assert!(parse_policy_content("```json\n{\"action\":\"done\"}\n```", 0).is_ok());
+    }
+}

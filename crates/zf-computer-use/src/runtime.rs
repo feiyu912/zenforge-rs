@@ -30,6 +30,13 @@ pub trait DesktopRuntime: Send + Sync {
     /// error/abort so a drag never hangs).
     async fn release_all_buttons(&self) -> Result<()>;
 
+    /// Releases every held mouse button and held key (used on abort/kill/drop).
+    /// Defaults to [`DesktopRuntime::release_all_buttons`] for runtimes that
+    /// do not track held keys.
+    async fn release_all_inputs(&self) -> Result<()> {
+        self.release_all_buttons().await
+    }
+
     /// Reports the current OS permission state for capture and input.
     async fn permissions(&self) -> PermissionStatus;
 
@@ -252,6 +259,9 @@ pub struct MacOsRuntime {
     /// Tracks whether a button was pressed so `release_all_buttons` can no-op
     /// cheaply when nothing is held.
     button_down: Mutex<bool>,
+    /// Keys currently held down through [`ComputerAction::KeyDown`] or an
+    /// in-progress [`ComputerAction::KeyChord`].
+    held_keys: Mutex<Vec<String>>,
 }
 
 impl MacOsRuntime {
@@ -259,7 +269,25 @@ impl MacOsRuntime {
     pub fn new() -> Self {
         Self {
             button_down: Mutex::new(false),
+            held_keys: Mutex::new(Vec::new()),
         }
+    }
+
+    fn remember_key(&self, key: &str) {
+        let mut keys = self
+            .held_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !keys.iter().any(|existing| existing == key) {
+            keys.push(key.to_string());
+        }
+    }
+
+    fn forget_key(&self, key: &str) {
+        self.held_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|existing| existing != key);
     }
 
     /// Runs one blocking CoreGraphics mouse/scroll operation on the blocking
@@ -460,6 +488,32 @@ impl DesktopRuntime for MacOsRuntime {
                     }
                 }
             }
+            ComputerAction::KeyDown { key } => {
+                let key = validate_key(key)?;
+                let press_key = key.clone();
+                Self::run_mouse_blocking(move || cg_mouse::key_down(&press_key)).await?;
+                self.remember_key(&key);
+            }
+            ComputerAction::KeyUp { key } => {
+                let key = validate_key(key)?;
+                let release_key = key.clone();
+                Self::run_mouse_blocking(move || cg_mouse::key_up(&release_key)).await?;
+                self.forget_key(&key);
+            }
+            ComputerAction::KeyChord { keys, hold_ms } => {
+                let keys = normalize_chord_keys(keys)?;
+                for key in &keys {
+                    let press = key.clone();
+                    Self::run_mouse_blocking(move || cg_mouse::key_down(&press)).await?;
+                    self.remember_key(key);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(*hold_ms)).await;
+                for key in keys.iter().rev() {
+                    let release = key.clone();
+                    let _ = Self::run_mouse_blocking(move || cg_mouse::key_up(&release)).await;
+                    self.forget_key(key);
+                }
+            }
             ComputerAction::OpenUrl { url } => {
                 validate_open_url(url)?;
                 #[cfg(target_os = "macos")]
@@ -501,6 +555,21 @@ impl DesktopRuntime for MacOsRuntime {
             return Ok(());
         }
         *down = false;
+        Ok(())
+    }
+
+    async fn release_all_inputs(&self) -> Result<()> {
+        self.release_all_buttons().await?;
+        let keys: Vec<String> = {
+            let mut held = self
+                .held_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *held)
+        };
+        for key in keys.into_iter().rev() {
+            let _ = Self::run_mouse_blocking(move || cg_mouse::key_up(&key)).await;
+        }
         Ok(())
     }
 
@@ -630,6 +699,46 @@ fn named_key_code(key: &str) -> Option<i32> {
         .iter()
         .find(|(name, _)| *name == key.to_ascii_lowercase())
         .map(|(_, code)| *code)
+}
+
+/// Validates and trims a single key name for [`ComputerAction::KeyDown`] /
+/// [`ComputerAction::KeyUp`].
+fn validate_key(key: &str) -> Result<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(ComputerError::InvalidInput(
+            "key action requires a non-empty `key`".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Expands `+`-delimited chord entries (e.g. `["cmd+l"]`) into individual key
+/// names and rejects an empty chord.
+fn normalize_chord_keys(keys: &[String]) -> Result<Vec<String>> {
+    let mut expanded = Vec::new();
+    for key in keys {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 1 && trimmed.contains('+') {
+            for part in trimmed.split('+') {
+                let part = part.trim();
+                if !part.is_empty() {
+                    expanded.push(part.to_string());
+                }
+            }
+        } else {
+            expanded.push(trimmed.to_string());
+        }
+    }
+    if expanded.is_empty() {
+        return Err(ComputerError::InvalidInput(
+            "`key_chord` requires at least one key".into(),
+        ));
+    }
+    Ok(expanded)
 }
 
 /// Parsed shape of a [`ComputerAction::KeyCombo`] AppleScript statement.
@@ -793,6 +902,12 @@ mod cg_mouse {
         fn CGEventPost(tap: u32, event: CGEventRef);
         fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+        fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        fn CGEventKeyboardSetUnicodeString(event: CGEventRef, length: usize, string: *const u16);
         fn CGMainDisplayID() -> u32;
         fn CGDisplayPixelsWide(display: u32) -> usize;
         fn CGDisplayPixelsHigh(display: u32) -> usize;
@@ -992,6 +1107,51 @@ mod cg_mouse {
         )
     }
 
+    fn modifier_key_code(key: &str) -> Option<u16> {
+        match key.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "super" | "meta" => Some(55),
+            "shift" => Some(56),
+            "alt" | "opt" | "option" => Some(58),
+            "ctrl" | "control" => Some(59),
+            _ => None,
+        }
+    }
+
+    fn key_code_for(key: &str) -> Option<u16> {
+        modifier_key_code(key).or_else(|| super::named_key_code(key).map(|code| code as u16))
+    }
+
+    pub(super) fn key_down(key: &str) -> Result<()> {
+        post_key(key, true)
+    }
+
+    pub(super) fn key_up(key: &str) -> Result<()> {
+        post_key(key, false)
+    }
+
+    fn post_key(key: &str, down: bool) -> Result<()> {
+        unsafe {
+            let event = if let Some(code) = key_code_for(key) {
+                CGEventCreateKeyboardEvent(hid_source(), code, down)
+            } else if key.chars().count() == 1 {
+                let units: Vec<u16> = key.encode_utf16().collect();
+                let event = CGEventCreateKeyboardEvent(hid_source(), 0, down);
+                if !event.is_null() {
+                    CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
+                }
+                event
+            } else {
+                return Err(runtime_err(format!("unsupported key `{key}`")));
+            };
+            if event.is_null() {
+                return Err(runtime_err("CGEventCreateKeyboardEvent returned null"));
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, event);
+            CFRelease(event as *const c_void);
+        }
+        Ok(())
+    }
+
     pub(super) fn scroll(dx: i32, dy: i32) -> Result<()> {
         if dx == 0 && dy == 0 {
             return Err(ComputerError::InvalidInput(
@@ -1065,6 +1225,14 @@ mod cg_mouse {
     pub(super) fn scroll(_dx: i32, _dy: i32) -> Result<()> {
         unsupported()
     }
+
+    pub(super) fn key_down(_key: &str) -> Result<()> {
+        unsupported()
+    }
+
+    pub(super) fn key_up(_key: &str) -> Result<()> {
+        unsupported()
+    }
 }
 
 /// Parses PNG width/height from the IHDR chunk (bytes 16..24 after the
@@ -1083,6 +1251,14 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 // Fake runtime
 // ---------------------------------------------------------------------------
 
+/// Deterministic fake PNG payload that differs per `screen_version` so
+/// `fast_frame_hash` sees a change after every simulated input action.
+fn fake_screen_png(screen_version: u32) -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G'];
+    bytes.extend_from_slice(&screen_version.to_le_bytes());
+    bytes
+}
+
 /// Deterministic in-memory runtime for unit and router tests on any OS.
 ///
 /// Records every executed action so tests can assert on what reached the
@@ -1090,7 +1266,11 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 pub struct FakeDesktopRuntime {
     actions: Mutex<Vec<ComputerAction>>,
     releases: Mutex<usize>,
+    held_keys: Mutex<Vec<String>>,
     cursor: Mutex<(i32, i32)>,
+    /// Simulated screen version; bumped by every executed action so the next
+    /// observation carries different pixels (change detection sees a change).
+    screen_version: Mutex<u32>,
     frame_seq: Mutex<u64>,
     fail_observe: Mutex<Option<String>>,
     ax_elements: Mutex<Vec<AxElement>>,
@@ -1103,12 +1283,22 @@ impl FakeDesktopRuntime {
         Self {
             actions: Mutex::new(Vec::new()),
             releases: Mutex::new(0),
+            held_keys: Mutex::new(Vec::new()),
             cursor: Mutex::new((0, 0)),
+            screen_version: Mutex::new(0),
             frame_seq: Mutex::new(0),
             fail_observe: Mutex::new(None),
             ax_elements: Mutex::new(Vec::new()),
             background_actions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Keys currently held down in the simulated runtime.
+    pub fn held_keys(&self) -> Vec<String> {
+        self.held_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Seeds the AX elements returned by [`DesktopRuntime::ax_tree`].
@@ -1187,12 +1377,16 @@ impl DesktopRuntime for FakeDesktopRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = seq;
         let timestamp_ms = now_ms();
+        let screen_version = *self
+            .screen_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         Ok(FrameObservation {
             seq,
             timestamp_ms,
             width: 1280,
             height: 720,
-            png_bytes: vec![0x89, b'P', b'N', b'G'],
+            png_bytes: fake_screen_png(screen_version),
             cursor: CursorSample {
                 x,
                 y,
@@ -1205,10 +1399,39 @@ impl DesktopRuntime for FakeDesktopRuntime {
 
     async fn execute(&self, action: &ComputerAction) -> Result<ActionReceipt> {
         let started = Instant::now();
+        if let ComputerAction::KeyDown { key } = action {
+            let key = validate_key(key)?;
+            let mut held = self
+                .held_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !held.iter().any(|existing| existing == &key) {
+                held.push(key);
+            }
+        }
+        if let ComputerAction::KeyUp { key } = action {
+            let key = validate_key(key)?;
+            self.held_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|existing| existing != &key);
+        }
+        if let ComputerAction::KeyChord { keys, .. } = action {
+            normalize_chord_keys(keys)?;
+        }
         self.actions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(action.clone());
+        // Simulate the screen reacting to input so change detection observes a
+        // fresh frame on the next capture.
+        {
+            let mut version = self
+                .screen_version
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *version = version.wrapping_add(1);
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(ActionReceipt {
             session_id: SessionId("fake".into()),
@@ -1221,6 +1444,15 @@ impl DesktopRuntime for FakeDesktopRuntime {
 
     async fn release_all_buttons(&self) -> Result<()> {
         *self.releases.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Ok(())
+    }
+
+    async fn release_all_inputs(&self) -> Result<()> {
+        *self.releases.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.held_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         Ok(())
     }
 

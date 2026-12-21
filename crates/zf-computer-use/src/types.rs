@@ -112,12 +112,53 @@ pub enum ComputerAction {
     TypeText { text: String },
     /// Press a key combination / accelerator, e.g. `["cmd", "c"]`.
     KeyCombo { keys: Vec<String> },
+    /// Hold a single key down until a matching [`ComputerAction::KeyUp`].
+    KeyDown { key: String },
+    /// Release a single key previously pressed with [`ComputerAction::KeyDown`].
+    KeyUp { key: String },
+    /// Press and hold a key chord for `hold_ms`, then release it.
+    KeyChord { keys: Vec<String>, hold_ms: u64 },
     /// Open an `http://` or `https://` URL in the default browser.
     OpenUrl { url: String },
     /// Launch an application or bring it to the front.
     OpenApp { app: String },
     /// Sleep for `ms` milliseconds (useful as an explicit pacing beat).
     Wait { ms: u64 },
+}
+
+/// One action inside an [`ActionBatch`] with an optional pre-action delay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedAction {
+    pub action: ComputerAction,
+    /// Delay applied before executing `action`, in milliseconds.
+    #[serde(default)]
+    pub delay_ms: u64,
+}
+
+/// A deadline-bearing batch of timed multi-input actions.
+///
+/// The session controller rejects a batch whose `deadline_ms` has already
+/// passed (`stale_dropped`) so stale policy output never drives input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionBatch {
+    pub steps: Vec<TimedAction>,
+    /// Wall-clock deadline (milliseconds since the Unix epoch) after which the
+    /// batch is stale and must be dropped.
+    #[serde(default)]
+    pub deadline_ms: u64,
+}
+
+/// Outcome of executing one [`ActionBatch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ActionFeedback {
+    /// Number of steps executed before completion/abort.
+    pub executed: usize,
+    /// Wall-clock duration of batch execution, in milliseconds.
+    pub elapsed_ms: u64,
+    /// Whether the batch was dropped as stale without executing anything.
+    pub stale_dropped: bool,
+    /// Error detail when execution stopped early.
+    pub error: Option<String>,
 }
 
 /// One interactive element of a macOS app's Accessibility (AX) UI tree.
@@ -420,6 +461,10 @@ pub enum ComputerError {
     Runtime(String),
     #[error("VLA inference error: {0}")]
     Vla(String),
+    #[error("perception backend error: {0}")]
+    Perception(String),
+    #[error("policy backend error: {0}")]
+    Policy(String),
     #[error("stale action chunk: {0}")]
     StaleChunk(String),
     #[error("remote VLA requires explicit screenshot consent")]
@@ -439,6 +484,8 @@ impl ComputerError {
             ComputerError::Cancelled => "cancelled",
             ComputerError::Runtime(_) => "runtime_error",
             ComputerError::Vla(_) => "vla_error",
+            ComputerError::Perception(_) => "perception_error",
+            ComputerError::Policy(_) => "policy_error",
             ComputerError::StaleChunk(_) => "stale_chunk",
             ComputerError::ConsentRequired => "consent_required",
             ComputerError::ConfirmationRequired { .. } => "confirmation_required",
@@ -486,7 +533,8 @@ fn first_sensitive_marker(haystack: &str) -> Option<&'static str> {
 fn computer_action_signature(action: &ComputerAction) -> String {
     match action {
         ComputerAction::TypeText { text } => text.clone(),
-        ComputerAction::KeyCombo { keys } => keys.join("+"),
+        ComputerAction::KeyCombo { keys } | ComputerAction::KeyChord { keys, .. } => keys.join("+"),
+        ComputerAction::KeyDown { key } | ComputerAction::KeyUp { key } => key.clone(),
         ComputerAction::OpenUrl { url } => url.clone(),
         ComputerAction::OpenApp { app } => app.clone(),
         ComputerAction::Move { .. }
