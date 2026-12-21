@@ -221,7 +221,8 @@ start the next action; in keyboard/arcade games like 2048, output a burst of 4 t
 moves per look (e.g. {\"action\":\"key\",\"key\":\"down\"} then {\"action\":\"key\",\"key\":\"left\"} \
 ...) so gameplay is fast and fluid, then re-observe the updated board. \
 Use a single line only for uncertain clicks or navigation, `done`, and `impossible`. Only use \
-vla_delegate for continuous visual pointer tracking or dragging.";
+vla_delegate for continuous visual pointer tracking or dragging. \
+Before calling open_url or open_app, check the screenshot first: if the target website or app is already visible on screen, NEVER call open_url or open_app again — interact with it directly.";
 
 #[async_trait]
 impl PolicyBackend for HttpVlmPolicyBackend {

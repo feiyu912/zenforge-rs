@@ -904,8 +904,8 @@ pub async fn session_start(
         )
             .into_response();
     };
-    let max_steps = body.max_steps.unwrap_or(60);
-    let max_duration_ms = body.max_duration_s.unwrap_or(240).saturating_mul(1000);
+    let max_steps = body.max_steps.unwrap_or(10_000);
+    let max_duration_ms = body.max_duration_s.unwrap_or(0).saturating_mul(1000);
     let session = build_vlm_session(
         vla.as_ref(),
         &goal,
@@ -1828,12 +1828,12 @@ impl Tool for DesktopSessionTaskTool {
                 },
                 "max_steps": {
                     "type": "integer",
-                    "description": "Maximum observe/decide/act cycles (defaults to 20)",
+                    "description": "Maximum observe/decide/act cycles (defaults to 10000)",
                     "minimum": 0
                 },
                 "max_duration_s": {
                     "type": "integer",
-                    "description": "Maximum wall-clock run time in seconds (defaults to 120)",
+                    "description": "Maximum wall-clock run time in seconds (defaults to 0 = unlimited)",
                     "minimum": 0
                 },
                 "confirmed": {
@@ -1876,9 +1876,9 @@ impl Tool for DesktopSessionTaskTool {
                  retry with `\"confirmed\": true`"
             )));
         }
-        let max_steps = optional_int(&args, "max_steps")?.unwrap_or(20);
+        let max_steps = optional_int(&args, "max_steps")?.unwrap_or(10_000);
         let max_steps = usize::try_from(max_steps.max(0)).unwrap_or(usize::MAX);
-        let max_duration_s = optional_int(&args, "max_duration_s")?.unwrap_or(120);
+        let max_duration_s = optional_int(&args, "max_duration_s")?.unwrap_or(0);
         let max_duration_s = u64::try_from(max_duration_s.max(0)).unwrap_or(u64::MAX);
 
         if self.runtime.config().dry_run {

@@ -11,7 +11,7 @@
 //! * [`CursorHistory`] is a fixed-capacity 60-sample ring (2 seconds at 30 Hz),
 //!   matching the Dexter-1 temporal pointer input.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -292,9 +292,9 @@ impl CursorHistory {
 // ---------------------------------------------------------------------------
 
 /// Default number of policy/perception cycles before the session gives up.
-pub const DEFAULT_MAX_SESSION_STEPS: usize = 30;
-/// Default wall-clock budget for one session, in milliseconds.
-pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 120_000;
+pub const DEFAULT_MAX_SESSION_STEPS: usize = 10_000;
+/// Default wall-clock budget for one session, in milliseconds (`0` = no timeout).
+pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 0;
 /// Default pause between capture cycles, in milliseconds.
 pub const DEFAULT_FRAME_INTERVAL_MS: u64 = 120;
 /// Default budget for consecutive stale (unchanged) frames that are skipped
@@ -730,6 +730,7 @@ impl ComputerUseSession {
         let mut stop_rx = self.control.stop_signal();
         let stream = ScreenCaptureStream::new(Arc::clone(&self.runtime));
         let mut history: Vec<String> = Vec::new();
+        let mut opened_urls: HashSet<String> = HashSet::new();
 
         let mut ran_steps = 0usize;
         let mut stale_since: Option<Instant> = None;
@@ -929,6 +930,7 @@ impl ComputerUseSession {
                                 &mut stop_rx,
                                 &mut history,
                                 &mut batch_expected_cursor,
+                                &mut opened_urls,
                             )
                             .await;
                         if let Some(control_error) = feedback.control_error {
@@ -1116,6 +1118,7 @@ impl ComputerUseSession {
         stop_rx: &mut watch::Receiver<bool>,
         history: &mut Vec<String>,
         expected_cursor: &mut Option<(i32, i32)>,
+        opened_urls: &mut HashSet<String>,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
         let started = Instant::now();
@@ -1160,6 +1163,15 @@ impl ComputerUseSession {
                 }
                 outcome.stopped = true;
                 return outcome;
+            }
+            if let ComputerAction::OpenUrl { url } = &timed.action {
+                let normalized = url.trim().trim_end_matches('/').to_ascii_lowercase();
+                if !opened_urls.insert(normalized) {
+                    history.push(format!(
+                        "already opened {url} earlier in this session; interact with the visible page directly instead of calling open_url again"
+                    ));
+                    continue;
+                }
             }
             match self.apply_action(&timed.action, lease).await {
                 Ok(()) => {
