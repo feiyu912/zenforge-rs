@@ -52,7 +52,8 @@ pub struct ProcessOutput {
     pub timed_out: bool,
 }
 
-/// The real runner: `/bin/sh -c <command>` with the payload on stdin.
+/// The real runner: `powershell.exe -Command <command>` on Windows,
+/// `/bin/sh -c <command>` elsewhere, with the payload on stdin.
 pub struct ProcessRunner {
     shell: String,
 }
@@ -64,10 +65,10 @@ impl Default for ProcessRunner {
 }
 
 impl ProcessRunner {
-    /// A runner that shells out to `/bin/sh`.
+    /// A runner that shells out to the platform's default shell.
     pub fn new() -> Self {
         Self {
-            shell: "/bin/sh".to_string(),
+            shell: default_shell().to_string(),
         }
     }
 
@@ -77,6 +78,33 @@ impl ProcessRunner {
             shell: shell.into(),
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn default_shell() -> &'static str {
+    "powershell.exe"
+}
+
+#[cfg(not(target_os = "windows"))]
+fn default_shell() -> &'static str {
+    "/bin/sh"
+}
+
+#[cfg(target_os = "windows")]
+fn shell_args(shell: &str) -> &'static [&'static str] {
+    if ["powershell.exe", "powershell", "pwsh", "pwsh.exe"]
+        .iter()
+        .any(|name| shell.eq_ignore_ascii_case(name))
+    {
+        &["-NoProfile", "-NonInteractive", "-Command"]
+    } else {
+        &["-c"]
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn shell_args(_shell: &str) -> &'static [&'static str] {
+    &["-c"]
 }
 
 #[async_trait]
@@ -91,7 +119,7 @@ impl HookRunner for ProcessRunner {
     ) -> std::io::Result<ProcessOutput> {
         let mut command_process = Command::new(&self.shell);
         command_process
-            .arg("-c")
+            .args(shell_args(&self.shell))
             .arg(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

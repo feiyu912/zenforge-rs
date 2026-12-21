@@ -48,6 +48,26 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use thiserror::Error;
 
+/// The argv that runs `command` through the platform's default shell.
+///
+/// PowerShell on Windows; `/bin/sh -c` everywhere else.
+pub fn default_shell_argv(command: &str) -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            "powershell.exe".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            command.to_string(),
+        ]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
+    }
+}
+
 /// The argv and working directory an executor should spawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedCommand {
@@ -132,7 +152,7 @@ impl Sandbox for NoopSandbox {
             return Err(SandboxError::Blocked { findings });
         }
         Ok(PreparedCommand {
-            argv: vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
+            argv: default_shell_argv(command),
             cwd: workspace_root.to_path_buf(),
         })
     }
@@ -180,19 +200,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepares_simple_command_as_sh_c() {
+    async fn prepares_simple_command_with_default_shell() {
         let prepared = NoopSandbox
             .prepare("git status", &root())
             .await
             .expect("should prepare");
-        assert_eq!(
-            prepared.argv,
+        assert_eq!(prepared.argv, default_shell_argv("git status"));
+        let baseline: Vec<String> = if cfg!(target_os = "windows") {
             vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                "git status".to_string()
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "git status",
             ]
-        );
+        } else {
+            vec!["/bin/sh", "-c", "git status"]
+        }
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(prepared.argv, baseline);
         assert_eq!(prepared.cwd, root());
     }
 

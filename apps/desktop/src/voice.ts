@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-export type VoiceEngine = 'macos' | 'web' | 'none';
+export type VoiceEngine = 'macos' | 'server' | 'web' | 'none';
 export type VoiceLocale = 'zh-CN' | 'en-US';
 
 export interface VoiceEvent {
@@ -119,10 +119,349 @@ function browserRecognitionCtor(): SpeechRecognitionCtor | null {
   return window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
 }
 
+function hasMicCapture(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    typeof navigator.mediaDevices?.getUserMedia === 'function' &&
+    (typeof AudioContext !== 'undefined' ||
+      typeof (window as any)?.webkitAudioContext !== 'undefined')
+  );
+}
+
 export function detectVoiceEngine(): VoiceEngine {
   if (nativeVoiceHandler()) return 'macos';
   if (browserRecognitionCtor()) return 'web';
   return 'none';
+}
+
+// ---------- Local-first server ASR (`/voice/status` + `/voice/transcribe`) ----------
+
+// Same resolution as api.ts: embedded WebView loads the server UI on http(s),
+// while a Vite dev server on another origin targets loopback 8787.
+const IS_EMBEDDED_ORIGIN =
+  typeof window !== 'undefined' &&
+  (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+const VOICE_API_BASE = IS_EMBEDDED_ORIGIN ? '' : 'http://127.0.0.1:8787';
+
+function voiceAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  let token = '';
+  try {
+    token = localStorage.getItem('zf_device_token') ?? '';
+  } catch {
+    token = '';
+  }
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+
+/** Probe `GET /voice/status`; true when a local or remote ASR backend is configured. */
+export async function probeServerAsr(): Promise<boolean> {
+  if (typeof fetch !== 'function') return false;
+  try {
+    const res = await fetch(`${VOICE_API_BASE}/voice/status`, {
+      headers: voiceAuthHeaders(),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { available?: unknown } | null;
+    return data?.available === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Build a 44-byte RIFF/WAVE header for 16-bit mono PCM at `sampleRate`. */
+function wavHeader(dataSize: number, sampleRate: number): Uint8Array {
+  const header = new ArrayBuffer(44);
+  const view = new DataView(header);
+  const writeTag = (offset: number, tag: string) => {
+    for (let i = 0; i < tag.length; i += 1) view.setUint8(offset + i, tag.charCodeAt(i));
+  };
+  const channels = 1;
+  const bitsPerSample = 16;
+  writeTag(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeTag(8, 'WAVE');
+  writeTag(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * channels * (bitsPerSample / 8), true);
+  view.setUint16(32, channels * (bitsPerSample / 8), true);
+  view.setUint16(34, bitsPerSample, true);
+  writeTag(36, 'data');
+  view.setUint32(40, dataSize, true);
+  return new Uint8Array(header);
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const chunk of chunks) total += chunk.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+interface ServerAsrSession {
+  stop: () => void;
+  abort: () => void;
+}
+
+/**
+ * Records 16kHz mono PCM via AudioContext + ScriptProcessorNode, wraps it as a
+ * WAV in memory, and POSTs it to `/voice/transcribe`. An energy VAD auto-submits
+ * after ~1.1s of silence once speech was detected; `stop()` submits immediately.
+ */
+function startServerAsrSession(options: {
+  onPartial: (text: string) => void;
+  onFinal: (text: string) => void;
+  onLevel: (level: number) => void;
+  onListening: (listening: boolean) => void;
+  onError: (message: string) => void;
+}): ServerAsrSession {
+  const { onPartial, onFinal, onLevel, onListening, onError } = options;
+  const TARGET_RATE = 16000;
+  const SPEECH_THRESHOLD = 0.015;
+  const SILENCE_THRESHOLD = 0.01;
+  const SPEECH_HOLD_SEC = 0.15;
+  const SILENCE_LIMIT_SEC = 1.1;
+
+  let closed = false;
+  let submitted = false;
+  let stream: MediaStream | null = null;
+  let ctx: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let processor: ScriptProcessorNode | null = null;
+  let sink: GainNode | null = null;
+  const pcmChunks: Uint8Array[] = [];
+  let speechDetected = false;
+  let speechAccum = 0;
+  let silenceAccum = 0;
+  let lastLevelAt = 0;
+
+  const teardown = () => {
+    if (processor) {
+      try {
+        processor.disconnect();
+      } catch {
+        // ignore
+      }
+      processor.onaudioprocess = null;
+      processor = null;
+    }
+    if (source) {
+      try {
+        source.disconnect();
+      } catch {
+        // ignore
+      }
+      source = null;
+    }
+    if (sink) {
+      try {
+        sink.disconnect();
+      } catch {
+        // ignore
+      }
+      sink = null;
+    }
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      stream = null;
+    }
+    if (ctx) {
+      try {
+        void ctx.close();
+      } catch {
+        // ignore
+      }
+      ctx = null;
+    }
+  };
+
+  const submit = () => {
+    if (submitted || closed) return;
+    submitted = true;
+    teardown();
+    if (pcmChunks.length === 0) {
+      onListening(false);
+      onError('No speech was captured.');
+      return;
+    }
+    const pcm = concatBytes(pcmChunks);
+    pcmChunks.length = 0;
+    const wav = new Uint8Array(44 + pcm.length);
+    wav.set(wavHeader(pcm.length, TARGET_RATE), 0);
+    wav.set(pcm, 44);
+    onPartial('Transcribing…');
+    onLevel(0);
+    void fetch(`${VOICE_API_BASE}/voice/transcribe`, {
+      method: 'POST',
+      headers: voiceAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ audio_base64: bytesToBase64(wav), language: 'auto' }),
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { text?: unknown };
+        const text = typeof data?.text === 'string' ? data.text.trim() : '';
+        closed = true;
+        if (text) {
+          onFinal(text);
+        }
+        onListening(false);
+      })
+      .catch((err) => {
+        closed = true;
+        onLevel(0);
+        onListening(false);
+        onError(err instanceof Error ? err.message : 'Voice transcription failed.');
+      });
+  };
+
+  const onProcess = (input: AudioBuffer) => {
+    if (closed || submitted) return;
+    const inputRate = input.sampleRate;
+    const frames = input.length;
+    const channels = input.numberOfChannels;
+    // Mix to mono float and compute RMS on the raw input.
+    const mono = new Float32Array(frames);
+    for (let c = 0; c < channels; c += 1) {
+      const data = input.getChannelData(c);
+      for (let i = 0; i < frames; i += 1) mono[i] += data[i];
+    }
+    if (channels > 1) {
+      for (let i = 0; i < frames; i += 1) mono[i] /= channels;
+    }
+
+    let sumSq = 0;
+    for (let i = 0; i < frames; i += 1) sumSq += mono[i] * mono[i];
+    const rms = Math.sqrt(sumSq / Math.max(1, frames));
+
+    const now = performance.now();
+    if (now - lastLevelAt >= 66) {
+      lastLevelAt = now;
+      onLevel(Math.pow(Math.min(1, rms * 6), 0.6));
+    }
+
+    // Linear resample to 16kHz and quantize to Int16 PCM.
+    const ratio = inputRate / TARGET_RATE;
+    const outLen = Math.max(1, Math.floor(frames / ratio));
+    const pcm = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      const src = i * ratio;
+      const lo = Math.min(frames - 1, Math.floor(src));
+      const hi = Math.min(frames - 1, lo + 1);
+      const frac = src - lo;
+      const sample = mono[lo] * (1 - frac) + mono[hi] * frac;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      pcm[i] = Math.round(clamped * 32767);
+    }
+    // Little-endian byte copy of the Int16 PCM.
+    const bytes = new Uint8Array(outLen * 2);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < outLen; i += 1) view.setInt16(i * 2, pcm[i], true);
+    pcmChunks.push(bytes);
+
+    const duration = frames / inputRate;
+    if (!speechDetected) {
+      if (rms >= SPEECH_THRESHOLD) {
+        speechAccum += duration;
+        if (speechAccum >= SPEECH_HOLD_SEC) {
+          speechDetected = true;
+          silenceAccum = 0;
+        }
+      } else {
+        speechAccum = 0;
+      }
+    } else if (rms < SILENCE_THRESHOLD) {
+      silenceAccum += duration;
+      if (silenceAccum >= SILENCE_LIMIT_SEC) submit();
+    } else {
+      silenceAccum = 0;
+    }
+  };
+
+  navigator.mediaDevices
+    .getUserMedia({ audio: true })
+    .then((mediaStream) => {
+      if (closed) {
+        for (const track of mediaStream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      stream = mediaStream;
+      const AudioCtxCtor: typeof AudioContext =
+        typeof AudioContext !== 'undefined' ? AudioContext : (window as any).webkitAudioContext;
+      ctx = new AudioCtxCtor();
+      const context = ctx;
+      source = context.createMediaStreamSource(mediaStream);
+      processor = context.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = (event) => {
+        if (closed || submitted) return;
+        onProcess(event.inputBuffer);
+      };
+      sink = context.createGain();
+      sink.gain.value = 0;
+      source.connect(processor);
+      processor.connect(sink);
+      sink.connect(context.destination);
+      if (context.state === 'suspended') {
+        void context.resume().catch(() => {});
+      }
+      onListening(true);
+    })
+    .catch((err) => {
+      if (closed) return;
+      closed = true;
+      teardown();
+      onListening(false);
+      onError(err instanceof Error ? err.message : 'Unable to access the microphone.');
+    });
+
+  return {
+    stop: () => {
+      if (closed) return;
+      if (!speechDetected) {
+        // Nothing said yet: cancel without submitting.
+        closed = true;
+        teardown();
+        onListening(false);
+        onLevel(0);
+        return;
+      }
+      submit();
+    },
+    abort: () => {
+      if (closed) return;
+      closed = true;
+      teardown();
+      onListening(false);
+      onLevel(0);
+    },
+  };
 }
 
 // Event handlers registered by mounted voice hooks — `{ type: 'hotkey' }` and
@@ -247,10 +586,18 @@ export function onVoiceHotkey(handler: (action: string) => void): () => void {
 export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInputResult {
   const { locale = 'zh-CN', onPartial, onFinal, onListeningChange } = options;
 
-  const [engine] = useState<VoiceEngine>(() => detectVoiceEngine());
+  const [engine, setEngine] = useState<VoiceEngine>(() => detectVoiceEngine());
   const [listening, setListening] = useState(false);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  const engineRef = useRef(engine);
+  engineRef.current = engine;
+
+  // The engine that would run if no local ASR backend were configured —
+  // `detectVoiceEngine()` ignores `/voice/status`, so this is `'macos'`,
+  // `'web'`, or `'none'`.
+  const [fallbackEngine] = useState<VoiceEngine>(() => detectVoiceEngine());
 
   const localeRef = useRef<VoiceLocale>(locale);
   localeRef.current = locale;
@@ -263,6 +610,7 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
   onListeningChangeRef.current = onListeningChange;
 
   const webRecRef = useRef<SpeechRecognitionAlt | null>(null);
+  const serverSessionRef = useRef<ServerAsrSession | null>(null);
   const listeningRef = useRef(false);
   listeningRef.current = listening;
 
@@ -270,6 +618,23 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
     setListening((prev) => (prev === next ? prev : next));
     onListeningChangeRef.current?.(next);
   }, []);
+
+  // Probe `/voice/status` on mount for non-macOS browsers/WebViews. When an ASR
+  // backend is configured (local worker, installed venv, or remote endpoint)
+  // and mic capture is available, prefer the `'server'` engine; otherwise keep
+  // the existing SpeechRecognition engine.
+  useEffect(() => {
+    if (fallbackEngine === 'macos') return;
+    let cancelled = false;
+    if (!hasMicCapture()) return;
+    void probeServerAsr().then((available) => {
+      if (cancelled) return;
+      if (available) setEngine('server');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fallbackEngine]);
 
   const stop = useCallback(() => {
     setLevel(0);
@@ -282,6 +647,11 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
         // underlying panel may have been torn down
       }
       return;
+    }
+    const session = serverSessionRef.current;
+    if (session) {
+      serverSessionRef.current = null;
+      session.stop();
     }
     const rec = webRecRef.current;
     if (rec) {
@@ -311,6 +681,22 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to reach the native voice input service.');
       }
+      return;
+    }
+
+    if (engineRef.current === 'server') {
+      if (serverSessionRef.current) return;
+      serverSessionRef.current = startServerAsrSession({
+        onPartial: (text) => onPartialRef.current?.(text),
+        onFinal: (text) => onFinalRef.current?.(text),
+        onLevel: (next) => setLevel(next),
+        onListening: (next) => {
+          if (!next) serverSessionRef.current = null;
+          setListeningState(next);
+          if (!next) setLevel(0);
+        },
+        onError: (message) => setError(message),
+      });
       return;
     }
 

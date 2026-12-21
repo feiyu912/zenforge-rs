@@ -2762,6 +2762,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "http-body-util",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

@@ -64,6 +64,7 @@ pub mod runtime_config;
 pub mod sessions;
 pub mod skills_api;
 pub mod teams;
+pub mod voice;
 pub mod web_config;
 mod webui;
 pub mod ws_mux;
@@ -651,6 +652,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/infra/workers/{id}/stop", post(infra_api::stop_worker))
         .route("/infra/workers/{id}/logs", get(infra_api::worker_logs))
         .route("/infra/route", post(infra_api::route))
+        .route("/voice/status", get(voice::status))
+        .route(
+            "/voice/transcribe",
+            post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(
+                voice::TRANSCRIBE_BODY_LIMIT,
+            )),
+        )
         .route("/teams", get(teams::list))
         .route("/teams/run", post(teams::run))
         .route(

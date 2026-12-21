@@ -139,7 +139,7 @@ fn apply_overrides(spec: &ManagedWorkerSpec, o: &WorkerStartOverrides) -> Manage
     let mut e = spec.clone();
     let remote_url_flag = match spec.kind.as_str() {
         "vla-worker" => "--vllm-url",
-        "vlm-worker" => "--remote-url",
+        "vlm-worker" | "asr-worker" => "--remote-url",
         _ => return e,
     };
     if let Some(port) = o.port {
@@ -626,6 +626,40 @@ mod tests {
             "{args}"
         );
         // The VLM worker must never get the VLA-specific flag.
+        assert!(!args.contains("--vllm-url"), "{args}");
+    }
+
+    #[test]
+    fn overrides_rebase_asr_worker_flags() {
+        let mut asr = spec("local-asr", "http://127.0.0.1:8767", 1_200);
+        asr.kind = "asr-worker".into();
+        asr.args = vec![
+            "server.py".into(),
+            "--port".into(),
+            "8767".into(),
+            "--backend".into(),
+            "auto".into(),
+        ];
+        let overridden = apply_overrides(
+            &asr,
+            &WorkerStartOverrides {
+                port: Some(8878),
+                model_ref: Some("large-v3-turbo".into()),
+                backend: Some("remote".into()),
+                vllm_url: Some("http://192.168.1.40:8000/v1/audio/transcriptions".into()),
+                health_timeout_ms: None,
+            },
+        );
+        assert_eq!(overridden.endpoint, "http://127.0.0.1:8878");
+        assert_eq!(overridden.model_ref, "large-v3-turbo");
+        let args = overridden.args.join(" ");
+        assert!(args.contains("--port 8878"), "{args}");
+        assert!(args.contains("--backend remote"), "{args}");
+        assert!(args.contains("--model large-v3-turbo"), "{args}");
+        assert!(
+            args.contains("--remote-url http://192.168.1.40:8000/v1/audio/transcriptions"),
+            "{args}"
+        );
         assert!(!args.contains("--vllm-url"), "{args}");
     }
 

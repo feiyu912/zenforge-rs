@@ -21,6 +21,30 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
     private let localeLock = NSLock()
     private var pendingLocale = "zh-CN"
 
+    /// Loopback port of the bundled zf-server; set alongside
+    /// `FloatingVoiceHUD.shared.serverPort`. `0` disables the local-first
+    /// `/voice/transcribe` path and uses SFSpeechRecognizer only.
+    var serverPort: Int = 0
+
+    // Local-first ASR (`/voice/transcribe`) session state.
+    private var asrMode = false
+    private var asrPcm = Data()
+    private var asrConverter: AVAudioConverter?
+    private var asrTargetFormat: AVAudioFormat?
+    private var asrSpeechDetected = false
+    private var asrSpeechAccum: TimeInterval = 0
+    private var asrSilenceAccum: TimeInterval = 0
+    private var asrSubmitting = false
+
+    // Cached `GET /voice/status` verdict so repeated mic taps are instant.
+    private var asrStatusCache: Bool?
+    private var asrStatusCheckedAt = Date.distantPast
+
+    private let asrSpeechThreshold: Float = 0.015
+    private let asrSilenceThreshold: Float = 0.01
+    private let asrSpeechHold: TimeInterval = 0.15
+    private let asrSilenceLimit: TimeInterval = 1.1
+
     var onEnterControlMode: ((Bool) -> Void)?
     var onExitControlMode: (() -> Void)?
 
@@ -129,6 +153,22 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         pendingLocale = locale
         localeLock.unlock()
 
+        let port = serverPort
+        guard port > 0 else {
+            beginSpeechStart()
+            return
+        }
+        probeAsrAvailable(port: port) { [weak self] available in
+            guard let self else { return }
+            if available {
+                self.requestMicrophoneThenAsr(port: port)
+            } else {
+                self.beginSpeechStart()
+            }
+        }
+    }
+
+    private func beginSpeechStart() {
         SFSpeechRecognizer.requestAuthorization { [weak self] auth in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -146,6 +186,75 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
                     self.emitStatus("idle")
                 }
             }
+        }
+    }
+
+    /// Probes `GET /voice/status` with a fast timeout and caches the verdict
+    /// for 5 seconds. Any transport error (server still booting, etc.) reports
+    /// `false` so the caller falls back to native SFSpeechRecognizer.
+    private func probeAsrAvailable(port: Int, completion: @escaping (Bool) -> Void) {
+        let cacheAge = Date().timeIntervalSince(asrStatusCheckedAt)
+        if let cached = asrStatusCache, cacheAge < 5.0 {
+            completion(cached)
+            return
+        }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/voice/status") else {
+            completion(false)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 0.3
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            let http = response as? HTTPURLResponse
+            let available: Bool
+            if http?.statusCode == 200,
+               let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let flag = json["available"] as? Bool {
+                available = flag
+            } else {
+                available = false
+            }
+            DispatchQueue.main.async {
+                guard let self else {
+                    completion(available)
+                    return
+                }
+                self.asrStatusCache = available
+                self.asrStatusCheckedAt = Date()
+                completion(available)
+            }
+        }.resume()
+    }
+
+    private func invalidateAsrStatusCache() {
+        asrStatusCache = false
+        asrStatusCheckedAt = Date()
+    }
+
+    private func requestMicrophoneThenAsr(port: Int) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startAsrCapture(port: port)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if granted {
+                        self.startAsrCapture(port: port)
+                    } else {
+                        self.emitError("Microphone access was denied. Enable it in System Settings > Privacy & Security > Microphone.")
+                        self.emitStatus("idle")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            emitError("Microphone access was denied. Enable it in System Settings > Privacy & Security > Microphone.")
+            emitStatus("idle")
+        @unknown default:
+            emitError("Microphone is unavailable.")
+            emitStatus("idle")
         }
     }
 
@@ -279,6 +388,251 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         }
     }
 
+    // MARK: - Local-first ASR path (PCM 16kHz mono WAV + energy VAD)
+
+    private func startAsrCapture(port: Int) {
+        guard !isListening else { return }
+        cleanupAudio()
+
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.inputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            emitError("No microphone input device is available.")
+            emitStatus("idle")
+            return
+        }
+
+        guard let target = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: format, to: target) else {
+            emitError("Unable to configure audio conversion for voice input.")
+            emitStatus("idle")
+            return
+        }
+
+        asrMode = true
+        asrConverter = converter
+        asrTargetFormat = target
+        asrPcm.removeAll(keepingCapacity: true)
+        asrSpeechDetected = false
+        asrSpeechAccum = 0
+        asrSilenceAccum = 0
+        asrSubmitting = false
+        lastLevelEmit = Date.distantPast
+        lastPartial = ""
+
+        let levelThrottle: TimeInterval = 1.0 / 15.0
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+            guard let self, self.asrMode, !self.asrSubmitting else { return }
+            let duration = Double(buffer.frameLength) / format.sampleRate
+
+            self.asrConverter?.reset()
+            let ratio = target.sampleRate / format.sampleRate
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 128
+            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+
+            var consumed = false
+            let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            var error: NSError?
+            let status = self.asrConverter?.convert(to: outBuffer, error: &error, withInputFrom: inputBlock) ?? .error
+            if let error {
+                print("[zf-voice] PCM convert failed: \(error.localizedDescription)")
+            }
+            guard status != .error, outBuffer.frameLength > 0, let int16Data = outBuffer.int16ChannelData?[0] else {
+                return
+            }
+
+            var sumSq: Float = 0
+            for i in 0..<Int(outBuffer.frameLength) {
+                let sample = Float(int16Data[i]) / 32768.0
+                sumSq += sample * sample
+            }
+            let rms = sqrt(sumSq / Float(outBuffer.frameLength))
+
+            let scaled = min(1.0, rms * 6.0)
+            let curved = pow(Float(scaled), 0.6)
+            let now = Date()
+            if now.timeIntervalSince(self.lastLevelEmit) >= levelThrottle {
+                self.lastLevelEmit = now
+                self.emit(["type": "level", "level": Double(curved)])
+            }
+
+            self.asrPcm.append(Data(bytes: int16Data, count: Int(outBuffer.frameLength) * MemoryLayout<Int16>.size))
+
+            if !self.asrSpeechDetected {
+                if rms >= self.asrSpeechThreshold {
+                    self.asrSpeechAccum += duration
+                    if self.asrSpeechAccum >= self.asrSpeechHold {
+                        self.asrSpeechDetected = true
+                        self.asrSilenceAccum = 0
+                    }
+                } else {
+                    self.asrSpeechAccum = 0
+                }
+            } else {
+                if rms < self.asrSilenceThreshold {
+                    self.asrSilenceAccum += duration
+                    if self.asrSilenceAccum >= self.asrSilenceLimit {
+                        self.finishAsrCapture(port: port, manual: false)
+                    }
+                } else {
+                    self.asrSilenceAccum = 0
+                }
+            }
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            cleanupAudio()
+            emitError("Failed to start audio engine: \(error.localizedDescription)")
+            emitStatus("idle")
+            return
+        }
+
+        taskGeneration += 1
+        isListening = true
+        emitStatus("listening")
+    }
+
+    /// Stops the tap and either uploads the captured PCM (wrapped as WAV) to
+    /// `/voice/transcribe`, or lets the session go idle when there was no
+    /// speech (auto-finished) or nothing was captured (manual stop).
+    private func finishAsrCapture(port: Int, manual: Bool) {
+        guard asrMode, !asrSubmitting else { return }
+        asrSubmitting = true
+
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioEngine.inputNode.removeTap(onBus: 0)
+
+        if !manual && !asrSpeechDetected {
+            asrSubmitting = false
+            stopInternal()
+            return
+        }
+        if asrPcm.isEmpty {
+            asrSubmitting = false
+            stopInternal()
+            return
+        }
+
+        let pcm = asrPcm
+        asrPcm = Data()
+
+        let wav = Self.wrapPcmAsWav(pcm, sampleRate: 16000)
+        asrMode = false
+        isListening = false
+        emit(["type": "partial", "text": "Transcribing…"])
+
+        postTranscription(port: port, wav: wav)
+    }
+
+    private func postTranscription(port: Int, wav: Data) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/voice/transcribe") else {
+            handleTranscriptionFailure("Invalid voice endpoint.")
+            return
+        }
+        let payload: [String: Any] = [
+            "audio_base64": wav.base64EncodedString(),
+            "language": "auto",
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            handleTranscriptionFailure("Unable to encode voice payload.")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        request.timeoutInterval = 30.0
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let http = response as? HTTPURLResponse
+                let ok = http?.statusCode == 200
+                if ok,
+                   let data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let text = json["text"] as? String {
+                    self.asrSubmitting = false
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        self.emit(["type": "final", "text": trimmed])
+                    } else {
+                        self.emitStatus("idle")
+                    }
+                    return
+                }
+                if let error {
+                    self.handleTranscriptionFailure(error.localizedDescription)
+                } else if let http, http.statusCode == 503 {
+                    self.handleTranscriptionFailure("Local voice backend unavailable (503).")
+                } else {
+                    self.handleTranscriptionFailure("Voice transcription failed (HTTP \(http?.statusCode ?? 0)).")
+                }
+            }
+        }.resume()
+    }
+
+    private func handleTranscriptionFailure(_ message: String) {
+        asrSubmitting = false
+        invalidateAsrStatusCache()
+        emitError(message)
+        emitStatus("idle")
+    }
+
+    /// Wraps little-endian 16-bit mono PCM bytes with a 44-byte RIFF/WAVE header.
+    private static func wrapPcmAsWav(_ pcm: Data, sampleRate: UInt32) -> Data {
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample) / 8
+        let blockAlign = channels * bitsPerSample / 8
+        let dataSize = UInt32(pcm.count)
+        let riffSize = 36 + dataSize
+
+        var wav = Data(capacity: 44 + pcm.count)
+        func appendU32(_ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        func appendU16(_ value: UInt16) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        wav.append(contentsOf: Array("RIFF".utf8))
+        appendU32(riffSize)
+        wav.append(contentsOf: Array("WAVE".utf8))
+        wav.append(contentsOf: Array("fmt ".utf8))
+        appendU32(16)                 // PCM fmt chunk size
+        appendU16(1)                  // PCM format tag
+        appendU16(channels)
+        appendU32(sampleRate)
+        appendU32(byteRate)
+        appendU16(blockAlign)
+        appendU16(bitsPerSample)
+        wav.append(contentsOf: Array("data".utf8))
+        appendU32(dataSize)
+        wav.append(pcm)
+        return wav
+    }
+
     func stop() {
         DispatchQueue.main.async { [weak self] in
             self?.stopInternal()
@@ -286,6 +640,19 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
     }
 
     private func stopInternal() {
+        if asrMode {
+            // Manual stop after speech: submit what we captured. Otherwise go idle.
+            if asrSpeechDetected && !asrSubmitting {
+                finishAsrCapture(port: serverPort, manual: true)
+                return
+            }
+            taskGeneration += 1
+            cleanupAudio()
+            isListening = false
+            asrSubmitting = false
+            emitStatus("idle")
+            return
+        }
         guard isListening || recognitionTask != nil || recognitionRequest != nil else {
             return
         }
@@ -304,6 +671,13 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
+        asrMode = false
+        asrConverter = nil
+        asrTargetFormat = nil
+        asrPcm = Data()
+        asrSpeechDetected = false
+        asrSpeechAccum = 0
+        asrSilenceAccum = 0
     }
 }
 
@@ -1132,6 +1506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         server.start(resources: resources)
         guard server.process != nil else { return }
+        voice?.serverPort = server.port
         server.waitUntilHealthy { [weak self] healthy in
             guard let self else { return }
             if healthy, let base = self.server.baseURL {

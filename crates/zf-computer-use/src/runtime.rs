@@ -68,15 +68,20 @@ pub fn now_ms() -> u64 {
 
 /// Builds the default runtime for the host OS.
 ///
-/// On macOS this is [`MacOsRuntime`]; elsewhere it is the [`FakeDesktopRuntime`]
-/// so unit tests and servers still construct a working (inert) backend rather
-/// than failing at startup.
+/// On macOS this is [`MacOsRuntime`], on Windows
+/// [`WindowsRuntime`](crate::windows::WindowsRuntime); elsewhere it is the
+/// [`FakeDesktopRuntime`] so unit tests and servers still construct a working
+/// (inert) backend rather than failing at startup.
 pub fn default_runtime() -> Arc<dyn DesktopRuntime> {
     #[cfg(target_os = "macos")]
     {
         Arc::new(MacOsRuntime::new())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(crate::windows::WindowsRuntime::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Arc::new(FakeDesktopRuntime::new())
     }

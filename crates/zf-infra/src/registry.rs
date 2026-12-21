@@ -34,6 +34,8 @@ pub const LOCAL_VLA_DEXTER_ID: &str = "local-vla-dexter-1-0.8b";
 pub const LOCAL_VLA_QWEN_VL_ID: &str = "local-vla-qwen25-vl-7b";
 /// Identifier of the built-in Qwen2.5-VL local VLM descriptor (perception + policy).
 pub const LOCAL_VLM_QWEN_VL_ID: &str = "local-vlm-qwen25-vl-7b";
+/// Identifier of the built-in local ASR (speech-to-text) descriptor.
+pub const LOCAL_ASR_WHISPER_ID: &str = "local-asr-whisper-turbo";
 /// Identifier of the built-in UI-TARS local VLA descriptor.
 pub const LOCAL_VLA_UI_TARS_ID: &str = "local-vla-ui-tars-7b";
 /// Identifier of the built-in Qwen2.5-Coder local LLM descriptor.
@@ -50,6 +52,8 @@ pub enum ModelCapability {
     Vision,
     /// Direct GUI action prediction (vision-language-action).
     GuiVla,
+    /// Speech-to-text transcription.
+    SpeechToText,
     /// Tool calling against structured specs.
     ToolUse,
     /// Extended reasoning / planning.
@@ -326,6 +330,22 @@ pub fn builtin_descriptors(backend: ComputeBackend) -> Vec<ModelDescriptor> {
             enabled: true,
             builtin: true,
         },
+        // Local-first speech-to-text: the managed `local-asr` worker speaks the
+        // OpenAI /v1/audio/transcriptions contract for zh + en code-switching
+        // voice input.
+        ModelDescriptor {
+            id: LOCAL_ASR_WHISPER_ID.to_string(),
+            name: "Whisper large-v3-turbo (local ASR)".to_string(),
+            backend: local_backend,
+            capabilities: vec![ModelCapability::SpeechToText],
+            memory_mb: 1_200,
+            context_window: 0,
+            endpoint: None,
+            model_ref: "mlx-community/whisper-large-v3-turbo".to_string(),
+            worker_id: Some("local-asr".to_string()),
+            enabled: true,
+            builtin: true,
+        },
         ModelDescriptor {
             id: LOCAL_VLA_DEXTER_ID.to_string(),
             name: "Dexter-1 0.8B (VLA)".to_string(),
@@ -389,7 +409,7 @@ mod tests {
     fn in_memory_registry_is_seeded_with_builtins() {
         let registry = ModelRegistry::in_memory(ComputeBackend::Metal);
         let models = registry.list();
-        assert_eq!(models.len(), 6);
+        assert_eq!(models.len(), 7);
         let cloud = registry.get(CLOUD_PRIMARY_ID).unwrap();
         assert_eq!(cloud.backend, ComputeBackend::CloudApi);
         assert_eq!(cloud.context_window, 1_000_000);
@@ -431,6 +451,13 @@ mod tests {
         let coder = registry.get(LOCAL_CODER_QWEN_CODER_ID).unwrap();
         assert_eq!(coder.memory_mb, 9_200);
         assert!(coder.has_capability(ModelCapability::ToolUse));
+
+        let asr = registry.get(LOCAL_ASR_WHISPER_ID).unwrap();
+        assert_eq!(asr.name, "Whisper large-v3-turbo (local ASR)");
+        assert_eq!(asr.backend, ComputeBackend::Metal);
+        assert_eq!(asr.memory_mb, 1_200);
+        assert!(asr.has_capability(ModelCapability::SpeechToText));
+        assert_eq!(asr.worker_id.as_deref(), Some("local-asr"));
     }
 
     #[test]
@@ -448,6 +475,8 @@ mod tests {
             assert_eq!(dexter.backend, expected, "host backend {host:?}");
             let vlm = registry.get(LOCAL_VLM_QWEN_VL_ID).unwrap();
             assert_eq!(vlm.backend, expected, "host backend {host:?}");
+            let asr = registry.get(LOCAL_ASR_WHISPER_ID).unwrap();
+            assert_eq!(asr.backend, expected, "host backend {host:?}");
         }
     }
 
@@ -469,7 +498,7 @@ mod tests {
         };
         registry.upsert(custom.clone()).unwrap();
         assert_eq!(registry.get("remote-coder"), Some(custom));
-        assert_eq!(registry.list().len(), 7);
+        assert_eq!(registry.list().len(), 8);
     }
 
     #[test]
@@ -500,7 +529,7 @@ mod tests {
         assert!(registry.remove(LOCAL_VLA_UI_TARS_ID).unwrap());
         assert!(!registry.remove(LOCAL_VLA_UI_TARS_ID).unwrap());
         assert!(registry.get(LOCAL_VLA_UI_TARS_ID).is_none());
-        assert_eq!(registry.list().len(), 5);
+        assert_eq!(registry.list().len(), 6);
     }
 
     #[test]

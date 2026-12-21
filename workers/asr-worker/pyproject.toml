@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zenforge-asr-worker"
+version = "0.1.0"
+description = "ZenForge local-first ASR worker (MLX Whisper / Faster-Whisper / remote proxy / mock) speaking the OpenAI /v1/audio/transcriptions contract."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+mlx = ["mlx-whisper>=0.4.0"]
+faster = ["faster-whisper>=1.0.0"]
+
+[tool.setuptools]
+py-modules = ["backends", "server"]

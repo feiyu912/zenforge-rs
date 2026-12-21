@@ -27,7 +27,10 @@ pub mod worker;
 
 pub use hardware::{AcceleratorInfo, ComputeBackend, HardwareProfile, probe_local_hardware};
 pub use registry::{ModelCapability, ModelDescriptor, ModelRegistry};
-pub use scheduler::{CapabilityRequest, InfraManager, InfraStatus, RoutingDecision, TaskPriority};
+pub use scheduler::{
+    CapabilityRequest, InfraManager, InfraStatus, RoutingDecision, TaskPriority,
+    local_asr_venv_installed,
+};
 pub use worker::{
     ManagedWorkerSpec, WorkerManager, WorkerSnapshot, WorkerStartOverrides, WorkerState,
 };

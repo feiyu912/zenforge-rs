@@ -122,6 +122,19 @@ else
   die "workers/vlm-worker directory not found — cannot bundle the managed VLM worker"
 fi
 
+# Managed local ASR worker: zf-server locates it at Resources/workers/asr-worker.
+# Model weights are downloaded on demand, never bundled.
+if [ -d workers/asr-worker ]; then
+  log "Bundling workers/asr-worker (excluding __pycache__ and .venv)"
+  rsync -a --delete \
+    --exclude '__pycache__/' \
+    --exclude '*.pyc' \
+    --exclude '.venv/' \
+    workers/asr-worker/ "$APP_CONTENTS/Resources/workers/asr-worker/"
+else
+  die "workers/asr-worker directory not found — cannot bundle the managed ASR worker"
+fi
+
 cp -R apps/desktop/dist/. "$APP_CONTENTS/Resources/ui/"
 cp "$BUILD_TMP/AppIcon.icns" "$APP_CONTENTS/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP_CONTENTS/PkgInfo"

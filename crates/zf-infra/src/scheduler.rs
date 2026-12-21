@@ -45,6 +45,16 @@ const DEFAULT_VLM_MODEL_REF: &str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit";
 const DEFAULT_VLM_MEMORY_MB: u64 = 5_200;
 /// Port passed to the default local VLM worker.
 const DEFAULT_VLM_PORT: &str = "8766";
+/// Identifier of the default managed local ASR worker.
+const DEFAULT_ASR_WORKER_ID: &str = "local-asr";
+/// Endpoint the default local ASR worker listens on.
+const DEFAULT_ASR_ENDPOINT: &str = "http://127.0.0.1:8767";
+/// Default model reference passed to the local ASR worker.
+const DEFAULT_ASR_MODEL_REF: &str = "mlx-community/whisper-large-v3-turbo";
+/// Memory budget (MiB) reserved for the default Whisper ASR worker.
+const DEFAULT_ASR_MEMORY_MB: u64 = 1_200;
+/// Port passed to the default local ASR worker.
+const DEFAULT_ASR_PORT: &str = "8767";
 /// Free memory (MiB) below which only the minimum swarm concurrency is safe.
 const MIN_FREE_MEMORY_MB: u64 = 4_096;
 /// Free memory (MiB) that buys each additional concurrent swarm slot.
@@ -158,6 +168,8 @@ impl InfraManager {
     /// and registers the default `local-vla` worker pointing at
     /// `<worker_root>/workers/vla-worker/server.py` plus the default
     /// `local-vlm` worker pointing at `<worker_root>/workers/vlm-worker/server.py`.
+    /// Plus the default `local-asr` worker pointing at
+    /// `<worker_root>/workers/asr-worker/server.py`.
     ///
     /// `repo_or_resource_root` locates the repository or resource root that
     /// contains `workers/`; when `None` the current working directory is used.
@@ -174,6 +186,7 @@ impl InfraManager {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         workers.register(default_vla_worker_spec(&root, &hardware)?);
         workers.register(default_vlm_worker_spec(&root, &hardware)?);
+        workers.register(default_asr_worker_spec(&root, &hardware)?);
         Ok(Self {
             hardware,
             registry,
@@ -619,6 +632,96 @@ fn default_vlm_worker_spec(
     })
 }
 
+/// Checks whether the `local-asr` worker's local virtualenv exists on disk.
+///
+/// The worker installs its optional MLX / Faster-Whisper runtime into
+/// `~/.zenforge/workers/asr/.venv`; `zf-server` uses this check to decide
+/// whether an on-demand `local-asr` auto-start makes sense.
+pub fn local_asr_venv_installed() -> bool {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".zenforge/workers/asr/.venv"))
+        .is_some_and(|venv| venv.is_dir())
+}
+
+/// Resolves the Python interpreter for the `local-asr` worker, preferring the
+/// worker's local virtualenv (`~/.zenforge/workers/asr/.venv`) over system
+/// Python. On Windows the venv interpreter lives under `Scripts/python.exe`.
+fn resolve_asr_python_command() -> String {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return "python3".to_string();
+    };
+    let venv = home.join(".zenforge/workers/asr/.venv");
+    if let Some(python) = venv_python_in(&venv) {
+        return python.display().to_string();
+    }
+    "python3".to_string()
+}
+
+/// Returns the interpreter path inside `venv` when one exists, checking the
+/// Unix layout first on non-Windows hosts and the Windows layout first on
+/// Windows.
+fn venv_python_in(venv: &Path) -> Option<PathBuf> {
+    let unix = venv.join("bin/python");
+    let windows = venv.join("Scripts/python.exe");
+    let candidates = if cfg!(windows) {
+        [windows, unix]
+    } else {
+        [unix, windows]
+    };
+    candidates.into_iter().find(|python| python.is_file())
+}
+
+fn default_asr_worker_spec(
+    root: &Path,
+    hardware: &HardwareProfile,
+) -> std::io::Result<ManagedWorkerSpec> {
+    let script_path = root.join("workers/asr-worker/server.py");
+    if !script_path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "asr-worker script not found at {}; set a repo/resource root that contains workers/asr-worker/server.py",
+                script_path.display()
+            ),
+        ));
+    }
+    let cwd = script_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    let mut env = BTreeMap::new();
+    env.insert(
+        "ZF_ASR_MODEL_REF".to_string(),
+        DEFAULT_ASR_MODEL_REF.to_string(),
+    );
+    let args = vec![
+        script_path.display().to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        DEFAULT_ASR_PORT.to_string(),
+        "--backend".to_string(),
+        "auto".to_string(),
+        "--model".to_string(),
+        DEFAULT_ASR_MODEL_REF.to_string(),
+    ];
+    Ok(ManagedWorkerSpec {
+        id: DEFAULT_ASR_WORKER_ID.to_string(),
+        name: "Local ASR Worker".to_string(),
+        kind: "asr-worker".to_string(),
+        command: resolve_asr_python_command(),
+        args,
+        cwd: Some(cwd),
+        env,
+        endpoint: DEFAULT_ASR_ENDPOINT.to_string(),
+        health_path: "/health".to_string(),
+        memory_mb: DEFAULT_ASR_MEMORY_MB,
+        backend: default_vlm_backend(hardware),
+        model_ref: DEFAULT_ASR_MODEL_REF.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +985,62 @@ mod tests {
             ComputeBackend::Cuda => assert_eq!(spec.backend, ComputeBackend::Cuda),
             _ => assert_eq!(spec.backend, ComputeBackend::Cpu),
         }
+    }
+
+    #[tokio::test]
+    async fn open_registers_default_local_asr_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            InfraManager::open(dir.path(), Some(PathBuf::from(REPO_ROOT_RESOURCE))).unwrap();
+        let worker = manager.workers().get(DEFAULT_ASR_WORKER_ID).unwrap();
+        assert_eq!(worker.kind, "asr-worker");
+        assert_eq!(worker.endpoint, DEFAULT_ASR_ENDPOINT);
+        assert_eq!(worker.model_ref, DEFAULT_ASR_MODEL_REF);
+        assert_eq!(worker.memory_mb, DEFAULT_ASR_MEMORY_MB);
+        assert_eq!(worker.state, WorkerState::Stopped);
+        // The VLA and VLM workers are still registered alongside it.
+        assert!(manager.workers().get(DEFAULT_VLA_WORKER_ID).is_some());
+        assert!(manager.workers().get(DEFAULT_VLM_WORKER_ID).is_some());
+
+        let spec =
+            default_asr_worker_spec(Path::new(REPO_ROOT_RESOURCE), manager.hardware()).unwrap();
+        assert!(
+            spec.args
+                .iter()
+                .any(|arg| arg.ends_with("workers/asr-worker/server.py")),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["--backend", "auto"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["--port", DEFAULT_ASR_PORT]),
+            "{:?}",
+            spec.args
+        );
+        assert!(!spec.command.is_empty());
+    }
+
+    #[test]
+    fn venv_python_in_prefers_existing_interpreter() {
+        let dir = tempfile::tempdir().unwrap();
+        let venv = dir.path().join(".venv");
+        assert!(venv_python_in(&venv).is_none());
+        let python = if cfg!(windows) {
+            venv.join("Scripts/python.exe")
+        } else {
+            venv.join("bin/python")
+        };
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, b"").unwrap();
+        assert_eq!(venv_python_in(&venv), Some(python));
     }
 
     #[tokio::test]
