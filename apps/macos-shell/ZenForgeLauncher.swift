@@ -326,6 +326,8 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
     var onStop: (() -> Void)?
     var onMicToggle: (() -> Void)?
     var onExit: (() -> Void)?
+    var serverPort: Int = 0
+    private(set) var isSessionActive: Bool = false
 
     private let panel: KeyablePanel
     private let rootView: NSView
@@ -343,6 +345,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
     private var currentState: String = "idle"
     private var currentListening = false
     private var hasUserDragged = false
+    private var sessionPollTimer: Timer?
 
     private let capsuleWidth: CGFloat = 452
     private let capsuleHeight: CGFloat = 44
@@ -485,6 +488,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
             self.panel.alphaValue = 1
             self.panel.orderFrontRegardless()
             self.isVisible = true
+            self.startSessionPolling()
             if focusInput {
                 self.panel.makeKey()
                 self.panel.makeFirstResponder(self.textField)
@@ -547,6 +551,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             isVisible = true
+            startSessionPolling()
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.16
                 panel.animator().alphaValue = 1
@@ -589,7 +594,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
             }
         }
 
-        if state == "working" {
+        if state == "working" || isSessionActive {
             actionButton.toolTip = "Stop current action"
             actionButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.9).cgColor
             actionButton.contentTintColor = .windowBackgroundColor
@@ -649,7 +654,68 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
         guard isVisible else { return }
         isVisible = false
         statusPillView.isHidden = true
+        stopSessionPolling()
         panel.orderOut(nil)
+    }
+
+    // MARK: - Native session status polling
+
+    /// Polls `GET /computer/session` directly from Swift so the status pill
+    /// keeps updating even when the hidden main window's WKWebView throttles
+    /// the JS timer that normally drives it.
+    private func startSessionPolling() {
+        guard serverPort > 0, sessionPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
+            self?.pollSessionStatus()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sessionPollTimer = timer
+        pollSessionStatus()
+    }
+
+    private func stopSessionPolling() {
+        sessionPollTimer?.invalidate()
+        sessionPollTimer = nil
+    }
+
+    private func pollSessionStatus() {
+        let port = serverPort
+        guard port > 0, let url = URL(string: "http://127.0.0.1:\(port)/computer/session") else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1.0
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+            guard let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let active = json["active"] as? Bool else { return }
+            let session = json["session"] as? [String: Any]
+            let state = session?["state"] as? String ?? ""
+            let detail = session?["detail"] as? String ?? ""
+            let metrics = session?["metrics"] as? [String: Any]
+            let actions = (metrics?["actions_executed"] as? NSNumber)?.intValue ?? 0
+            let avgMs = (metrics?["avg_policy_ms"] as? NSNumber)?.doubleValue ?? 0
+            DispatchQueue.main.async { [weak self] in
+                self?.applySessionStatus(active: active, state: state, detail: detail, actions: actions, avgMs: avgMs)
+            }
+        }.resume()
+    }
+
+    private func applySessionStatus(active: Bool, state: String, detail: String, actions: Int, avgMs: Double) {
+        let wasActive = isSessionActive
+        if active {
+            isSessionActive = true
+            var text = "Running · \(actions) actions"
+            if avgMs > 0 {
+                text += " · \(Int(avgMs))ms"
+            }
+            updateStatusPill(text)
+            applyVisualState(state: "working", listening: currentListening)
+        } else if wasActive {
+            isSessionActive = false
+            let fallback = detail.isEmpty ? state : detail
+            updateStatusPill(fallback)
+            applyVisualState(state: "idle", listening: currentListening)
+        }
     }
 
     @objc private func handleMicClick() {
@@ -657,7 +723,7 @@ final class FloatingVoiceHUD: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func handleActionClick() {
-        if currentState == "working" {
+        if currentState == "working" || isSessionActive {
             onStop?()
             return
         }
@@ -830,6 +896,7 @@ final class ZfServerProcess {
             return
         }
         self.process = proc
+        FloatingVoiceHUD.shared.serverPort = port
     }
 
     /// Polls `GET /health` with a proxy-bypassing socket probe until healthy or timeout.
@@ -980,10 +1047,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private func installDoubleEscMonitor() {
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            _ = self?.handleKeyDown(event)
+            _ = self?.handleKeyDown(event, isGlobal: true)
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if self?.handleKeyDown(event) == true {
+            if self?.handleKeyDown(event, isGlobal: false) == true {
                 return nil
             }
             return event
@@ -991,7 +1058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     @discardableResult
-    private func handleKeyDown(_ event: NSEvent) -> Bool {
+    private func handleKeyDown(_ event: NSEvent, isGlobal: Bool) -> Bool {
         // Option + Space (virtual key code 49) toggles Desktop Control Mode
         // from any app. Return true to swallow the keypress locally so it never
         // inserts a non-breaking space into the focused text field.
@@ -1003,6 +1070,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             lastHotkeyToggleAt = now
             voice?.emitHotkey("toggle_control_mode")
             return true
+        }
+
+        // Physical keyboard auto-pause while a computer-use session is running:
+        // a real keypress in another app yields sourcePid == 0, whereas
+        // synthetic osascript / CGEvent keys carry a non-zero process ID.
+        if isGlobal, event.keyCode != 53, FloatingVoiceHUD.shared.isSessionActive {
+            let sourcePid = event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) ?? -1
+            if sourcePid == 0 {
+                ZfServerProcess.stopComputerSession(port: server.port)
+                FloatingVoiceHUD.shared.setStatusPillIfVisible("Paused (keyboard)")
+                return false
+            }
         }
 
         // Virtual key code 53 is Escape on every macOS keyboard layout.
