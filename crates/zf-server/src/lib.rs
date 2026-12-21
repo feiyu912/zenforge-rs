@@ -634,6 +634,9 @@ pub fn build_router(state: AppState) -> Router {
             "/computer/config",
             get(computer_use::get_config).post(computer_use::set_config),
         )
+        .route("/computer/session", get(computer_use::session_status))
+        .route("/computer/session/steer", post(computer_use::session_steer))
+        .route("/computer/session/stop", post(computer_use::session_stop))
         .route("/infra/status", get(infra_api::status))
         .route(
             "/infra/models",
@@ -1314,10 +1317,21 @@ async fn steer_run(
         )
             .into_response();
     }
-    if state.runner.steer_run(&RunId(run_id.clone()), text) {
+    // A steering message also reaches an in-flight ComputerUseSession so a
+    // running desktop session follows the operator's direction.
+    let session_steered = state
+        .computer_vla
+        .as_ref()
+        .is_some_and(|vla| vla.steer_active_session(&text));
+    if state.runner.steer_run(&RunId(run_id.clone()), text) || session_steered {
         (
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "ok": true, "steered": true, "run_id": run_id })),
+            Json(serde_json::json!({
+                "ok": true,
+                "steered": true,
+                "run_id": run_id,
+                "session_steered": session_steered,
+            })),
         )
             .into_response()
     } else {

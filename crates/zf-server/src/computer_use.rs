@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use axum::Json;
@@ -28,7 +28,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use zf_computer_use::{
     BackgroundAction, ComputerAction, ComputerConfig, ComputerConfigUpdate, ComputerError,
-    DesktopRuntime, SessionId, default_runtime, is_sensitive_action,
+    ComputerUseSession, DesktopRuntime, HttpVlmPerceptionBackend, HttpVlmPolicyBackend,
+    SessionConfig, SessionCoordinator, SessionHandle, SessionId, SessionSnapshot, SessionState,
+    default_runtime, is_sensitive_action,
 };
 use zf_core::{Result, ZfError};
 use zf_store::LocalArtifactStore;
@@ -102,6 +104,8 @@ pub struct VlaRuntime {
     legacy: Arc<ComputerUseController>,
     path: PathBuf,
     infra: OnceLock<Arc<zf_infra::InfraManager>>,
+    active_session: Mutex<Option<SessionHandle>>,
+    last_session_snapshot: Mutex<Option<SessionSnapshot>>,
 }
 
 impl VlaRuntime {
@@ -121,6 +125,8 @@ impl VlaRuntime {
             legacy,
             path,
             infra: OnceLock::new(),
+            active_session: Mutex::new(None),
+            last_session_snapshot: Mutex::new(None),
         }
     }
 
@@ -134,7 +140,69 @@ impl VlaRuntime {
             legacy,
             path,
             infra: OnceLock::new(),
+            active_session: Mutex::new(None),
+            last_session_snapshot: Mutex::new(None),
         }
+    }
+
+    /// Registers a running `ComputerUseSession` so HTTP routes can steer,
+    /// stop and inspect it.
+    pub fn set_active_session(&self, handle: SessionHandle) {
+        *self
+            .active_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    }
+
+    /// Clears the active session slot and records its terminal snapshot.
+    pub fn clear_active_session(&self, final_snapshot: Option<SessionSnapshot>) {
+        *self
+            .active_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(snapshot) = final_snapshot {
+            *self
+                .last_session_snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+        }
+    }
+
+    /// The live session's snapshot when a session is active, otherwise the
+    /// snapshot of the most recently finished session.
+    pub fn session_snapshot(&self) -> Option<SessionSnapshot> {
+        let active = self
+            .active_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(SessionHandle::snapshot);
+        active.or_else(|| {
+            self.last_session_snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// Queues `msg` as a steering update for the active session. Returns
+    /// whether the session accepted it.
+    pub fn steer_active_session(&self, msg: &str) -> bool {
+        self.active_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|handle| handle.steer(msg))
+    }
+
+    /// Requests the active session stop at its next safe point. Returns
+    /// whether a session was active to stop.
+    pub fn stop_active_session(&self) -> bool {
+        self.active_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(SessionHandle::stop)
     }
 
     /// Attaches the AI infrastructure manager so `desktop_vla_task` can
@@ -466,6 +534,73 @@ pub(crate) async fn set_config(
         )
             .into_response(),
     }
+}
+
+/// `GET /computer/session` — reports whether a `ComputerUseSession` is active
+/// and the latest snapshot (live when running, otherwise the last finished).
+pub(crate) async fn session_status(State(state): State<AppState>) -> Json<Value> {
+    let Some(vla) = state.computer_vla.as_ref() else {
+        return Json(json!({ "active": false, "session": null }));
+    };
+    let active = vla
+        .active_session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    let session = vla.session_snapshot();
+    Json(json!({ "active": active, "session": session }))
+}
+
+/// `POST /computer/session/steer` — forwards an operator steering message to
+/// the active session. `202` when accepted, `409` when no session is active,
+/// `400` when the message is blank.
+pub(crate) async fn session_steer(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let text = ["prompt", "message"]
+        .iter()
+        .find_map(|key| body.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(text) = text else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing non-empty `prompt` or `message`" })),
+        )
+            .into_response();
+    };
+    let steered = state
+        .computer_vla
+        .as_ref()
+        .is_some_and(|vla| vla.steer_active_session(&text));
+    if steered {
+        (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "steered": true })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "steered": false,
+                "error": "no active computer-use session"
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// `POST /computer/session/stop` — requests the active session stop.
+pub(crate) async fn session_stop(State(state): State<AppState>) -> Json<Value> {
+    let stopped = state
+        .computer_vla
+        .as_ref()
+        .is_some_and(|vla| vla.stop_active_session());
+    Json(json!({ "ok": true, "stopped": stopped }))
 }
 
 /// Shared pre-flight check: refuse when the kill switch is engaged or when
@@ -1226,6 +1361,230 @@ impl Tool for DesktopVlaTaskTool {
         Ok(serde_json::to_value(&outcome)
             .map_err(|error| ZfError::Tool(format!("serialize task outcome: {error}")))?
             .to_string())
+    }
+}
+
+/// Runs a full observe → perceive → decide → act [`ComputerUseSession`] loop
+/// against the desktop.
+///
+/// Perception and policy are delegated to an OpenAI-compatible vision model
+/// (a ready `local-vlm` managed worker when present, else `vlm_endpoint` /
+/// `ZENFORGE_VLM_ENDPOINT`). The session handle is registered on the shared
+/// [`VlaRuntime`] while the loop runs so `POST /computer/session/steer`,
+/// `POST /computer/session/stop`, `GET /computer/session` and
+/// `POST /runs/{id}/steer` can reach it mid-session.
+pub struct DesktopSessionTaskTool {
+    runtime: Arc<VlaRuntime>,
+    infra: Option<Arc<zf_infra::InfraManager>>,
+}
+
+impl DesktopSessionTaskTool {
+    pub fn new(runtime: Arc<VlaRuntime>) -> Self {
+        Self {
+            runtime,
+            infra: None,
+        }
+    }
+
+    /// Also consults the shared infrastructure manager to discover a ready
+    /// `local-vlm` worker endpoint.
+    pub fn with_infra(mut self, infra: Arc<zf_infra::InfraManager>) -> Self {
+        self.infra = Some(infra);
+        self
+    }
+
+    /// Resolves the VLM endpoint + model: an explicit `vlm_endpoint` wins,
+    /// then a ready `local-vlm` managed worker, then `ZENFORGE_VLM_ENDPOINT`.
+    fn resolve_vlm(&self, args: &Value) -> Option<(String, String)> {
+        let explicit = args
+            .get("vlm_endpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_model = args
+            .get("vlm_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(endpoint) = explicit {
+            return Some((endpoint, explicit_model.unwrap_or_else(default_vlm_model)));
+        }
+        if let Some(infra) = &self.infra
+            && let Some(worker) = infra.workers().get("local-vlm")
+            && worker.state == zf_infra::WorkerState::Ready
+            && !worker.endpoint.trim().is_empty()
+        {
+            let model = explicit_model.unwrap_or_else(|| {
+                if worker.model_ref.trim().is_empty() {
+                    default_vlm_model()
+                } else {
+                    worker.model_ref.clone()
+                }
+            });
+            return Some((worker.endpoint, model));
+        }
+        std::env::var("ZENFORGE_VLM_ENDPOINT")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|endpoint| (endpoint, explicit_model.unwrap_or_else(default_vlm_model)))
+    }
+}
+
+/// Default vision model name when the endpoint does not carry one.
+fn default_vlm_model() -> String {
+    "default".to_string()
+}
+
+#[async_trait]
+impl Tool for DesktopSessionTaskTool {
+    fn name(&self) -> &str {
+        "desktop_session_task"
+    }
+
+    fn description(&self) -> &str {
+        "Run a full computer-use session (observe -> perceive -> decide -> act loop) toward a \
+         natural-language goal on the desktop. Uses an OpenAI-compatible vision model for \
+         perception and policy, honors the kill switch, dry-run mode and the sensitive-action \
+         confirmation guard, and can be steered or stopped mid-session."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Natural-language goal the session should accomplish on screen"
+                },
+                "vlm_endpoint": {
+                    "type": "string",
+                    "description": "OpenAI-compatible vision endpoint (defaults to a ready local-vlm worker, else ZENFORGE_VLM_ENDPOINT)"
+                },
+                "vlm_model": {
+                    "type": "string",
+                    "description": "Model name sent to the VLM endpoint"
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Maximum observe/decide/act cycles (defaults to 20)",
+                    "minimum": 0
+                },
+                "max_duration_s": {
+                    "type": "integer",
+                    "description": "Maximum wall-clock run time in seconds (defaults to 120)",
+                    "minimum": 0
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Explicit operator confirmation for sensitive goals (delete/pay/rm -rf/…)"
+                }
+            },
+            "required": ["goal"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> Result<String> {
+        if self.runtime.is_killed() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is stopped by the kill switch; resume it from the console \
+                 (POST /computer/resume) before trying again"
+                    .into(),
+            ));
+        }
+        if !self.runtime.legacy.is_enabled() {
+            return Err(ZfError::Tool(
+                "desktop computer-use is disabled; start the server with --computer-use".into(),
+            ));
+        }
+        let goal = args
+            .get("goal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ZfError::Tool("missing non-empty string field `goal`".into()))?;
+        let confirmed = args
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(marker) = is_sensitive_action(goal, None, None)
+            && !confirmed
+        {
+            return Err(ZfError::Tool(format!(
+                "sensitive goal `{marker}` requires explicit confirmation; \
+                 retry with `\"confirmed\": true`"
+            )));
+        }
+        let max_steps = optional_int(&args, "max_steps")?.unwrap_or(20);
+        let max_steps = usize::try_from(max_steps.max(0)).unwrap_or(usize::MAX);
+        let max_duration_s = optional_int(&args, "max_duration_s")?.unwrap_or(120);
+        let max_duration_s = u64::try_from(max_duration_s.max(0)).unwrap_or(u64::MAX);
+
+        if self.runtime.config().dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "planned_action": "session_task",
+                "target": goal,
+                "executed": false,
+            })
+            .to_string());
+        }
+
+        let Some((endpoint, model)) = self.resolve_vlm(&args) else {
+            return Err(ZfError::Tool(
+                "no vision (VLM) endpoint available for `desktop_session_task`: start a \
+                 `local-vlm` worker, pass `vlm_endpoint`, or set ZENFORGE_VLM_ENDPOINT"
+                    .into(),
+            ));
+        };
+
+        let timeout_ms = self.runtime.config().max_vla_rtt_ms.max(15_000);
+        let perception: Arc<dyn zf_computer_use::PerceptionBackend> =
+            Arc::new(HttpVlmPerceptionBackend::new(
+                "http-vlm-perception",
+                endpoint.clone(),
+                model.clone(),
+                timeout_ms,
+            ));
+        let policy: Arc<dyn zf_computer_use::PolicyBackend> = Arc::new(HttpVlmPolicyBackend::new(
+            "http-vlm-policy",
+            endpoint,
+            model,
+            timeout_ms,
+        ));
+
+        self.runtime.ensure_local_vla_started().await;
+
+        let session = ComputerUseSession::new(
+            default_runtime(),
+            perception,
+            policy,
+            SessionCoordinator::new(),
+            self.runtime.controller().kill_switch().clone(),
+        )
+        .with_config(
+            SessionConfig::new(goal)
+                .with_max_steps(max_steps)
+                .with_max_duration_ms(max_duration_s.saturating_mul(1000)),
+        );
+        let handle = session.handle();
+        self.runtime.set_active_session(handle);
+        let snapshot = session.run().await;
+        self.runtime.clear_active_session(Some(snapshot.clone()));
+
+        let summary = snapshot
+            .detail
+            .clone()
+            .unwrap_or_else(|| format!("session {:?}", snapshot.state));
+        let done = snapshot.state == SessionState::Completed;
+        Ok(json!({
+            "ok": done,
+            "session": snapshot,
+            "summary": summary,
+        })
+        .to_string())
     }
 }
 
@@ -2014,5 +2373,270 @@ mod tests {
     async fn response_json(response: axum::response::Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_status_reports_inactive_initially() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::build_router(crate::tests::demo_state_with_computer_use(dir.path(), true));
+
+        let response = app
+            .oneshot(request("GET", "/computer/session"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["active"], json!(false));
+        assert!(body["session"].is_null());
+    }
+
+    #[tokio::test]
+    async fn session_steer_returns_conflict_when_idle_and_accepts_when_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let app = crate::build_router(state);
+
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/computer/session/steer",
+                json!({ "prompt": "click the blue button" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/computer/session/steer",
+                json!({ "prompt": "   " }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A registered session handle accepts the steer mid-session.
+        let coordinator = zf_computer_use::SessionCoordinator::new();
+        let kill_switch = zf_computer_use::KillSwitch::new();
+        let session = ComputerUseSession::new(
+            Arc::new(zf_computer_use::FakeDesktopRuntime::new()),
+            Arc::new(zf_computer_use::PassthroughPerceptionBackend::new("test")),
+            Arc::new(TestDonePolicy),
+            coordinator,
+            kill_switch,
+        );
+        let handle = session.handle();
+        vla.set_active_session(handle);
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/computer/session/steer",
+                json!({ "message": "use the keyboard" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = response_json(response).await;
+        assert_eq!(body["steered"], json!(true));
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/computer/session"))
+            .await
+            .unwrap();
+        let body = response_json(response).await;
+        assert_eq!(body["active"], json!(true));
+        assert_eq!(body["session"]["last_steer"], json!("use the keyboard"));
+        assert_eq!(body["session"]["state"], json!("idle"));
+    }
+
+    #[tokio::test]
+    async fn session_stop_requests_stop_and_reports_stopped_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let app = crate::build_router(state);
+
+        // Idle: stop is a no-op that reports stopped=false.
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/computer/session/stop"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["stopped"], json!(false));
+
+        let session = ComputerUseSession::new(
+            Arc::new(zf_computer_use::FakeDesktopRuntime::new()),
+            Arc::new(zf_computer_use::PassthroughPerceptionBackend::new("test")),
+            Arc::new(TestDonePolicy),
+            zf_computer_use::SessionCoordinator::new(),
+            zf_computer_use::KillSwitch::new(),
+        );
+        vla.set_active_session(session.handle());
+
+        let response = app
+            .oneshot(request("POST", "/computer/session/stop"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["stopped"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn session_slot_helpers_clear_and_retain_final_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+
+        let session = ComputerUseSession::new(
+            Arc::new(zf_computer_use::FakeDesktopRuntime::new()),
+            Arc::new(zf_computer_use::PassthroughPerceptionBackend::new("test")),
+            Arc::new(TestDonePolicy),
+            zf_computer_use::SessionCoordinator::new(),
+            zf_computer_use::KillSwitch::new(),
+        );
+        let handle = session.handle();
+        vla.set_active_session(handle);
+        assert!(!vla.steer_active_session("   "));
+        assert!(vla.steer_active_session("go left"));
+
+        let final_snapshot = session.run().await;
+        vla.clear_active_session(Some(final_snapshot.clone()));
+        assert!(!vla.steer_active_session("late message"));
+        assert!(!vla.stop_active_session());
+        assert_eq!(vla.session_snapshot(), Some(final_snapshot));
+    }
+
+    #[tokio::test]
+    async fn desktop_session_task_dry_run_previews_without_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let tool = DesktopSessionTaskTool::new(Arc::clone(&vla));
+
+        assert!(tool.call(json!({})).await.is_err());
+        assert!(tool.call(json!({ "goal": "  " })).await.is_err());
+
+        let output = tool
+            .call(json!({ "goal": "open the settings dialog" }))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["planned_action"], json!("session_task"));
+        assert_eq!(preview["executed"], json!(false));
+        assert_eq!(preview["target"], json!("open the settings dialog"));
+        assert!(vla.session_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn desktop_session_task_guards_sensitive_goals_and_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        vla.apply(ComputerConfigUpdate {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let tool = DesktopSessionTaskTool::new(Arc::clone(&vla));
+
+        // A sensitive goal needs explicit confirmation even in dry-run.
+        let error = tool
+            .call(json!({ "goal": "delete all files in the folder" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("confirmation"), "{error}");
+        let output = tool
+            .call(json!({
+                "goal": "delete all files in the folder",
+                "confirmed": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["dry_run"],
+            json!(true)
+        );
+
+        // Kill switch refuses before any validation or dry-run preview.
+        vla.set_killed(true);
+        let error = tool
+            .call(json!({ "goal": "open the settings dialog" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kill switch"), "{error}");
+        vla.set_killed(false);
+
+        // A disabled server refuses as well.
+        let disabled = crate::tests::demo_state_with_computer_use(dir.path(), false);
+        let disabled_vla = Arc::clone(disabled.computer_vla.as_ref().unwrap());
+        let disabled_tool = DesktopSessionTaskTool::new(disabled_vla);
+        let error = disabled_tool
+            .call(json!({ "goal": "open the settings dialog" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disabled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn desktop_session_task_without_vlm_endpoint_returns_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        // Only run the real loop path when no ambient endpoint is configured.
+        if std::env::var("ZENFORGE_VLM_ENDPOINT").is_ok_and(|v| !v.trim().is_empty()) {
+            return;
+        }
+        let tool = DesktopSessionTaskTool::new(Arc::clone(&vla));
+        let error = tool
+            .call(json!({ "goal": "open the settings dialog" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("VLM"), "{error}");
+        assert!(error.contains("ZENFORGE_VLM_ENDPOINT"), "{error}");
+    }
+
+    /// Minimal policy for tests: completes on the first decision.
+    struct TestDonePolicy;
+
+    #[async_trait]
+    impl zf_computer_use::PolicyBackend for TestDonePolicy {
+        fn name(&self) -> &str {
+            "test-done"
+        }
+
+        async fn decide(
+            &self,
+            _goal: &str,
+            _perception: &zf_computer_use::PerceptionSnapshot,
+            _history: &[String],
+            _steer: Option<&str>,
+        ) -> zf_computer_use::Result<zf_computer_use::PolicyDecision> {
+            Ok(zf_computer_use::PolicyDecision::Done {
+                summary: "done".to_string(),
+            })
+        }
     }
 }

@@ -706,6 +706,9 @@ async fn build_state(
         tools.register(Arc::new(zf_server::computer_use::DesktopVlaTaskTool::new(
             Arc::clone(&computer_vla),
         )));
+        tools.register(Arc::new(
+            zf_server::computer_use::DesktopSessionTaskTool::new(Arc::clone(&computer_vla)),
+        ));
     }
 
     // Every tool call re-reads the live runtime config: deny_all/read_only
