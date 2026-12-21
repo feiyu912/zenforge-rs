@@ -686,6 +686,15 @@ async fn build_state(
         &args.data_dir,
         Arc::clone(&computer_use),
     ));
+    // The AI infrastructure facade: probes local hardware, opens the
+    // persistent model registry at `<data_dir>/infra-registry.json` and
+    // registers the managed `local-vla` + `local-vlm` workers from
+    // `<worker_root>/workers/`.
+    let infra = Arc::new(
+        zf_infra::InfraManager::open(&args.data_dir, worker_root)
+            .map_err(|error| std::io::Error::other(format!("open ai infrastructure: {error}")))?,
+    );
+    computer_vla.attach_infra(Arc::clone(&infra));
     if args.computer_use {
         tools.register(Arc::new(
             zf_server::computer_use::DesktopScreenshotTool::new(
@@ -707,7 +716,8 @@ async fn build_state(
             Arc::clone(&computer_vla),
         )));
         tools.register(Arc::new(
-            zf_server::computer_use::DesktopSessionTaskTool::new(Arc::clone(&computer_vla)),
+            zf_server::computer_use::DesktopSessionTaskTool::new(Arc::clone(&computer_vla))
+                .with_infra(Arc::clone(&infra)),
         ));
     }
 
@@ -836,14 +846,6 @@ async fn build_state(
     );
     let mcp_servers = zf_server::mcp_api::McpServerStore::open(&args.data_dir)
         .map_err(|error| std::io::Error::other(format!("open mcp server store: {error}")))?;
-    // The AI infrastructure facade: probes local hardware, opens the
-    // persistent model registry at `<data_dir>/infra-registry.json` and
-    // registers the managed `local-vla` worker from `worker_root/workers/`.
-    let infra = Arc::new(
-        zf_infra::InfraManager::open(&args.data_dir, worker_root)
-            .map_err(|error| std::io::Error::other(format!("open ai infrastructure: {error}")))?,
-    );
-    computer_vla.attach_infra(Arc::clone(&infra));
     let state = AppState::with_services(
         Arc::new(runner),
         event_log,

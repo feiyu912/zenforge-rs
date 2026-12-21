@@ -1393,6 +1393,75 @@ impl DesktopSessionTaskTool {
         self
     }
 
+    /// Ensures the managed `local-vlm` worker is running when the caller did
+    /// not pass an explicit `vlm_endpoint`.
+    ///
+    /// A stopped `local-vlm` worker is auto-started only when
+    /// `ZENFORGE_AUTO_START_LOCAL_VLM` is truthy or when the process has no
+    /// ambient `ZENFORGE_VLM_ENDPOINT` (see [`should_auto_start_local_vlm`]).
+    /// Returns the ready worker's endpoint + model, or `None`.
+    async fn ensure_local_vlm(&self, args: &Value) -> Option<(String, String)> {
+        let explicit = args
+            .get("vlm_endpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if explicit {
+            return None;
+        }
+        let infra = self.infra.as_ref()?;
+        let worker = infra.workers().get("local-vlm")?;
+        if worker.endpoint.trim().is_empty() {
+            return None;
+        }
+        if worker.state == zf_infra::WorkerState::Stopped {
+            let auto_start_flag = std::env::var("ZENFORGE_AUTO_START_LOCAL_VLM")
+                .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"));
+            let ambient_endpoint = std::env::var("ZENFORGE_VLM_ENDPOINT").ok();
+            if should_auto_start_local_vlm(
+                &worker.state,
+                auto_start_flag,
+                ambient_endpoint.as_deref(),
+            ) {
+                eprintln!(
+                    "[zf-server] auto-starting local-vlm worker on demand for desktop_session_task"
+                );
+                match infra.start_worker("local-vlm", None).await {
+                    Ok(snapshot) if snapshot.state == zf_infra::WorkerState::Ready => {}
+                    Ok(snapshot) => {
+                        eprintln!(
+                            "[zf-server] local-vlm worker did not reach Ready during on-demand start (state={:?})",
+                            snapshot.state
+                        );
+                        return None;
+                    }
+                    Err(error) => {
+                        eprintln!("[zf-server] on-demand local-vlm start failed: {error}");
+                        return None;
+                    }
+                }
+            }
+        }
+        let worker = infra.workers().get("local-vlm")?;
+        if worker.state != zf_infra::WorkerState::Ready || worker.endpoint.trim().is_empty() {
+            return None;
+        }
+        let explicit_model = args
+            .get("vlm_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let model = explicit_model.unwrap_or_else(|| {
+            if worker.model_ref.trim().is_empty() {
+                default_vlm_model()
+            } else {
+                worker.model_ref.clone()
+            }
+        });
+        Some((worker.endpoint, model))
+    }
+
     /// Resolves the VLM endpoint + model: an explicit `vlm_endpoint` wins,
     /// then a ready `local-vlm` managed worker, then `ZENFORGE_VLM_ENDPOINT`.
     fn resolve_vlm(&self, args: &Value) -> Option<(String, String)> {
@@ -1436,6 +1505,27 @@ impl DesktopSessionTaskTool {
 /// Default vision model name when the endpoint does not carry one.
 fn default_vlm_model() -> String {
     "default".to_string()
+}
+
+/// Decides whether a `local-vlm` worker in `state` should be auto-started on
+/// demand for `desktop_session_task`.
+///
+/// Only a `Stopped` worker is ever auto-started. When no ambient
+/// `ZENFORGE_VLM_ENDPOINT` is configured the local worker is the only way
+/// `desktop_session_task` can find a VLM, so it starts by default. An ambient
+/// endpoint means an operator explicitly configured a VLM (typically a remote
+/// vLLM node); that deployment is never silently replaced unless
+/// `ZENFORGE_AUTO_START_LOCAL_VLM` is turned on.
+fn should_auto_start_local_vlm(
+    state: &zf_infra::WorkerState,
+    auto_start_flag: bool,
+    ambient_endpoint: Option<&str>,
+) -> bool {
+    if *state != zf_infra::WorkerState::Stopped {
+        return false;
+    }
+    let ambient_configured = ambient_endpoint.is_some_and(|value| !value.trim().is_empty());
+    auto_start_flag || !ambient_configured
 }
 
 #[async_trait]
@@ -1532,7 +1622,9 @@ impl Tool for DesktopSessionTaskTool {
             .to_string());
         }
 
-        let Some((endpoint, model)) = self.resolve_vlm(&args) else {
+        let local_vlm = self.ensure_local_vlm(&args).await;
+
+        let Some((endpoint, model)) = local_vlm.or_else(|| self.resolve_vlm(&args)) else {
             return Err(ZfError::Tool(
                 "no vision (VLM) endpoint available for `desktop_session_task`: start a \
                  `local-vlm` worker, pass `vlm_endpoint`, or set ZENFORGE_VLM_ENDPOINT"
@@ -2616,6 +2708,194 @@ mod tests {
             .to_string();
         assert!(error.contains("VLM"), "{error}");
         assert!(error.contains("ZENFORGE_VLM_ENDPOINT"), "{error}");
+    }
+
+    /// Builds a `DesktopSessionTaskTool` backed by an `InfraManager` with a
+    /// registered `local-vlm` worker (optionally started against a stub
+    /// `/health` server).
+    async fn session_tool_with_local_vlm(
+        vla: Arc<VlaRuntime>,
+        endpoint: &str,
+        start: bool,
+    ) -> DesktopSessionTaskTool {
+        let workers = zf_infra::WorkerManager::new();
+        workers.register(zf_infra::ManagedWorkerSpec {
+            id: "local-vlm".to_string(),
+            name: "Local VLM Worker".to_string(),
+            kind: "vlm-worker".to_string(),
+            command: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            endpoint: endpoint.to_string(),
+            health_path: "/health".to_string(),
+            memory_mb: 100,
+            backend: zf_infra::ComputeBackend::Metal,
+            model_ref: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit".to_string(),
+        });
+        if start {
+            workers.start("local-vlm", 8_000, None).await.unwrap();
+        }
+        let manager = zf_infra::InfraManager::with_hardware(
+            zf_infra::probe_local_hardware(),
+            zf_infra::ModelRegistry::in_memory(zf_infra::ComputeBackend::Metal),
+            workers,
+        );
+        DesktopSessionTaskTool::new(vla).with_infra(Arc::new(manager))
+    }
+
+    /// A stub HTTP server answering 200 OK on every request, standing in for
+    /// the VLM worker's `/health` probe.
+    async fn stub_health_server() -> (String, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    Ok((mut stream, _)) = listener.accept() => {
+                        let _ = tokio::io::AsyncWriteExt::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), tx)
+    }
+
+    #[tokio::test]
+    async fn resolve_vlm_prefers_explicit_endpoint_then_ready_local_vlm() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let (endpoint, _shutdown) = stub_health_server().await;
+        let tool = session_tool_with_local_vlm(Arc::clone(&vla), &endpoint, true).await;
+
+        // An explicit `vlm_endpoint` always wins and pairs with the default model.
+        let (resolved, model) = tool
+            .resolve_vlm(&json!({ "vlm_endpoint": "http://10.0.0.5:8000" }))
+            .unwrap();
+        assert_eq!(resolved, "http://10.0.0.5:8000");
+        assert_eq!(model, default_vlm_model());
+
+        // With no explicit endpoint, a ready `local-vlm` worker is used with
+        // its model_ref.
+        let (resolved, model) = tool.resolve_vlm(&json!({})).unwrap();
+        assert_eq!(resolved, endpoint);
+        assert_eq!(model, "mlx-community/Qwen2.5-VL-7B-Instruct-4bit");
+
+        // An explicit model overrides the worker's model_ref.
+        let (_, model) = tool
+            .resolve_vlm(&json!({ "vlm_model": "custom-vlm" }))
+            .unwrap();
+        assert_eq!(model, "custom-vlm");
+    }
+
+    #[tokio::test]
+    async fn ensure_local_vlm_returns_ready_worker_without_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let (endpoint, _shutdown) = stub_health_server().await;
+        let tool = session_tool_with_local_vlm(Arc::clone(&vla), &endpoint, true).await;
+
+        // Already Ready: returns the endpoint + model directly.
+        let (resolved, model) = tool.ensure_local_vlm(&json!({})).await.unwrap();
+        assert_eq!(resolved, endpoint);
+        assert_eq!(model, "mlx-community/Qwen2.5-VL-7B-Instruct-4bit");
+
+        // An explicit `vlm_endpoint` opts out of the local-worker path.
+        assert!(
+            tool.ensure_local_vlm(&json!({ "vlm_endpoint": "http://10.0.0.5:8000" }))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_local_vlm_auto_starts_stopped_worker() {
+        // Policy: only a Stopped worker starts; no ambient endpoint or an
+        // explicit auto-start flag enables it, a configured remote endpoint
+        // does not unless the flag is on.
+        assert!(should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Stopped,
+            false,
+            None
+        ));
+        assert!(should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Stopped,
+            false,
+            Some("   ")
+        ));
+        assert!(should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Stopped,
+            true,
+            Some("http://10.0.0.5:8000")
+        ));
+        assert!(!should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Stopped,
+            false,
+            Some("http://10.0.0.5:8000")
+        ));
+        assert!(!should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Ready,
+            true,
+            None
+        ));
+        assert!(!should_auto_start_local_vlm(
+            &zf_infra::WorkerState::Error,
+            true,
+            None
+        ));
+
+        // End-to-end: a Stopped worker with a 200-OK health probe reaches
+        // `Ready` and yields its endpoint + model (unless an ambient remote
+        // endpoint redirects resolution elsewhere).
+        let ambient_remote = std::env::var("ZENFORGE_VLM_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if ambient_remote.is_some()
+            && !std::env::var("ZENFORGE_AUTO_START_LOCAL_VLM")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::demo_state_with_computer_use(dir.path(), true);
+        let vla = Arc::clone(state.computer_vla.as_ref().unwrap());
+        let (endpoint, _shutdown) = stub_health_server().await;
+        let tool = session_tool_with_local_vlm(Arc::clone(&vla), &endpoint, false).await;
+        assert_eq!(
+            tool.infra
+                .as_ref()
+                .unwrap()
+                .workers()
+                .get("local-vlm")
+                .unwrap()
+                .state,
+            zf_infra::WorkerState::Stopped
+        );
+        let (resolved, model) = tool
+            .ensure_local_vlm(&json!({}))
+            .await
+            .expect("stopped local-vlm should auto-start");
+        assert_eq!(resolved, endpoint);
+        assert_eq!(model, "mlx-community/Qwen2.5-VL-7B-Instruct-4bit");
+        assert_eq!(
+            tool.infra
+                .as_ref()
+                .unwrap()
+                .workers()
+                .get("local-vlm")
+                .unwrap()
+                .state,
+            zf_infra::WorkerState::Ready
+        );
     }
 
     /// Minimal policy for tests: completes on the first decision.

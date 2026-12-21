@@ -35,6 +35,16 @@ const DEFAULT_VLA_MODEL_REF: &str = "SteelmanLabs/Dexter-1-0.8B";
 const DEFAULT_VLA_MEMORY_MB: u64 = 4_800;
 /// Port passed to the default local VLA worker.
 const DEFAULT_VLA_PORT: &str = "8765";
+/// Identifier of the default managed local VLM worker.
+const DEFAULT_VLM_WORKER_ID: &str = "local-vlm";
+/// Endpoint the default local VLM worker listens on.
+const DEFAULT_VLM_ENDPOINT: &str = "http://127.0.0.1:8766";
+/// Default model reference passed to the local VLM worker.
+const DEFAULT_VLM_MODEL_REF: &str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit";
+/// Memory budget (MiB) reserved for the default Qwen2.5-VL VLM worker.
+const DEFAULT_VLM_MEMORY_MB: u64 = 5_200;
+/// Port passed to the default local VLM worker.
+const DEFAULT_VLM_PORT: &str = "8766";
 /// Free memory (MiB) below which only the minimum swarm concurrency is safe.
 const MIN_FREE_MEMORY_MB: u64 = 4_096;
 /// Free memory (MiB) that buys each additional concurrent swarm slot.
@@ -146,7 +156,8 @@ impl InfraManager {
     /// Probes local hardware, opens (creating if needed) the persistent
     /// registry at `<data_dir>/infra-registry.json`, creates a worker manager
     /// and registers the default `local-vla` worker pointing at
-    /// `<worker_root>/workers/vla-worker/server.py`.
+    /// `<worker_root>/workers/vla-worker/server.py` plus the default
+    /// `local-vlm` worker pointing at `<worker_root>/workers/vlm-worker/server.py`.
     ///
     /// `repo_or_resource_root` locates the repository or resource root that
     /// contains `workers/`; when `None` the current working directory is used.
@@ -162,6 +173,7 @@ impl InfraManager {
         let root = repo_or_resource_root
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         workers.register(default_vla_worker_spec(&root, &hardware)?);
+        workers.register(default_vlm_worker_spec(&root, &hardware)?);
         Ok(Self {
             hardware,
             registry,
@@ -548,12 +560,75 @@ fn default_vla_worker_spec(
     })
 }
 
+/// The VLM worker prefers MLX on Apple Silicon, CUDA on NVIDIA hosts and the
+/// CPU fallback elsewhere (mirroring what `--backend auto` picks in Python).
+fn default_vlm_backend(hardware: &HardwareProfile) -> ComputeBackend {
+    match hardware.primary_local_backend {
+        ComputeBackend::Metal | ComputeBackend::Cuda => hardware.primary_local_backend,
+        _ => ComputeBackend::Cpu,
+    }
+}
+
+fn default_vlm_worker_spec(
+    root: &Path,
+    hardware: &HardwareProfile,
+) -> std::io::Result<ManagedWorkerSpec> {
+    let script_path = root.join("workers/vlm-worker/server.py");
+    if !script_path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "vlm-worker script not found at {}; set a repo/resource root that contains workers/vlm-worker/server.py",
+                script_path.display()
+            ),
+        ));
+    }
+    let cwd = script_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    let mut env = BTreeMap::new();
+    env.insert(
+        "ZF_VLM_MODEL_REF".to_string(),
+        DEFAULT_VLM_MODEL_REF.to_string(),
+    );
+    let args = vec![
+        script_path.display().to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        DEFAULT_VLM_PORT.to_string(),
+        "--backend".to_string(),
+        "auto".to_string(),
+        "--model".to_string(),
+        DEFAULT_VLM_MODEL_REF.to_string(),
+    ];
+    Ok(ManagedWorkerSpec {
+        id: DEFAULT_VLM_WORKER_ID.to_string(),
+        name: "Local VLM Worker".to_string(),
+        kind: "vlm-worker".to_string(),
+        command: "python3".to_string(),
+        args,
+        cwd: Some(cwd),
+        env,
+        endpoint: DEFAULT_VLM_ENDPOINT.to_string(),
+        health_path: "/health".to_string(),
+        memory_mb: DEFAULT_VLM_MEMORY_MB,
+        backend: default_vlm_backend(hardware),
+        model_ref: DEFAULT_VLM_MODEL_REF.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hardware::{AcceleratorInfo, HardwareProfile};
-    use crate::registry::{LOCAL_VLA_DEXTER_ID, ModelRegistry};
+    use crate::registry::{LOCAL_VLA_DEXTER_ID, LOCAL_VLM_QWEN_VL_ID, ModelRegistry};
     use chrono::Utc;
+
+    /// Repository root of this checkout (`crates/zf-infra/../..`), which
+    /// contains `workers/vla-worker/` and `workers/vlm-worker/`.
+    const REPO_ROOT_RESOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
     fn hardware(cores: usize, budget_mb: u64, backend: ComputeBackend) -> HardwareProfile {
         HardwareProfile {
@@ -763,5 +838,144 @@ mod tests {
         );
         assert_eq!(allocated.status_snapshot().allocated_memory_mb, 24_000);
         assert_eq!(allocated.recommended_swarm_concurrency(), 2);
+    }
+
+    #[tokio::test]
+    async fn open_registers_default_local_vlm_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            InfraManager::open(dir.path(), Some(PathBuf::from(REPO_ROOT_RESOURCE))).unwrap();
+        let worker = manager.workers().get(DEFAULT_VLM_WORKER_ID).unwrap();
+        assert_eq!(worker.kind, "vlm-worker");
+        assert_eq!(worker.endpoint, DEFAULT_VLM_ENDPOINT);
+        assert_eq!(worker.model_ref, DEFAULT_VLM_MODEL_REF);
+        assert_eq!(worker.memory_mb, DEFAULT_VLM_MEMORY_MB);
+        assert_eq!(worker.state, WorkerState::Stopped);
+        // The VLA worker is still registered alongside it.
+        assert!(manager.workers().get(DEFAULT_VLA_WORKER_ID).is_some());
+
+        let spec =
+            default_vlm_worker_spec(Path::new(REPO_ROOT_RESOURCE), manager.hardware()).unwrap();
+        assert!(
+            spec.args
+                .iter()
+                .any(|arg| arg.ends_with("workers/vlm-worker/server.py")),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["--backend", "auto"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["--port", DEFAULT_VLM_PORT]),
+            "{:?}",
+            spec.args
+        );
+        match manager.hardware().primary_local_backend {
+            ComputeBackend::Metal => assert_eq!(spec.backend, ComputeBackend::Metal),
+            ComputeBackend::Cuda => assert_eq!(spec.backend, ComputeBackend::Cuda),
+            _ => assert_eq!(spec.backend, ComputeBackend::Cpu),
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_routes_to_ready_local_vlm_worker() {
+        let hw = hardware(10, 24_000, ComputeBackend::Metal);
+        let (endpoint, _shutdown) = health_server().await;
+        let mut spec = vla_spec("local-vlm", endpoint, DEFAULT_VLM_MEMORY_MB);
+        spec.kind = "vlm-worker".into();
+        spec.model_ref = DEFAULT_VLM_MODEL_REF.into();
+        let workers = WorkerManager::new();
+        workers.register(spec);
+        workers.start("local-vlm", 8_000, None).await.unwrap();
+        let manager = InfraManager::with_hardware(
+            hw,
+            ModelRegistry::in_memory(ComputeBackend::Metal),
+            workers,
+        );
+
+        // Vision with prefer_local picks the managed local-vlm worker.
+        let decision = manager.route(&request(
+            ModelCapability::Vision,
+            TaskPriority::Interactive,
+            true,
+        ));
+        assert_eq!(decision.model_id, LOCAL_VLM_QWEN_VL_ID);
+        assert_eq!(
+            decision.worker_id.as_deref().map(str::to_owned),
+            Some(DEFAULT_VLM_WORKER_ID.to_string())
+        );
+        assert_eq!(decision.backend, ComputeBackend::Metal);
+        assert!(decision.endpoint.is_some());
+        assert!(!decision.fallback_used);
+
+        // Without a ready local-vlm worker, Vision falls back to cloud-primary.
+        let no_ready = InfraManager::with_hardware(
+            hardware(10, 24_000, ComputeBackend::Metal),
+            ModelRegistry::in_memory(ComputeBackend::Metal),
+            WorkerManager::new(),
+        );
+        let fallback = no_ready.route(&request(
+            ModelCapability::Vision,
+            TaskPriority::Interactive,
+            true,
+        ));
+        assert_eq!(fallback.model_id, CLOUD_PRIMARY_ID);
+        assert!(fallback.fallback_used);
+    }
+
+    #[tokio::test]
+    async fn vision_routes_to_remote_vlm_descriptor_when_registered() {
+        // A remote OpenAI-compatible VLM (e.g. RTX 5070 Ti node) registered as a
+        // Cuda descriptor is selected for Vision when it is the ready candidate.
+        let hw = hardware(10, 24_000, ComputeBackend::Cuda);
+        let (endpoint, _shutdown) = health_server().await;
+        let workers = WorkerManager::new();
+        let manager = InfraManager::with_hardware(
+            hw,
+            ModelRegistry::in_memory(ComputeBackend::Cuda),
+            workers,
+        );
+        let remote = ModelDescriptor {
+            id: "remote-vlm-5070ti".into(),
+            name: "Remote Qwen2.5-VL (5070 Ti)".into(),
+            backend: ComputeBackend::Cuda,
+            capabilities: vec![ModelCapability::Vision],
+            memory_mb: 0,
+            context_window: 32_768,
+            endpoint: Some(endpoint.clone()),
+            model_ref: "Qwen/Qwen2.5-VL-7B-Instruct".into(),
+            worker_id: Some(DEFAULT_VLM_WORKER_ID.to_string()),
+            enabled: true,
+            builtin: false,
+        };
+        manager.registry().upsert(remote).unwrap();
+        let mut spec = vla_spec("local-vlm", endpoint.clone(), DEFAULT_VLM_MEMORY_MB);
+        spec.kind = "vlm-worker".into();
+        spec.backend = ComputeBackend::Cuda;
+        spec.model_ref = "Qwen/Qwen2.5-VL-7B-Instruct".into();
+        manager.workers().register(spec);
+        manager
+            .workers()
+            .start("local-vlm", 24_000, None)
+            .await
+            .unwrap();
+
+        let decision = manager.route(&request(
+            ModelCapability::Vision,
+            TaskPriority::Interactive,
+            true,
+        ));
+        assert_eq!(decision.model_id, "remote-vlm-5070ti");
+        assert_eq!(decision.backend, ComputeBackend::Cuda);
+        assert_eq!(decision.worker_id.as_deref(), Some(DEFAULT_VLM_WORKER_ID));
+        assert_eq!(decision.endpoint.as_deref(), Some(endpoint.as_str()));
+        assert!(!decision.fallback_used);
     }
 }

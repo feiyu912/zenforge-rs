@@ -137,9 +137,11 @@ fn rebase_endpoint(endpoint: &str, port: u16) -> String {
 }
 fn apply_overrides(spec: &ManagedWorkerSpec, o: &WorkerStartOverrides) -> ManagedWorkerSpec {
     let mut e = spec.clone();
-    if spec.kind != "vla-worker" {
-        return e;
-    }
+    let remote_url_flag = match spec.kind.as_str() {
+        "vla-worker" => "--vllm-url",
+        "vlm-worker" => "--remote-url",
+        _ => return e,
+    };
     if let Some(port) = o.port {
         upsert_flag(&mut e.args, "--port", &port.to_string());
         e.endpoint = rebase_endpoint(&e.endpoint, port);
@@ -152,7 +154,7 @@ fn apply_overrides(spec: &ManagedWorkerSpec, o: &WorkerStartOverrides) -> Manage
         upsert_flag(&mut e.args, "--backend", backend);
     }
     if let Some(url) = &o.vllm_url {
-        upsert_flag(&mut e.args, "--vllm-url", url);
+        upsert_flag(&mut e.args, remote_url_flag, url);
     }
     e
 }
@@ -587,5 +589,58 @@ mod tests {
         assert_eq!(m.allocated_memory_mb(), 0);
         let _ = tx.send(());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn overrides_rebase_vlm_worker_flags() {
+        let mut vlm = spec("local-vlm", "http://127.0.0.1:8766", 5_200);
+        vlm.kind = "vlm-worker".into();
+        vlm.args = vec![
+            "server.py".into(),
+            "--port".into(),
+            "8766".into(),
+            "--backend".into(),
+            "auto".into(),
+        ];
+        let overridden = apply_overrides(
+            &vlm,
+            &WorkerStartOverrides {
+                port: Some(8877),
+                model_ref: Some("Qwen/Qwen2.5-VL-7B-Instruct".into()),
+                backend: Some("remote".into()),
+                vllm_url: Some("http://192.168.1.40:8000/v1/chat/completions".into()),
+                health_timeout_ms: None,
+            },
+        );
+        assert_eq!(overridden.endpoint, "http://127.0.0.1:8877");
+        assert_eq!(overridden.model_ref, "Qwen/Qwen2.5-VL-7B-Instruct");
+        let args = overridden.args.join(" ");
+        assert!(args.contains("--port 8877"), "{args}");
+        assert!(args.contains("--backend remote"), "{args}");
+        assert!(
+            args.contains("--model Qwen/Qwen2.5-VL-7B-Instruct"),
+            "{args}"
+        );
+        assert!(
+            args.contains("--remote-url http://192.168.1.40:8000/v1/chat/completions"),
+            "{args}"
+        );
+        // The VLM worker must never get the VLA-specific flag.
+        assert!(!args.contains("--vllm-url"), "{args}");
+    }
+
+    #[test]
+    fn overrides_ignore_unknown_worker_kinds() {
+        let mut other = spec("other", "http://127.0.0.1:9000", 0);
+        other.kind = "custom-worker".into();
+        let overridden = apply_overrides(
+            &other,
+            &WorkerStartOverrides {
+                port: Some(9100),
+                ..Default::default()
+            },
+        );
+        assert_eq!(overridden.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(overridden, other);
     }
 }

@@ -99,6 +99,18 @@ else
   die "workers/vla-worker directory not found — cannot bundle the managed VLA worker"
 fi
 
+# Managed local VLM worker: zf-server locates it at Resources/workers/vlm-worker.
+if [ -d workers/vlm-worker ]; then
+  log "Bundling workers/vlm-worker (excluding __pycache__ and .venv)"
+  rsync -a --delete \
+    --exclude '__pycache__/' \
+    --exclude '*.pyc' \
+    --exclude '.venv/' \
+    workers/vlm-worker/ "$APP_CONTENTS/Resources/workers/vlm-worker/"
+else
+  die "workers/vlm-worker directory not found — cannot bundle the managed VLM worker"
+fi
+
 cp -R apps/desktop/dist/. "$APP_CONTENTS/Resources/ui/"
 cp "$BUILD_TMP/AppIcon.icns" "$APP_CONTENTS/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP_CONTENTS/PkgInfo"
