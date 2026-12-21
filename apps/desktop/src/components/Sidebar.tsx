@@ -520,7 +520,7 @@ export function Sidebar({
                           )}
                           <span className="zf-sidebar-item-title" style={{ flex: 1 }}>{run.title || 'Untitled'}</span>
                           {run.updated_at && (
-                            <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                            <span className="zf-sidebar-item-time">
                               {relativeTime(run.updated_at)}
                             </span>
                           )}

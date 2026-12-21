@@ -291,14 +291,25 @@ a:hover {
   font-size: 11px;
   color: var(--text-muted);
 }
+.zf-sidebar-item-time {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
 .zf-sidebar-row {
   position: relative;
 }
 .zf-sidebar-row > .zf-sidebar-item {
   width: 100%;
 }
-.zf-sidebar-row > .zf-sidebar-item.active {
-  padding-right: 30px;
+.zf-sidebar-row:hover .zf-sidebar-item-time,
+.zf-sidebar-row:focus-within .zf-sidebar-item-time,
+.zf-sidebar-row.confirming .zf-sidebar-item-time {
+  opacity: 0;
+}
+.zf-sidebar-row.confirming .zf-sidebar-item-title {
+  padding-right: 48px;
 }
 .zf-sidebar-delete {
   position: absolute;
