@@ -128,7 +128,13 @@ impl AnthropicClient {
         });
 
         if !system_parts.is_empty() {
-            body["system"] = json!(system_parts.join("\n\n"));
+            let joined = system_parts.join("\n\n");
+            match request.cache_prefix_bytes {
+                Some(prefix_bytes) => {
+                    body["system"] = system_with_cache_breakpoint(&joined, prefix_bytes)
+                }
+                None => body["system"] = json!(joined),
+            }
         }
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools.iter().map(tool_body).collect::<Vec<Value>>());
@@ -375,6 +381,32 @@ fn apply_stream_frame(
     }
 
     Ok(false)
+}
+
+/// Renders the top-level `system` field as Anthropic system content blocks
+/// with an ephemeral `cache_control` breakpoint at `prefix_bytes`.
+///
+/// The breakpoint must sit on a block boundary, so the joined system text is
+/// split at the last char boundary not past `prefix_bytes`; a zero or
+/// out-of-range offset places the breakpoint on the whole text.
+fn system_with_cache_breakpoint(system: &str, prefix_bytes: usize) -> Value {
+    let end = prefix_bytes.min(system.len());
+    let mut split = end;
+    while split > 0 && !system.is_char_boundary(split) {
+        split -= 1;
+    }
+    let (prefix, tail) = system.split_at(split);
+
+    let mut blocks = Vec::with_capacity(2);
+    blocks.push(json!({
+        "type": "text",
+        "text": prefix,
+        "cache_control": {"type": "ephemeral"},
+    }));
+    if !tail.is_empty() {
+        blocks.push(json!({"type": "text", "text": tail}));
+    }
+    Value::Array(blocks)
 }
 
 /// Appends the accumulated tool-result run as one `user` turn and clears it.
@@ -1154,6 +1186,65 @@ mod tests {
         assert_eq!(streamed["stream"], serde_json::json!(true));
         assert_eq!(streamed["model"], plain["model"]);
         assert_eq!(streamed["messages"], plain["messages"]);
+    }
+
+    #[test]
+    fn cache_prefix_bytes_emits_ephemeral_system_blocks() {
+        let client = client();
+        // "prefix" is 6 bytes followed by "\n\n" + "tail".
+        let request =
+            CompletionRequest::new(vec![Message::system("prefix\n\ntail"), Message::user("hi")])
+                .with_cache_prefix_bytes(6);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["system"],
+            serde_json::json!([
+                {"type": "text", "text": "prefix", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "\n\ntail"},
+            ])
+        );
+    }
+
+    #[test]
+    fn cache_breakpoint_at_whole_system_text_emits_one_block() {
+        let client = client();
+        let request =
+            CompletionRequest::new(vec![Message::system("all of it"), Message::user("hi")])
+                .with_cache_prefix_bytes(9);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["system"],
+            serde_json::json!([
+                {"type": "text", "text": "all of it", "cache_control": {"type": "ephemeral"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn cache_breakpoint_splits_on_a_char_boundary() {
+        let client = client();
+        // "é" is two bytes; requesting a split inside it backs up to the start.
+        let request = CompletionRequest::new(vec![Message::system("éx"), Message::user("hi")])
+            .with_cache_prefix_bytes(1);
+
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(
+            value["system"],
+            serde_json::json!([
+                {"type": "text", "text": "", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "éx"},
+            ])
+        );
+    }
+
+    #[test]
+    fn absent_cache_prefix_keeps_plain_system_string() {
+        let client = client();
+        let request = CompletionRequest::new(vec![Message::system("plain"), Message::user("hi")]);
+        let value = serde_json::to_value(client.build_body(&request)).unwrap();
+        assert_eq!(value["system"], serde_json::json!("plain"));
     }
 }
 

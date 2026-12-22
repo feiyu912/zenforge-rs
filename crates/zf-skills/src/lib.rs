@@ -6,6 +6,7 @@
 
 mod catalog;
 mod frontmatter;
+mod optimizer;
 mod prompt;
 
 use std::io;
@@ -13,6 +14,10 @@ use std::path::PathBuf;
 
 pub use catalog::{Skill, SkillCatalog};
 pub use frontmatter::{SkillDocument, SkillFrontmatter, parse_frontmatter};
+pub use optimizer::{
+    AttemptRecord, DefaultSkillQualifier, QualificationResult, Reflection, ReplayMatch,
+    SkillCandidate, SkillOptimizer, SkillQualifier, SkillStage, find_replay_match,
+};
 pub use prompt::{load_system_prompt, system_prompt_block};
 use thiserror::Error;
 
@@ -71,5 +76,19 @@ pub enum SkillError {
         first: PathBuf,
         /// The second file declaring the name.
         second: PathBuf,
+    },
+
+    /// A candidate was promoted before reaching [`optimizer::SkillStage::Replay`].
+    #[error("skill candidate is at stage {stage:?} and must reach Replay before promotion")]
+    NotQualified {
+        /// The stage the candidate was at when promotion was attempted.
+        stage: optimizer::SkillStage,
+    },
+
+    /// A candidate's slug is empty or contains unsafe path characters.
+    #[error("unsafe skill slug `{slug}`")]
+    InvalidSlug {
+        /// The rejected slug.
+        slug: String,
     },
 }

@@ -630,6 +630,8 @@ async fn build_state(
                 zf_server::ApprovalMode::Ask
             },
             memory_policy: zf_server::MemoryPolicy::default(),
+            compaction_strategy: zf_compaction::CompactionStrategyKind::default(),
+            auto_compaction_threshold: zf_server::DEFAULT_AUTO_COMPACTION_THRESHOLD,
         },
     };
     let runtime_config_manager = RuntimeConfigManager::new(runtime_config, &args.data_dir);

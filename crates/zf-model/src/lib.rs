@@ -114,12 +114,20 @@ impl std::str::FromStr for ReasoningEffort {
 ///
 /// `tools` stays empty and `max_tokens` unset unless the caller opts in, so
 /// existing plain-text runs send exactly the body they used to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CompletionRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Byte length of the cacheable static prompt prefix, when the caller
+    /// knows it. Providers that support prompt caching use it to place a
+    /// cache breakpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_prefix_bytes: Option<usize>,
+    /// Opaque cache-key hint for providers that key cached prefixes by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 impl CompletionRequest {
@@ -129,6 +137,8 @@ impl CompletionRequest {
             tools: Vec::new(),
             max_tokens: None,
             reasoning_effort: None,
+            cache_prefix_bytes: None,
+            prompt_cache_key: None,
         }
     }
 
@@ -144,6 +154,16 @@ impl CompletionRequest {
 
     pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    pub fn with_cache_prefix_bytes(mut self, cache_prefix_bytes: usize) -> Self {
+        self.cache_prefix_bytes = Some(cache_prefix_bytes);
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, prompt_cache_key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(prompt_cache_key.into());
         self
     }
 }
@@ -317,6 +337,36 @@ mod tests {
             .with_reasoning_effort(Some(ReasoningEffort::High));
         assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(CompletionRequest::new(vec![]).reasoning_effort, None);
+    }
+
+    #[test]
+    fn builders_attach_cache_fields() {
+        let request = CompletionRequest::new(vec![Message::user("hi")])
+            .with_cache_prefix_bytes(2048)
+            .with_prompt_cache_key("zf:prefix:abc");
+        assert_eq!(request.cache_prefix_bytes, Some(2048));
+        assert_eq!(request.prompt_cache_key.as_deref(), Some("zf:prefix:abc"));
+
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        assert_eq!(plain.cache_prefix_bytes, None);
+        assert_eq!(plain.prompt_cache_key, None);
+    }
+
+    #[test]
+    fn cache_fields_serde_roundtrip_and_skip_when_absent() {
+        let plain = CompletionRequest::new(vec![Message::user("hi")]);
+        let encoded = serde_json::to_value(&plain).unwrap();
+        assert_eq!(encoded["cache_prefix_bytes"], serde_json::Value::Null);
+        assert_eq!(encoded["prompt_cache_key"], serde_json::Value::Null);
+
+        let tagged = CompletionRequest::new(vec![Message::user("hi")])
+            .with_cache_prefix_bytes(64)
+            .with_prompt_cache_key("key");
+        let encoded = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(encoded["cache_prefix_bytes"], serde_json::json!(64));
+        assert_eq!(encoded["prompt_cache_key"], serde_json::json!("key"));
+        let decoded: CompletionRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, tagged);
     }
 
     #[tokio::test]

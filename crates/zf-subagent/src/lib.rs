@@ -25,6 +25,7 @@ mod orchestrator;
 mod task_tool;
 pub mod team;
 mod team_tool;
+pub mod topology;
 mod types;
 pub mod worktree;
 
@@ -37,5 +38,9 @@ pub use team::{
     TeamOutcome,
 };
 pub use team_tool::{TEAM_RUN_TOOL_NAME, TeamRunTool};
+pub use topology::{
+    BoardTask, BoardTaskStatus, ExecutionMode, HardwareHint, RecursiveDepthGuard, SharedTaskBoard,
+    SwarmSchedulePlan, SwarmTopologyKind, TaskBoard, plan_swarm, recommend_execution_mode,
+};
 pub use types::{SubagentResult, SubagentSpec, SubagentTask};
 pub use worktree::{WorktreeLease, WorktreeManager, detect_repo_root, short_id};

@@ -12,6 +12,7 @@ pub mod estimator;
 pub mod overflow;
 pub mod policy;
 pub mod prune;
+pub mod strategy;
 pub mod summarizer;
 
 pub use compactor::{CompactRequest, CompactResult, CompactionRecord, Compactor, Config, Reason};
@@ -20,6 +21,12 @@ pub use estimator::{DEFAULT_CHARS_PER_TOKEN, Estimator, HeuristicEstimator};
 pub use overflow::{is_overflow_error, text_is_overflow};
 pub use policy::{Policy, Pressure, PrunePolicy};
 pub use prune::{PruneStats, has_prune_marker, prune_tool_results};
+pub use strategy::{
+    AutoCompactionConfig, AutoCompactionController, CompactionReport, CompactionStrategy,
+    CompactionStrategyKind, FullOverviewSummaryStrategy, HybridCompactionStrategy, OVERVIEW_HEADER,
+    RECENCY_MARKER_PREFIX, RecencySlidingStrategy, TOOL_OUTPUT_PRUNED_MARKER,
+    ToolOutputPruneStrategy,
+};
 pub use summarizer::{
     DEFAULT_INPUT_BUDGET_CHARS, DEFAULT_TRANSCRIPT_MESSAGE_CHARS, ModelSummarizer,
     SUMMARIZE_PROMPT, SUMMARY_PREFIX, SummarizeRequest, Summarizer, Summary, format_transcript,

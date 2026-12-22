@@ -363,6 +363,20 @@ impl MemoryProfileManager {
         if snippets.is_empty() && !force_all && !profile.summary.is_empty() {
             return Ok(self.view());
         }
+        let max_chars = profile.max_chars;
+        // Dreaming consolidation pass: best-effort dedupe/prune of cross-session
+        // memories so the profile refresh below reads the cleaned set.
+        let _ = zf_memory::dream_consolidate_store(
+            self.memories.as_ref(),
+            Scope::User,
+            "",
+            &zf_memory::DreamConfig {
+                max_total_chars: max_chars,
+                ..Default::default()
+            },
+        )
+        .await;
+
         let explicit: Vec<String> = self
             .memories
             .list(Scope::User, "")

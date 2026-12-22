@@ -2791,6 +2791,7 @@ dependencies = [
  "zf-model",
  "zf-planner",
  "zf-policy",
+ "zf-prompt",
  "zf-runtime",
  "zf-sandbox",
  "zf-schedule",
@@ -2807,6 +2808,7 @@ name = "zf-skills"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "thiserror",

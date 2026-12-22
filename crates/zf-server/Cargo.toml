@@ -25,6 +25,7 @@ zf-memory = { path = "../zf-memory" }
 zf-schedule = { path = "../zf-schedule" }
 zf-planner = { path = "../zf-planner" }
 zf-skills = { path = "../zf-skills" }
+zf-prompt.workspace = true
 zf-mcp = { path = "../zf-mcp" }
 zf-subagent = { path = "../zf-subagent" }
 zf-computer-use = { path = "../zf-computer-use" }

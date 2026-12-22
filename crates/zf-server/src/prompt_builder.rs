@@ -41,7 +41,11 @@ silently substitute `web_search` when the user asked you to operate a browser or
 around in a browser, call `web_search` with multiple parallel `queries: [...]` in one call and \
 `web_batch_fetch` for multiple URLs instead of slow sequential single calls.\n\
 - Bots & delegation: If the user mentions `@<handle>` for a configured Bot, delegate via `call_bot`. \
-Use `task` for a single focused subagent or `team_run` for parallel multi-role DAGs.";
+Use `task` for a single focused subagent or `team_run` for parallel multi-role DAGs.\n\
+- Spontaneous delegation: proactively delegate codebase exploration, multi-file search, bug \
+localization, and small self-contained tasks to subagents (`task` / `team_run`) without waiting to be asked.\n\
+- Swarm for research & bug-hunt: parallel `team_run` workers for codebase analysis, audits, and log \
+investigation; a linear lead with git-worktree isolated subagents (`write_isolated`) for coding.";
 
 /// Sources the prompt builder reads on every run.
 pub struct PromptSources {
@@ -112,33 +116,49 @@ pub fn provider(sources: PromptSources) -> SystemPromptProvider {
 
 /// Assembles one system prompt from the live sources.
 pub async fn build(sources: &PromptSources) -> String {
+    build_layered(sources).await.combined()
+}
+
+/// Assembles the prompt as a two-tier [`zf_prompt::cache::LayeredPrompt`]:
+/// the persona, workspace instructions, and installed skills catalog form the
+/// cacheable `StaticPrefix` (ordered deterministically), while the policy
+/// instructions and live memory digest sit in the `DynamicTail` so memory or
+/// policy changes never invalidate the prefix hash.
+pub async fn build_layered(sources: &PromptSources) -> zf_prompt::cache::LayeredPrompt {
+    use zf_prompt::cache::{LayeredPrompt, LayeredSection};
+
     let workspace = sources.workspace();
     let policy = sources.policy();
-    let mut sections: Vec<String> = vec![BASE_PROMPT.to_string()];
+    let mut sections: Vec<LayeredSection> =
+        vec![LayeredSection::static_prefix("base_prompt", 0, BASE_PROMPT)];
 
     let instructions = load_instructions(&sources.data_dir, &workspace);
     if !instructions.trim().is_empty() {
-        sections.push(instructions);
+        sections.push(LayeredSection::static_prefix(
+            "workspace_instructions",
+            10,
+            instructions,
+        ));
     }
 
     if let Some(skills) = load_skills_block(&sources.data_dir, &workspace) {
-        sections.push(skills);
+        sections.push(LayeredSection::static_prefix("skills_catalog", 20, skills));
     }
 
-    sections.push(policy_instructions(policy));
+    sections.push(LayeredSection::dynamic_tail(
+        "policy_instructions",
+        0,
+        policy_instructions(policy),
+    ));
 
     if policy != MemoryPolicy::Off {
         let digest = memory_digest(sources, &workspace).await;
         if !digest.trim().is_empty() {
-            sections.push(digest);
+            sections.push(LayeredSection::dynamic_tail("memory_digest", 10, digest));
         }
     }
 
-    sections
-        .into_iter()
-        .filter(|section| !section.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    LayeredPrompt::assemble(&sections)
 }
 
 /// Reads the instruction files visible to a run: `<data_dir>/AGENTS.md` (the
@@ -506,6 +526,36 @@ mod tests {
             prompt.contains("Use python-docx to build tables."),
             "{prompt}"
         );
+    }
+
+    #[tokio::test]
+    async fn build_layered_prefix_hash_is_stable_when_only_memories_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "Always run clippy.").unwrap();
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        let runtime = manager(&data_dir, &workspace, MemoryPolicy::ExplicitOnly);
+        let sources = PromptSources::new(&data_dir, &workspace, Arc::clone(&memories))
+            .with_runtime_config(runtime);
+
+        let before = build_layered(&sources).await;
+
+        // Mutating memories only touches the dynamic tail, never the prefix.
+        memories
+            .save_deduped(Entry::new(Scope::User, "Prefer terse replies"))
+            .await
+            .unwrap();
+
+        let after = build_layered(&sources).await;
+        assert_eq!(before.prefix_hash, after.prefix_hash);
+        assert_eq!(before.static_prefix, after.static_prefix);
+        assert_ne!(before.dynamic_tail, after.dynamic_tail);
+        assert!(after.dynamic_tail.contains("Prefer terse replies"));
+        assert!(after.static_prefix.contains(BASE_PROMPT));
+        assert!(!after.static_prefix.contains("Prefer terse replies"));
     }
 
     #[tokio::test]

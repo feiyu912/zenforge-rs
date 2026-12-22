@@ -79,7 +79,8 @@ pub use model_config::{
     ReasoningEffort, StoredConfig,
 };
 pub use runtime_config::{
-    ApprovalMode, MemoryPolicy, RuntimeConfig, RuntimeConfigManager, SandboxMode,
+    ApprovalMode, DEFAULT_AUTO_COMPACTION_THRESHOLD, MemoryPolicy, RuntimeConfig,
+    RuntimeConfigManager, SandboxMode,
 };
 pub use web_config::WebConfigManager;
 
@@ -711,10 +712,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/teams", get(teams::list))
         .route("/teams/run", post(teams::run))
+        .route("/teams/plan", post(teams::plan))
         .route(
             "/skills",
             get(skills_api::list_skills).post(skills_api::create_skill),
         )
+        .route("/skills/optimize", post(skills_api::optimize_skill))
+        .route("/skills/replay", get(skills_api::replay_skill))
         .route(
             "/skills/{name}",
             axum::routing::delete(skills_api::delete_skill),

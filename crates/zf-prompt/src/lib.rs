@@ -8,9 +8,14 @@
 //! * [`sessiontitle`] derives terminal-safe, UTF-8-bounded titles from
 //!   hostile model or user text.
 
+pub mod cache;
 pub mod prompt;
 pub mod sessiontitle;
 
+pub use cache::{
+    AnthropicEphemeralPolicy, CacheHints, CacheMetrics, CachePolicy, CacheTier, LayeredPrompt,
+    LayeredSection, LocalKvPrefixPolicy, NoCachePolicy, OpenAiPrefixPolicy, PromptCachePolicy,
+};
 pub use prompt::{
     Context, ContextSnapshotPrefix, OrderContextApprovalPolicy, OrderContextDelegation,
     OrderContextSandboxPolicy, OrderDeliverables, OrderDeploymentPolicy, OrderFileReference,

@@ -150,14 +150,27 @@ fn default_memory_policy() -> MemoryPolicy {
     MemoryPolicy::default()
 }
 
+/// Default context-usage ratio at which automatic compaction triggers.
+pub const DEFAULT_AUTO_COMPACTION_THRESHOLD: f64 = 0.78;
+
+fn default_auto_compaction_threshold() -> f64 {
+    DEFAULT_AUTO_COMPACTION_THRESHOLD
+}
+
 /// Persisted runtime configuration document.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub workspace_root: String,
     pub sandbox_mode: SandboxMode,
     pub approval_mode: ApprovalMode,
     #[serde(default = "default_memory_policy")]
     pub memory_policy: MemoryPolicy,
+    /// Which compaction strategy automatic compaction uses.
+    #[serde(default)]
+    pub compaction_strategy: zf_compaction::CompactionStrategyKind,
+    /// Context-usage ratio (0.0–1.0) at which compaction triggers.
+    #[serde(default = "default_auto_compaction_threshold")]
+    pub auto_compaction_threshold: f64,
 }
 
 impl RuntimeConfig {
@@ -168,6 +181,8 @@ impl RuntimeConfig {
             sandbox_mode: SandboxMode::default(),
             approval_mode: ApprovalMode::default(),
             memory_policy: MemoryPolicy::default(),
+            compaction_strategy: zf_compaction::CompactionStrategyKind::default(),
+            auto_compaction_threshold: default_auto_compaction_threshold(),
         }
     }
 }
@@ -247,11 +262,28 @@ impl RuntimeConfigManager {
             None => previous.memory_policy,
         };
 
+        let compaction_strategy = match update.compaction_strategy.as_deref() {
+            Some(value) => parse_compaction_strategy(value)
+                .ok_or_else(|| format!("unknown compaction_strategy `{value}`"))?,
+            None => previous.compaction_strategy,
+        };
+        let auto_compaction_threshold = match update.auto_compaction_threshold {
+            Some(value) if for_compaction_threshold(value) => value,
+            Some(_) => {
+                return Err(
+                    "auto_compaction_threshold must be a finite value in 0.0..=1.0".to_string(),
+                );
+            }
+            None => previous.auto_compaction_threshold,
+        };
+
         let next = RuntimeConfig {
             workspace_root,
             sandbox_mode,
             approval_mode,
             memory_policy,
+            compaction_strategy,
+            auto_compaction_threshold,
         };
         self.persist(&next).await?;
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = next.clone();
@@ -321,6 +353,27 @@ pub struct RuntimeConfigUpdate {
     pub approval_mode: Option<String>,
     #[serde(default)]
     pub memory_policy: Option<String>,
+    #[serde(default)]
+    pub compaction_strategy: Option<String>,
+    #[serde(default)]
+    pub auto_compaction_threshold: Option<f64>,
+}
+
+/// Parses the wire name of a [`zf_compaction::CompactionStrategyKind`].
+fn parse_compaction_strategy(value: &str) -> Option<zf_compaction::CompactionStrategyKind> {
+    use zf_compaction::CompactionStrategyKind;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "tool_output_prune" => Some(CompactionStrategyKind::ToolOutputPrune),
+        "recency_sliding" => Some(CompactionStrategyKind::RecencySliding),
+        "full_overview_summary" => Some(CompactionStrategyKind::FullOverviewSummary),
+        "hybrid" => Some(CompactionStrategyKind::Hybrid),
+        _ => None,
+    }
+}
+
+/// Whether `value` is a usable compaction threshold: finite and in `0.0..=1.0`.
+fn for_compaction_threshold(value: f64) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
 /// Current git branch of `workspace_root`, or `None` when it is not a git
@@ -877,6 +930,8 @@ mod tests {
                 sandbox_mode: SandboxMode::ReadOnly,
                 approval_mode: ApprovalMode::Ask,
                 memory_policy: MemoryPolicy::ExplicitOnly,
+                compaction_strategy: zf_compaction::CompactionStrategyKind::default(),
+                auto_compaction_threshold: DEFAULT_AUTO_COMPACTION_THRESHOLD,
             },
             dir.path(),
         );
@@ -891,6 +946,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = RuntimeConfigManager::new(RuntimeConfig::new(dir.path()), dir.path());
         assert!(manager.policy().is_none());
+    }
+
+    #[test]
+    fn legacy_runtime_config_deserializes_with_compaction_defaults() {
+        let legacy = serde_json::json!({
+            "workspace_root": "/tmp/ws",
+            "sandbox_mode": "workspace_write",
+            "approval_mode": "ask",
+            "memory_policy": "explicit_only",
+        });
+        let parsed: RuntimeConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            parsed.compaction_strategy,
+            zf_compaction::CompactionStrategyKind::Hybrid
+        );
+        assert_eq!(
+            parsed.auto_compaction_threshold,
+            DEFAULT_AUTO_COMPACTION_THRESHOLD
+        );
+
+        // Round-tripping a config with non-default compaction settings works too.
+        let mut updated = RuntimeConfig::new("/tmp/ws");
+        updated.compaction_strategy = zf_compaction::CompactionStrategyKind::RecencySliding;
+        updated.auto_compaction_threshold = 0.9;
+        let round_trip: RuntimeConfig =
+            serde_json::from_value(serde_json::to_value(&updated).unwrap()).unwrap();
+        assert_eq!(round_trip, updated);
+        assert_eq!(
+            parse_compaction_strategy("full_overview_summary"),
+            Some(zf_compaction::CompactionStrategyKind::FullOverviewSummary)
+        );
+        assert_eq!(parse_compaction_strategy("nope"), None);
     }
 
     #[test]

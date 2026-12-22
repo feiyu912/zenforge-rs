@@ -4094,3 +4094,88 @@ async fn delete_run_rejects_traversal_and_unknown_ids() {
         );
     }
 }
+
+#[tokio::test]
+async fn team_plan_endpoint_derives_schedule_from_goal_and_hardware() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()).with_data_dir(dir.path()));
+
+    // A research goal defaults to the orchestrator DAG with no worktree.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/teams/plan",
+            serde_json::json!({ "goal": "Research the codebase and investigate the auth module" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let plan = response_json(response).await;
+    assert_eq!(plan["mode"], "research_swarm");
+    assert_eq!(plan["topology"], "orchestrator_dag");
+    assert_eq!(plan["use_worktree_isolation"], false);
+    assert!(plan["max_concurrency"].as_u64().unwrap() >= 1, "{plan}");
+
+    // A coding goal isolates each worker in a worktree and honors topology.
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/teams/plan",
+            serde_json::json!({
+                "goal": "Implement the rate limiter feature and add tests",
+                "topology": "recursive_subagent",
+            }),
+        ))
+        .await
+        .unwrap();
+    let plan = response_json(response).await;
+    assert_eq!(plan["mode"], "linear_coding_worktree");
+    assert_eq!(plan["topology"], "recursive_subagent");
+    assert_eq!(plan["use_worktree_isolation"], true);
+
+    // An empty goal is rejected.
+    let response = app
+        .oneshot(post_json(
+            "/teams/plan",
+            serde_json::json!({ "goal": "   " }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn skills_optimize_and_replay_routes_are_mounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(dir.path()).with_data_dir(dir.path()));
+
+    let response = app
+        .clone()
+        .oneshot(post_json(
+            "/skills/optimize",
+            serde_json::json!({
+                "task_summary": "Reconcile bank statements monthly",
+                "steps": ["Download the statement", "Match each transaction"],
+                "succeeded": true,
+                "tool_calls": 2,
+                "tags": ["finance"],
+                "auto_promote": true,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["qualification"]["passed"], true);
+    assert!(body["promoted_path"].as_str().is_some(), "{body}");
+
+    let response = app
+        .oneshot(get_request(
+            "/skills/replay?q=reconcile%20bank%20statements",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["match"]["name"], "reconcile bank statements monthly");
+}

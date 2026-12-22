@@ -477,6 +477,10 @@ struct ChatUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// DeepSeek reports cached prompt tokens as a top-level field instead of
+    /// inside `prompt_tokens_details`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    prompt_cache_hit_tokens: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -490,10 +494,11 @@ impl ChatUsage {
         if self.prompt_tokens == 0 && self.completion_tokens == 0 {
             return None;
         }
-        let cached = self
+        let openai_cached = self
             .prompt_tokens_details
             .map(|details| details.cached_tokens)
             .unwrap_or_default();
+        let cached = openai_cached.max(self.prompt_cache_hit_tokens);
         Some(TokenUsage::new(
             self.prompt_tokens,
             self.completion_tokens,
@@ -1014,6 +1019,50 @@ mod tests {
         );
         assert_eq!(streamed["model"], plain["model"]);
         assert_eq!(streamed["messages"], plain["messages"]);
+    }
+
+    #[test]
+    fn parses_deepseek_prompt_cache_hit_tokens() {
+        let fixture = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {
+                "prompt_tokens": 40,
+                "completion_tokens": 6,
+                "prompt_cache_hit_tokens": 24,
+                "prompt_cache_miss_tokens": 16
+            }
+        }"#;
+        let response = OpenAiClient::parse_body(fixture).unwrap();
+        assert_eq!(response.usage, Some(TokenUsage::new(40, 6, 24)));
+    }
+
+    #[test]
+    fn deepseek_cache_hit_tokens_default_when_absent_or_null() {
+        let fixture = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_cache_hit_tokens": null
+            }
+        }"#;
+        let response = OpenAiClient::parse_body(fixture).unwrap();
+        assert_eq!(response.usage, Some(TokenUsage::new(10, 2, 0)));
+    }
+
+    #[test]
+    fn openai_and_deepseek_cached_sources_take_the_larger() {
+        let fixture = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 12},
+                "prompt_cache_hit_tokens": 30
+            }
+        }"#;
+        let response = OpenAiClient::parse_body(fixture).unwrap();
+        assert_eq!(response.usage, Some(TokenUsage::new(100, 5, 30)));
     }
 }
 

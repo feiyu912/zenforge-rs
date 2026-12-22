@@ -256,6 +256,64 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
     Json(record).into_response()
 }
 
+/// The full `POST /teams/plan` request body.
+#[derive(Debug, Default, Deserialize)]
+pub struct TeamPlanRequest {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub topology: Option<zf_subagent::SwarmTopologyKind>,
+}
+
+/// Builds a [`zf_subagent::HardwareHint`] from the live infra manager's
+/// telemetry, or sensible defaults when no infra manager is configured.
+fn hardware_hint(state: &AppState) -> zf_subagent::HardwareHint {
+    match state.infra.as_ref() {
+        Some(infra) => {
+            let hardware = infra.hardware();
+            let active_local_workers = infra
+                .workers()
+                .list()
+                .iter()
+                .filter(|worker| {
+                    matches!(
+                        worker.state,
+                        zf_infra::WorkerState::Ready
+                            | zf_infra::WorkerState::Starting
+                            | zf_infra::WorkerState::Unhealthy
+                    )
+                })
+                .count();
+            zf_subagent::HardwareHint {
+                cpu_cores: hardware.cpu_cores,
+                available_memory_gb: hardware.ram_total_mb as f64 / 1024.0,
+                active_local_workers,
+                remote_api_concurrency_cap: infra.recommended_swarm_concurrency(),
+            }
+        }
+        None => zf_subagent::HardwareHint {
+            cpu_cores: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+            available_memory_gb: 8.0,
+            active_local_workers: 0,
+            remote_api_concurrency_cap: 4,
+        },
+    }
+}
+
+/// `POST /teams/plan` — plans a swarm schedule from a goal and live hardware
+/// telemetry without starting any work.
+pub async fn plan(State(state): State<AppState>, Json(body): Json<TeamPlanRequest>) -> Response {
+    let goal = body.goal.trim();
+    if goal.is_empty() {
+        return bad_request("goal must not be empty");
+    }
+    let hint = hardware_hint(&state);
+    let schedule = zf_subagent::plan_swarm(goal, body.topology, &hint);
+    Json(schedule).into_response()
+}
+
 /// Delegates one task to a fresh child run on the shared runner, folding
 /// each predecessor's summary into the child prompt.
 ///

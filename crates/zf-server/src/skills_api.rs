@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use axum::Json;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -722,6 +722,118 @@ pub async fn delete_skill(
     delete_skill_with(state.skill_roots(), &name).await
 }
 
+/// Body of `POST /skills/optimize`: an attempt to reflect on and turn into a
+/// reusable `SKILL.md` candidate.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct OptimizeSkillRequest {
+    #[serde(default)]
+    pub task_summary: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub succeeded: bool,
+    #[serde(default)]
+    pub tool_calls: usize,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub auto_promote: bool,
+}
+
+/// `POST /skills/optimize` (handler over [`SkillRoots`]): runs the
+/// `Attempt -> Reflect -> Build -> Qualify` pipeline and, when
+/// `auto_promote` is set and the candidate reached `Replay`, promotes it to
+/// `<data_dir>/skills/<slug>/SKILL.md`.
+pub async fn optimize_skill_with(roots: SkillRoots, body: OptimizeSkillRequest) -> Response {
+    let attempt = zf_skills::AttemptRecord {
+        task_summary: body.task_summary,
+        steps: body.steps,
+        succeeded: body.succeeded,
+        tool_calls: body.tool_calls,
+        tags: body.tags,
+    };
+    let reflection = zf_skills::SkillOptimizer::reflect(&attempt);
+    let Some(mut candidate) = zf_skills::SkillOptimizer::build_candidate(&reflection) else {
+        return Json(json!({
+            "reflection": reflection,
+            "candidate": null,
+            "qualification": null,
+            "promoted_path": null,
+        }))
+        .into_response();
+    };
+    let qualification = zf_skills::SkillOptimizer::qualify_candidate(
+        &mut candidate,
+        &zf_skills::DefaultSkillQualifier,
+    );
+    let mut promoted_path: Option<String> = None;
+    if body.auto_promote && candidate.stage == zf_skills::SkillStage::Replay {
+        match zf_skills::SkillOptimizer::promote_to_dir(&candidate, &roots.skills_dir()) {
+            Ok(path) => promoted_path = Some(path.to_string_lossy().into_owned()),
+            Err(error) => return server_error(format!("promote skill candidate: {error}")),
+        }
+    }
+    Json(json!({
+        "reflection": reflection,
+        "candidate": candidate,
+        "qualification": qualification,
+        "promoted_path": promoted_path,
+    }))
+    .into_response()
+}
+
+/// Query parameters of `GET /skills/replay`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReplayParams {
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// `GET /skills/replay?q=<query>` (handler over [`SkillRoots`]): loads the
+/// installed skills from `<data_dir>/skills` and returns the best replay match
+/// at a `0.25` token-overlap threshold.
+pub async fn replay_skill_with(roots: SkillRoots, query: &str) -> Response {
+    let skills_dir = roots.skills_dir();
+    let catalog = match zf_skills::SkillCatalog::load(&skills_dir) {
+        Ok(catalog) => catalog,
+        Err(error) if !skills_dir.is_dir() => {
+            // No skills installed yet: nothing can match.
+            let _ = error;
+            return Json(json!({ "match": null })).into_response();
+        }
+        Err(error) => {
+            return server_error(format!(
+                "load skills from {}: {error}",
+                skills_dir.display()
+            ));
+        }
+    };
+    let matched = zf_skills::find_replay_match(query, &catalog, 0.25).map(|found| {
+        json!({
+            "slug": found.slug,
+            "name": found.name,
+            "score": found.score,
+        })
+    });
+    Json(json!({ "match": matched })).into_response()
+}
+
+/// `POST /skills/optimize` handler.
+pub async fn optimize_skill(
+    State(state): State<AppState>,
+    Json(body): Json<OptimizeSkillRequest>,
+) -> Response {
+    optimize_skill_with(state.skill_roots(), body).await
+}
+
+/// `GET /skills/replay?q=<query>` handler.
+pub async fn replay_skill(
+    State(state): State<AppState>,
+    Query(params): Query<ReplayParams>,
+) -> Response {
+    replay_skill_with(state.skill_roots(), params.q.as_deref().unwrap_or_default()).await
+}
+
 fn bad_request(error: impl Into<String>) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -920,6 +1032,119 @@ mod tests {
                 item.name
             );
         }
+    }
+
+    async fn read_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn optimize_skill_reflects_qualifies_and_promotes_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SkillRoots::new(dir.path(), None);
+
+        // A successful multi-step attempt becomes a qualified candidate.
+        let response = optimize_skill_with(
+            roots.clone(),
+            OptimizeSkillRequest {
+                task_summary: "Deploy service with analytics".to_string(),
+                steps: vec![
+                    "Build the release artifact".to_string(),
+                    "Run the test suite".to_string(),
+                    "Push the docker image".to_string(),
+                ],
+                succeeded: true,
+                tool_calls: 3,
+                tags: vec!["deploy".to_string()],
+                auto_promote: false,
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["reflection"]["reusable"], true);
+        assert_eq!(body["candidate"]["stage"], "replay");
+        assert_eq!(body["qualification"]["passed"], true);
+        assert!(body["promoted_path"].is_null(), "{body}");
+        assert!(
+            !dir.path()
+                .join("skills/deploy-service-with-analytics")
+                .exists()
+        );
+
+        // With auto_promote the SKILL.md is written to <data_dir>/skills/<slug>.
+        let response = optimize_skill_with(
+            roots.clone(),
+            OptimizeSkillRequest {
+                task_summary: "Backup the database".to_string(),
+                steps: vec![
+                    "Dump the database".to_string(),
+                    "Upload the backup".to_string(),
+                ],
+                succeeded: true,
+                tool_calls: 2,
+                tags: vec![],
+                auto_promote: true,
+            },
+        )
+        .await;
+        let body = read_json(response).await;
+        let promoted = body["promoted_path"].as_str().expect("promoted path");
+        assert!(Path::new(promoted).is_file(), "{promoted}");
+        let markdown = std::fs::read_to_string(promoted).unwrap();
+        assert!(markdown.contains("name: backup the database"), "{markdown}");
+
+        // A failed attempt is not reusable and yields no candidate.
+        let response = optimize_skill_with(
+            roots,
+            OptimizeSkillRequest {
+                task_summary: "Fix build".to_string(),
+                steps: vec!["Run cargo build".to_string(), "Patch error".to_string()],
+                succeeded: false,
+                tool_calls: 2,
+                tags: vec![],
+                auto_promote: true,
+            },
+        )
+        .await;
+        let body = read_json(response).await;
+        assert_eq!(body["reflection"]["reusable"], false);
+        assert!(body["candidate"].is_null(), "{body}");
+        assert!(body["promoted_path"].is_null(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn replay_skill_matches_installed_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SkillRoots::new(dir.path(), None);
+        let skill_dir = dir.path().join("skills/bank-reconcile");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: bank-reconcile\ndescription: Reconcile bank statements\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let response = replay_skill_with(roots.clone(), "reconcile bank statements").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["match"]["name"], "bank-reconcile");
+        assert!(body["match"]["score"].as_f64().unwrap() > 0.25, "{body}");
+
+        // An unrelated query yields no match.
+        let response = replay_skill_with(roots, "unrelated zebra query").await;
+        let body = read_json(response).await;
+        assert!(body["match"].is_null(), "{body}");
+
+        // Empty directory (no skills installed) is not an error.
+        let empty = tempfile::tempdir().unwrap();
+        let response = replay_skill_with(SkillRoots::new(empty.path(), None), "anything").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert!(body["match"].is_null(), "{body}");
     }
 
     #[test]
