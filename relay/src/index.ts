@@ -81,6 +81,22 @@ export function rewriteRelayPath(pathname: string, search: string): string | nul
   return route ? applyRelayPath(route.rest, search) : null;
 }
 
+/**
+ * Browser GETs for a bare host path (`/r/:hostId`, no trailing slash) are
+ * upgraded to `${pathname}/${search}` so relative `./assets/...` URLs resolve
+ * against the host's root.
+ */
+export function bareHostRedirectTarget(request: Request, url: URL): string | null {
+  if (request.method !== "GET") return null;
+  const isUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+  const accept = request.headers.get("accept") ?? "";
+  if (isUpgrade || !accept.includes("text/html")) return null;
+  const route = parseRelayRoute(url.pathname);
+  if (!route || route.rest !== "") return null;
+  if (/^\/r\/[^/]+\/$/.test(url.pathname)) return null;
+  return `${url.pathname}/${url.search}`;
+}
+
 export function extractHostSecret(request: Request, url: URL): string {
   const auth = request.headers.get("authorization");
   const bearer = auth ? /^Bearer\s+(\S.*)$/i.exec(auth.trim()) : null;
@@ -211,6 +227,10 @@ export class RelayRoom extends DurableObjectCtor {
 
     const route = parseRelayRoute(url.pathname);
     if (!route) return errorResponse(404, "not found");
+    const redirectTarget = bareHostRedirectTarget(request, url);
+    if (redirectTarget !== null) {
+      return new Response(null, { status: 302, headers: { ...CORS_HEADERS, Location: redirectTarget } });
+    }
     if (isUpgrade) return this.openClientSocket(request, route);
     return this.forwardHttp(request, url, route);
   }

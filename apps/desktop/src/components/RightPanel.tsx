@@ -13,7 +13,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { api, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerSessionSnapshot, type ComputerSessionStatus, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
+import { api, withApiPrefix, type ApprovalItem, type ArtifactInfo, type ComputerCapabilities, type ComputerConfig, type ComputerMode, type ComputerSessionSnapshot, type ComputerSessionStatus, type ComputerStatus, type HistoryEvent, type SubagentRunSummary, type WorkspaceDiff } from '../api';
 import { Markdown } from './Markdown';
 import { PreviewPane } from './PreviewPane';
 import { InfraPanel } from './InfraPanel';
@@ -1103,7 +1103,7 @@ function ArtifactsTab({
               title={artifact.filename}
             >
               <img
-                src={`/artifacts/${artifact.id}`}
+                src={withApiPrefix(`/artifacts/${artifact.id}`)}
                 alt={artifact.filename}
                 style={{ width: '100%', height: 84, objectFit: 'cover', display: 'block' }}
               />
@@ -1120,7 +1120,7 @@ function ArtifactsTab({
           {others.map((artifact) => (
             <a
               key={artifact.id}
-              href={`/artifacts/${artifact.id}`}
+              href={withApiPrefix(`/artifacts/${artifact.id}`)}
               target="_blank"
               rel="noreferrer noopener"
               style={{
@@ -1184,7 +1184,7 @@ function ArtifactsTab({
               <X size={16} />
             </button>
             <img
-              src={`/artifacts/${lightbox.id}`}
+              src={withApiPrefix(`/artifacts/${lightbox.id}`)}
               alt={lightbox.filename}
               style={{ maxWidth: 'calc(100vw - 120px)', maxHeight: 'calc(100vh - 160px)', objectFit: 'contain', borderRadius: 10, display: 'block' }}
             />
@@ -1527,7 +1527,7 @@ export function DesktopDiagnostics() {
         setPreview(res.url);
         setCaptureNote('Screenshot captured');
       } else if (res.ok && res.artifact_id) {
-        setPreview(`/artifacts/${res.artifact_id}`);
+        setPreview(withApiPrefix(`/artifacts/${res.artifact_id}`));
         setCaptureNote('Screenshot captured');
       } else {
         setCaptureNote('Screenshot completed without a preview');

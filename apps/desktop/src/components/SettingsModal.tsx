@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Brain, ChevronDown, ChevronRight, Cpu, X } from 'lucide-react';
+import QRCode from 'qrcode';
 import { InfraPanel } from './InfraPanel';
 import {
   api,
@@ -52,6 +53,8 @@ const THEMES: Array<{
   { id: 'midnight', label: 'Midnight Slate', colors: ['#131C31', '#16203A', '#7C9BFF'] },
   { id: 'pure-light', label: 'Pure Light', colors: ['#F4F5F7', '#FFFFFF', '#2563EB'] },
 ];
+
+const DEFAULT_RELAY_URL = 'https://zenforge-relay.woixuexi1314.workers.dev';
 
 const NAV: Array<{ id: SectionId; label: string; icon?: typeof Brain }> = [
   { id: 'appearance', label: 'Appearance' },
@@ -336,9 +339,10 @@ export function SettingsModal({
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
   const [pairingLoading, setPairingLoading] = useState(false);
   const [relay, setRelay] = useState<RelayConfig | null>(null);
-  const [relayUrl, setRelayUrl] = useState('');
+  const [relayUrl, setRelayUrl] = useState(DEFAULT_RELAY_URL);
   const [relayBusy, setRelayBusy] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [relayQrDataUrl, setRelayQrDataUrl] = useState<string>('');
 
   const [memoryPolicy, setMemoryPolicyState] = useState<MemoryPolicy>('explicit_only');
   const [memoryPolicySaving, setMemoryPolicySaving] = useState(false);
@@ -458,7 +462,7 @@ export function SettingsModal({
         const cfg = await api.relayConfig();
         if (cancelled) return;
         setRelay(cfg);
-        setRelayUrl(cfg.relay_url ?? '');
+        setRelayUrl(cfg.relay_url || DEFAULT_RELAY_URL);
       } catch {
         // Older servers may not expose the relay endpoint; leave as-is.
       }
@@ -929,6 +933,42 @@ export function SettingsModal({
     relayPublicUrl && pairing?.code
       ? `${relayPublicUrl.replace(/\/+$/, '')}?pair=${encodeURIComponent(String(pairing.code))}`
       : '';
+  const relayMobileLink = relayPublicUrl
+    ? `zenforge://connect?url=${encodeURIComponent(relayPublicUrl)}${
+        pairing?.code ? `&code=${encodeURIComponent(String(pairing.code))}` : ''
+      }`
+    : '';
+  // URL encoded into the "Scan on Phone" QR; embeds the one-time pairing code
+  // when available so scanning auto-pairs the phone.
+  const relayQrTarget = relayPublicUrl
+    ? `${relayPublicUrl.replace(/\/+$/, '')}${
+        pairing?.code ? `?pair=${encodeURIComponent(String(pairing.code))}` : ''
+      }`
+    : '';
+
+  // Render the relay pairing QR locally with `qrcode` (no external network).
+  useEffect(() => {
+    if (!open || section !== 'devices' || !relayQrTarget) {
+      setRelayQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(relayQrTarget, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 220,
+      color: { dark: '#111216', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setRelayQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setRelayQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, section, relayQrTarget]);
 
   return (
     <div
@@ -2584,7 +2624,7 @@ export function SettingsModal({
                   <input
                     value={relayUrl}
                     onChange={(e) => setRelayUrl(e.target.value)}
-                    placeholder="https://zenforge-relay.<you>.workers.dev"
+                    placeholder={DEFAULT_RELAY_URL}
                     disabled={relay?.enabled && relayState !== 'error'}
                   />
                 </div>
@@ -2661,6 +2701,14 @@ export function SettingsModal({
                         >
                           {copiedKey === 'url' ? 'Copied' : 'Copy'}
                         </button>
+                        <button
+                          type="button"
+                          className="zf-btn"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => void copyText('mobile-link', relayMobileLink)}
+                        >
+                          {copiedKey === 'mobile-link' ? 'Copied!' : 'Copy Mobile Link'}
+                        </button>
                       </div>
                     </div>
 
@@ -2702,6 +2750,117 @@ export function SettingsModal({
                         </div>
                       </div>
                     )}
+
+                    {/* Scan on Phone: scannable QR encoding the relay URL
+                        (with `?pair=<code>` once a code is generated). */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 16,
+                        alignItems: 'flex-start',
+                        flexWrap: 'wrap',
+                        padding: 14,
+                        border: '1px solid var(--border-color)',
+                        borderRadius: 12,
+                        background: 'var(--surface-bg)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: 168,
+                          height: 168,
+                          flexShrink: 0,
+                          background: '#FFFFFF',
+                          borderRadius: 10,
+                          padding: 8,
+                          border: '1px solid var(--border-color)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        {relayQrDataUrl ? (
+                          <img
+                            src={relayQrDataUrl}
+                            alt="Scan on phone QR code"
+                            style={{
+                              width: '100%',
+                              height: '100%',
+                              display: 'block',
+                              objectFit: 'contain',
+                            }}
+                          />
+                        ) : (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              color: 'var(--text-muted)',
+                              textAlign: 'center',
+                            }}
+                          >
+                            Generating…
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 180 }}>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            marginBottom: 4,
+                          }}
+                        >
+                          Scan on Phone
+                        </div>
+                        <p
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--text-secondary)',
+                            margin: '0 0 10px',
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          Point your phone camera at this QR to open ZenForge over the
+                          relay.{' '}
+                          {pairing?.code
+                            ? 'Scanning auto-pairs this device with the embedded one-time code.'
+                            : 'Add a fresh pairing code to embed auto-pairing.'}
+                        </p>
+                        {pairing?.code ? (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: 'var(--text-secondary)',
+                              marginBottom: 10,
+                            }}
+                          >
+                            Pairing code:{' '}
+                            <span
+                              style={{
+                                fontFamily: '"SF Mono", ui-monospace, monospace',
+                                fontWeight: 700,
+                                letterSpacing: '0.14em',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {String(pairing.code)}
+                            </span>
+                          </div>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="zf-btn primary"
+                          disabled={pairingLoading}
+                          onClick={generatePairing}
+                        >
+                          {pairingLoading
+                            ? 'Generating…'
+                            : pairing?.code
+                              ? 'Refresh Pair Code'
+                              : 'Generate Pair QR'}
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>

@@ -10,15 +10,17 @@
     "test": "node --experimental-transform-types --test src/api.test.ts src/mcpPresets.test.ts src/teamPresets.test.ts"
   },
   "dependencies": {
+    "lucide-react": "^0.475.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "lucide-react": "^0.475.0"
+    "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "vite": "^6.2.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.0.6",
+    "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.3",
-    "@types/react": "^19.0.6",
-    "@types/react-dom": "^19.0.3"
+    "vite": "^6.2.0"
   }
 }

@@ -41,6 +41,8 @@ use crate::AppState;
 
 /// File name of the persisted relay configuration inside the data dir.
 pub const RELAY_CONFIG_FILE: &str = "relay-config.json";
+/// Relay base URL used when the persisted config leaves `relay_url` blank.
+pub const DEFAULT_RELAY_URL: &str = "https://zenforge-relay.woixuexi1314.workers.dev";
 /// How often the connected client sends an application-level `ping`.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 /// First reconnect delay after a disconnect; doubles up to `MAX_BACKOFF`.
@@ -100,7 +102,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            relay_url: String::new(),
+            relay_url: DEFAULT_RELAY_URL.to_string(),
             host_id: random_host_id(),
             host_secret: random_secret(),
         }
@@ -117,6 +119,9 @@ impl RelayConfig {
             self.host_secret = random_secret();
         }
         self.relay_url = self.relay_url.trim().trim_end_matches('/').to_string();
+        if self.relay_url.is_empty() {
+            self.relay_url = DEFAULT_RELAY_URL.to_string();
+        }
     }
 }
 
@@ -255,7 +260,7 @@ impl RelayManager {
         let config = self.lock_config();
         if config.enabled && !config.relay_url.is_empty() {
             Some(format!(
-                "{}/r/{}",
+                "{}/r/{}/",
                 config.relay_url.trim_end_matches('/'),
                 config.host_id
             ))
@@ -270,7 +275,7 @@ impl RelayManager {
         let runtime = self.lock_runtime();
         let public_url = if config.enabled && !config.relay_url.is_empty() {
             Some(format!(
-                "{}/r/{}",
+                "{}/r/{}/",
                 config.relay_url.trim_end_matches('/'),
                 config.host_id
             ))
@@ -1127,7 +1132,7 @@ mod tests {
         assert_eq!(config.host_id.len(), "zf_".len() + 12);
         assert_eq!(config.host_secret.len(), 64);
         assert!(!config.enabled);
-        assert_eq!(config.relay_url, "");
+        assert_eq!(config.relay_url, DEFAULT_RELAY_URL);
 
         // Persisted to disk and reloaded identically.
         let saved: RelayConfig =
@@ -1157,11 +1162,11 @@ mod tests {
         let host_id = manager.lock_config().host_id.clone();
         assert_eq!(
             view.public_url.as_deref(),
-            Some(format!("https://relay.example/r/{host_id}").as_str())
+            Some(format!("https://relay.example/r/{host_id}/").as_str())
         );
         assert_eq!(
             manager.public_url(),
-            Some(format!("https://relay.example/r/{host_id}"))
+            Some(format!("https://relay.example/r/{host_id}/"))
         );
     }
 
@@ -1187,9 +1192,32 @@ mod tests {
         let manager = RelayManager::open(dir.path()).unwrap();
         assert!(manager.public_url().is_none());
         manager.lock_config().enabled = true;
-        assert!(manager.public_url().is_none());
-        manager.lock_config().relay_url = "https://relay.example".to_string();
         assert!(manager.public_url().is_some());
+        manager.lock_config().enabled = false;
+        assert!(manager.public_url().is_none());
+        manager.lock_config().enabled = true;
+        manager.lock_config().relay_url = String::new();
+        assert!(manager.public_url().is_none());
+    }
+
+    #[test]
+    fn blank_relay_url_defaults_to_public_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RelayManager::open(dir.path()).unwrap();
+        let host_id = manager.lock_config().host_id.clone();
+        manager.lock_config().enabled = true;
+        manager.lock_config().relay_url = String::new();
+        manager.lock_config().ensure_identity();
+        assert_eq!(
+            manager.public_url(),
+            Some(format!("{DEFAULT_RELAY_URL}/r/{host_id}/"))
+        );
+        let mut config = RelayConfig {
+            relay_url: "   ".to_string(),
+            ..Default::default()
+        };
+        config.ensure_identity();
+        assert_eq!(config.relay_url, DEFAULT_RELAY_URL);
     }
 
     #[test]

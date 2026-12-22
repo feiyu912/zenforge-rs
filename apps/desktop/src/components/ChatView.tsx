@@ -53,6 +53,7 @@ import {
   api,
   effortLabel,
   modelProfileLabel,
+  withApiPrefix,
   type BotInfo,
   type ComputerSessionStatus,
   type ContextBreakdown,
@@ -508,7 +509,9 @@ function DiffLines({ text }: { text: string }) {
 }
 
 function ArtifactImages({ text }: { text: string }) {
-  const matches = Array.from(text.matchAll(/\/artifacts\/[A-Za-z0-9._-]+/g)).map((m) => m[0]);
+  const matches = Array.from(text.matchAll(/\/artifacts\/[A-Za-z0-9._-]+/g)).map((m) =>
+    withApiPrefix(m[0]),
+  );
   const unique = Array.from(new Set(matches));
   if (unique.length === 0) return null;
   return (

@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   api,
+  apiBasePrefix,
   applyLiveEvent,
   emptyLiveState,
+  getToken,
   liveTokensPerSec,
   MAX_REPORTED_TOKENS_PER_SEC,
+  tryAutoPairFromUrl,
+  withApiPrefix,
 } from './api.ts';
 
 test('tool execution time is excluded from generation speed', () => {
@@ -179,4 +183,145 @@ test('computer-session APIs hit the /computer/session routes with the right shap
 
   assert.ok(calls[3].url.endsWith('/computer/session/stop'));
   assert.equal(calls[3].init.method, 'POST');
+});
+
+function withFakeWindow<T>(
+  location: { pathname: string; search: string; protocol: string; host?: string },
+  fn: () => T,
+): T {
+  const g = globalThis as Record<string, unknown>;
+  const hadWindow = Object.prototype.hasOwnProperty.call(g, 'window');
+  const prevWindow = g.window;
+  g.window = {
+    location: { href: `https://relay.test${location.pathname}`, ...location },
+    history: { replaceState: () => {} },
+  };
+  try {
+    return fn();
+  } finally {
+    if (hadWindow) g.window = prevWindow;
+    else delete g.window;
+  }
+}
+
+test('apiBasePrefix detects the Cloudflare relay prefix only under /r/<host_id>', () => {
+  assert.equal(withFakeWindow({ pathname: '/', search: '', protocol: 'https:' }, apiBasePrefix), '');
+  assert.equal(
+    withFakeWindow({ pathname: '/runs', search: '', protocol: 'https:' }, apiBasePrefix),
+    '',
+  );
+  assert.equal(
+    withFakeWindow({ pathname: '/r/zf_abc123', search: '', protocol: 'https:' }, apiBasePrefix),
+    '/r/zf_abc123',
+  );
+  assert.equal(
+    withFakeWindow({ pathname: '/r/zf_abc123/', search: '', protocol: 'https:' }, apiBasePrefix),
+    '/r/zf_abc123',
+  );
+  assert.equal(
+    withFakeWindow({ pathname: '/r/zf_abc123/index.html', search: '', protocol: 'https:' }, apiBasePrefix),
+    '/r/zf_abc123',
+  );
+});
+
+test('withApiPrefix prefixes root-relative paths and leaves absolute URLs alone', () => {
+  withFakeWindow({ pathname: '/r/zf_abc123/', search: '', protocol: 'https:' }, () => {
+    assert.equal(withApiPrefix('/artifacts/run-1'), '/r/zf_abc123/artifacts/run-1');
+    assert.equal(withApiPrefix('/runs'), '/r/zf_abc123/runs');
+    assert.equal(withApiPrefix('https://cdn.example/x'), 'https://cdn.example/x');
+  });
+  withFakeWindow({ pathname: '/', search: '', protocol: 'http:' }, () => {
+    assert.equal(withApiPrefix('/artifacts/run-1'), '/artifacts/run-1');
+  });
+});
+
+test('API requests carry the relay prefix under /r/<host_id>/', async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return new Response(JSON.stringify({ runs: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    withFakeWindow({ pathname: '/r/zf_abc123/', search: '', protocol: 'https:' }, () => {
+      // Fire and flush inside the fake-window scope so apiBasePrefix() resolves.
+      return api.runs();
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(calls.length, 1);
+  // `API_BASE` is resolved once at import time; under Node it points at the
+  // loopback backend, while the relay prefix is always appended to the path.
+  assert.ok(
+    calls[0].url === '/r/zf_abc123/runs' || calls[0].url.endsWith('/r/zf_abc123/runs'),
+    `expected relay-prefixed /runs, got ${calls[0].url}`,
+  );
+});
+
+test('tryAutoPairFromUrl exchanges ?pair=<code> for a token and strips the param', async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return new Response(JSON.stringify({ token: 'dev-token-xyz' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const replaced: string[] = [];
+  const g = globalThis as Record<string, unknown>;
+  const storage = new Map<string, string>();
+  g.window = {
+    location: {
+      href: 'https://relay.test/r/zf_abc123/?pair=123456',
+      pathname: '/r/zf_abc123/',
+      search: '?pair=123456',
+      protocol: 'https:',
+      host: 'relay.test',
+    },
+    history: {
+      replaceState: (_s: unknown, _t: unknown, url: string) => replaced.push(String(url)),
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
+  g.localStorage = {
+    getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
+    setItem: (k: string, v: string) => storage.set(k, v),
+    removeItem: (k: string) => storage.delete(k),
+  };
+
+  let paired = false;
+  try {
+    paired = await tryAutoPairFromUrl();
+    assert.equal(getToken(), 'dev-token-xyz');
+    assert.equal(replaced.length, 1);
+    assert.equal(replaced[0], '/r/zf_abc123/');
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete g.window;
+    delete g.localStorage;
+  }
+
+  assert.equal(paired, true);
+  assert.equal(calls.length, 1);
+  assert.ok(
+    calls[0].url === '/r/zf_abc123/pairing/complete' ||
+      calls[0].url.endsWith('/r/zf_abc123/pairing/complete'),
+    `expected relay-prefixed pairing complete, got ${calls[0].url}`,
+  );
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+    code: '123456',
+    device_name: 'Mobile Browser',
+  });
 });

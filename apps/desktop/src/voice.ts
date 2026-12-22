@@ -141,7 +141,12 @@ export function detectVoiceEngine(): VoiceEngine {
 const IS_EMBEDDED_ORIGIN =
   typeof window !== 'undefined' &&
   (window.location.protocol === 'http:' || window.location.protocol === 'https:');
-const VOICE_API_BASE = IS_EMBEDDED_ORIGIN ? '' : 'http://127.0.0.1:8787';
+const RELAY_PREFIX_RE = /^(\/r\/[^/]+)/;
+function voiceApiBase(): string {
+  if (!IS_EMBEDDED_ORIGIN) return 'http://127.0.0.1:8787';
+  const m = typeof window !== 'undefined' ? window.location.pathname.match(RELAY_PREFIX_RE) : null;
+  return m ? m[1] : '';
+}
 
 function voiceAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   let token = '';
@@ -157,7 +162,7 @@ function voiceAuthHeaders(extra: Record<string, string> = {}): Record<string, st
 export async function probeServerAsr(): Promise<boolean> {
   if (typeof fetch !== 'function') return false;
   try {
-    const res = await fetch(`${VOICE_API_BASE}/voice/status`, {
+    const res = await fetch(`${voiceApiBase()}/voice/status`, {
       headers: voiceAuthHeaders(),
     });
     if (!res.ok) return false;
@@ -322,7 +327,7 @@ function startServerAsrSession(options: {
     wav.set(pcm, 44);
     onPartial('Transcribing…');
     onLevel(0);
-    void fetch(`${VOICE_API_BASE}/voice/transcribe`, {
+    void fetch(`${voiceApiBase()}/voice/transcribe`, {
       method: 'POST',
       headers: voiceAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ audio_base64: bytesToBase64(wav), language: 'auto' }),

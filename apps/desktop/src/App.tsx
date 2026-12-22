@@ -6,6 +6,7 @@ import {
   emptyLiveState,
   getToken,
   setToken,
+  tryAutoPairFromUrl,
   WebSocketMux,
   type ApprovalItem,
   type HistoryEvent,
@@ -371,19 +372,35 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const ws = new WebSocketMux(() => {
-      ws.subscribeSnapshot('approvals');
-      ws.subscribeSnapshot('jobs');
-      const activeRun = activeRunIdRef.current;
-      if (activeRun) ws.subscribeRun(activeRun, lastSeqRef.current ?? undefined);
-    });
-    wsRef.current = ws;
-    const off = ws.onFrame((frame) => handlerRef.current(frame));
-    void loadInitial();
+    let cancelled = false;
+    const boot = async () => {
+      // Exchange a `?pair=<code>` link (from a QR scan) before opening the
+      // socket and loading data so the phone is logged in with zero typing.
+      const paired = await tryAutoPairFromUrl().catch(() => false);
+      if (cancelled) return;
+      if (paired) setDeviceToken(getToken());
+
+      const ws = new WebSocketMux(() => {
+        ws.subscribeSnapshot('approvals');
+        ws.subscribeSnapshot('jobs');
+        const activeRun = activeRunIdRef.current;
+        if (activeRun) ws.subscribeRun(activeRun, lastSeqRef.current ?? undefined);
+      });
+      wsRef.current = ws;
+      const off = ws.onFrame((frame) => handlerRef.current(frame));
+      void loadInitial();
+
+      cleanup = () => {
+        off();
+        ws.close();
+        if (wsRef.current === ws) wsRef.current = null;
+      };
+    };
+    let cleanup: (() => void) | null = null;
+    void boot();
     return () => {
-      off();
-      ws.close();
-      wsRef.current = null;
+      cancelled = true;
+      cleanup?.();
     };
   }, [loadInitial, reconnectNonce]);
 
@@ -660,53 +677,8 @@ export function App() {
     [],
   );
 
-  // Auto-pair from a QR link: `/?pair=123456` exchanges the code for a device
-  // token, persists it, strips the param, reconnects WS and loads data.
-  const autoPairRef = useRef(false);
-  useEffect(() => {
-    if (autoPairRef.current) return;
-    let code: string | null = null;
-    try {
-      code = new URLSearchParams(window.location.search).get('pair');
-    } catch {
-      code = null;
-    }
-    if (!code) return;
-    autoPairRef.current = true;
-    const clean = code.replace(/\D/g, '').slice(0, 6);
-    if (clean.length !== 6) {
-      try {
-        window.history.replaceState(null, '', window.location.pathname);
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    setPairBusy(true);
-    setPairError(null);
-    api
-      .pairingComplete(clean, guessDeviceName())
-      .then((res) => {
-        if (res?.token) {
-          setDeviceToken(res.token);
-          setToken(res.token);
-          setPairingRequired(false);
-          setReconnectNonce((n) => n + 1);
-        }
-      })
-      .catch((err) => {
-        setPairingRequired(true);
-        setPairError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        try {
-          window.history.replaceState(null, '', window.location.pathname);
-        } catch {
-          /* ignore */
-        }
-        setPairBusy(false);
-      });
-  }, []);
+  // Auto-pair from a QR link (`/?pair=123456`) is handled in the boot effect
+  // above via `tryAutoPairFromUrl()` before the socket opens and data loads.
 
   const startDrag = useCallback(
     (which: 'left' | 'right') => (ev: React.MouseEvent) => {
@@ -762,7 +734,8 @@ export function App() {
           <h1 className="zf-pair-title">Pair This Device</h1>
           <p className="zf-pair-sub">
             Enter the 6-digit code shown in ZenForge on your desktop (Settings → Devices →
-            Generate Pairing QR), or scan the QR code with your phone.
+            Generate Pairing QR), or scan the QR code with your phone. If a QR link
+            failed, it may have expired — refresh the code on desktop and scan again.
           </p>
           <input
             className="zf-pair-input"

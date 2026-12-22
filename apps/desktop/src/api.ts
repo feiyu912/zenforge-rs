@@ -783,6 +783,23 @@ const IS_EMBEDDED_ORIGIN =
   (window.location.protocol === 'http:' || window.location.protocol === 'https:');
 const API_BASE = IS_EMBEDDED_ORIGIN ? '' : 'http://127.0.0.1:8787';
 
+const RELAY_PREFIX_RE = /^(\/r\/[^/]+)/;
+
+/** Path prefix when served under Cloudflare Relay (`/r/<host_id>/...`), else empty. */
+export function apiBasePrefix(): string {
+  if (typeof window === 'undefined') return '';
+  const pathName = window.location?.pathname ?? '';
+  const match = pathName.match(RELAY_PREFIX_RE);
+  return match ? match[1] : '';
+}
+
+/** Prefix a root-relative server path (e.g. `/artifacts/x`) with the relay base. */
+export function withApiPrefix(path: string): string {
+  const prefix = apiBasePrefix();
+  if (!prefix || !path.startsWith('/')) return path;
+  return `${prefix}${path}`;
+}
+
 export function getToken(): string {
   try {
     return localStorage.getItem(TOKEN_KEY) ?? '';
@@ -796,13 +813,60 @@ export function setToken(token: string) {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
+/**
+ * Exchange a `?pair=<code>` link param for a device token so scanning a QR
+ * code logs a phone in automatically. The param is always stripped; errors
+ * resolve to `false` instead of throwing.
+ */
+export async function tryAutoPairFromUrl(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  let code: string | null = null;
+  try {
+    code = new URLSearchParams(window.location.search).get('pair');
+  } catch {
+    code = null;
+  }
+  if (!code) return false;
+
+  const stripPairParam = () => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('pair');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      try {
+        window.history.replaceState(null, '', window.location.pathname);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const clean = code.replace(/\D/g, '').slice(0, 6);
+  if (clean.length !== 6) {
+    stripPairParam();
+    return false;
+  }
+
+  try {
+    const res = await api.pairingComplete(clean, 'Mobile Browser');
+    if (!res?.token) throw new Error('Pairing did not return a device token.');
+    setToken(res.token);
+    stripPairParam();
+    return true;
+  } catch {
+    stripPairParam();
+    return false;
+  }
+}
+
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getToken();
   return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${API_BASE}${apiBasePrefix()}${path}`, {
     method,
     headers: authHeaders(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -1074,9 +1138,13 @@ export const api = {
     post<RoutingDecision>('/infra/route', req),
 };
 
-const WS_BASE = IS_EMBEDDED_ORIGIN
-  ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
-  : 'ws://127.0.0.1:8787/ws';
+function wsBase(): string {
+  if (IS_EMBEDDED_ORIGIN) {
+    const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${scheme}//${window.location.host}${apiBasePrefix()}/ws`;
+  }
+  return 'ws://127.0.0.1:8787/ws';
+}
 
 export type WsMuxFrame = {
   op: string;
@@ -1104,7 +1172,8 @@ export class WebSocketMux {
   private connect() {
     if (this.closed) return;
     const token = getToken();
-    const url = token ? `${WS_BASE}?token=${encodeURIComponent(token)}` : WS_BASE;
+    const base = wsBase();
+    const url = token ? `${base}?token=${encodeURIComponent(token)}` : base;
     const ws = new WebSocket(url);
     this.ws = ws;
 

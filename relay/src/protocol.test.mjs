@@ -16,6 +16,7 @@ import {
   decodeFrame,
   forwardableHeaders,
   buildResponseHeaders,
+  bareHostRedirectTarget,
 } from "./index.ts";
 
 test("rewrites relay paths: /r/host123/runs?x=1 -> /runs?x=1", () => {
@@ -125,4 +126,29 @@ test("buildResponseHeaders preserves CORS and sets SSE no-cache", () => {
   const plain = buildResponseHeaders(undefined, false);
   assert.equal(plain.get("access-control-allow-origin"), "*");
   assert.equal(plain.get("cache-control"), null);
+});
+
+test("bareHostRedirectTarget upgrades browser GETs on /r/:hostId", () => {
+  const html = new Request("https://relay.test/r/host123?a=1", { headers: { accept: "text/html" } });
+  assert.equal(bareHostRedirectTarget(html, new URL(html.url)), "/r/host123/?a=1");
+
+  const ws = new Request("https://relay.test/r/host123", {
+    headers: { accept: "text/html", upgrade: "websocket" },
+  });
+  assert.equal(bareHostRedirectTarget(ws, new URL(ws.url)), null);
+
+  const post = new Request("https://relay.test/r/host123", {
+    method: "POST",
+    headers: { accept: "text/html" },
+  });
+  assert.equal(bareHostRedirectTarget(post, new URL(post.url)), null);
+
+  const json = new Request("https://relay.test/r/host123", { headers: { accept: "application/json" } });
+  assert.equal(bareHostRedirectTarget(json, new URL(json.url)), null);
+
+  const trailing = new Request("https://relay.test/r/host123/", { headers: { accept: "text/html" } });
+  assert.equal(bareHostRedirectTarget(trailing, new URL(trailing.url)), null);
+
+  const subpath = new Request("https://relay.test/r/host123/runs", { headers: { accept: "text/html" } });
+  assert.equal(bareHostRedirectTarget(subpath, new URL(subpath.url)), null);
 });

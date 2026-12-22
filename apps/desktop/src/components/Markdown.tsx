@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { withApiPrefix } from '../api';
 
 type Block =
   | { kind: 'heading'; level: number; text: string }
@@ -179,7 +180,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     const [, imgAlt, imgSrc, linkText, linkHref, code, strongA, strongB, emA, emB, del] = match;
 
     if (imgAlt !== undefined) {
-      const src = /^\/artifacts\//.test(imgSrc) ? imgSrc : undefined;
+      const src = /^\/artifacts\//.test(imgSrc) ? withApiPrefix(imgSrc) : undefined;
       nodes.push(
         src ? (
           <img key={key} className="zf-md-img" src={src} alt={imgAlt} />
