@@ -1,118 +1,204 @@
-# zenforge-rs
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-> **ZenForge — A Hardware-aware Agent Runtime integrating Agent Harness and AI Infrastructure.**
->
-> 📚 **架构决策记录（ADR-0004）**：[docs/adr/0004-hardware-aware-agent-runtime.md](docs/adr/0004-hardware-aware-agent-runtime.md) · **新手源码导读**：[docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md)
+<div align="center">
 
-**ZenForge (`zenforge-rs`)** 是一个用 **Rust (Edition 2024)** 从零构建的**硬件感知统一智能体运行时**——将 **Agent Harness**（多智能体编排、常驻 Bots、记忆、Skills/MCP、Computer Use）与 **AI Infrastructure**（硬件探测、模型能力注册表、托管式本地 MLX/vLLM Worker 与 Agent-aware 能力路由）打通在同一套运行时闭环中，并包含独立打包的 **22 MB 原生 macOS 桌面应用（`ZenForge.app`）** 与 **局域网扫码即用的移动端 PWA**。
+# ⚡ ZenForge
 
----
+### Hardware-Aware Personal AI Agent Runtime
 
-## 核心特性
+**Integrating Agent Harness, Desktop Control (ZenPilot), and Local/Cloud AI Infrastructure in Rust.**
 
-- **双流式 Agent 内核与结构化多轮记忆**：独立 `reasoning_delta` 思考流 + `model_delta` 正文流；按 Turn 持久化思考过程、工具卡片与真实 Token 吞吐（`⚡ tok/s`）；重启后自动识别孤儿任务为 `interrupted`。
-- **可配置 1M 上下文窗口与真实 `/compact` 压缩**：按模型自定义上下文上限（默认 `1M`），实时拆分 `System prompt / System tools / Skills / Messages` 占比，支持一键 `Compress context` 摘要压缩。
-- **Codex / DSH 级记忆内核（`zf-memory` + `prompt_builder`）**：每轮动态组装 System Prompt，自动分层发现 `<data_dir>/AGENTS.md` 与 `<workspace>/AGENTS.md|CLAUDE.md`；默认 `ExplicitOnly` 写入闸门（可选 `Auto` / `Off`），支持去重更新、遗忘删除与设置页可视化管理。
-- **DSH 风格多模型路由与 7 档推理强度**：支持 OpenCode、DeepSeek、OpenAI、Anthropic、Ollama、OpenRouter 等多配置热切换、单独探活测试与 `off / auto / low / medium / high / xhigh / max` 7 档推理强度。
-- **免费优先互联网检索引擎（`zf-web`）**：多源检索（SearXNG / Bing RSS / DuckDuckGo / Wikipedia + 可选 Exa / Tavily / Brave）+ RRF 融合 + SQLite 缓存 + DNS 绑定防 SSRF + L1 Rust 原生 Readability HTML→Markdown + L2 Jina Reader / Firecrawl Local + BM25 `web_find`，内置设置页实时搜索/抓取测试。
-- **多智能体协同与后台 Bot**：
-  - 内置 4 个专职子智能体（`researcher / coder / reviewer / helper`）与 `SUBAGENT` 专属卡片；
-  - `zf-subagent` 支持 DAG 拓扑调度、共享 `MessageBoard`、真实 Git Worktree 写隔离（`write_isolated`）与 `TEAM DAG` 卡片；
-  - `BotSupervisor` 支持 Cron 定时触发、硬 Token/工具/时长预算与 `tokio::task_local!` 命名空间记忆隔离。
-- **Computer Use 2.0 可插拔内核（`zf-computer-use`）**：
-  - 统一 `DesktopRuntime` + RAII 独占 `SessionLease` + 60 帧鼠标历史缓冲；
-  - 吸收 `freefall` 核心理念：macOS Accessibility UI 控件树（`desktop_ax_tree`）、**后台操控不抢鼠标**（`desktop_background_action`）、**Dry-Run 预演模式**、高危动作硬确认与**全局双击 `Esc` 物理急停**；
-  - 可插拔 `VlaInferenceProvider`（支持本机/局域网 Dexter-1 30Hz 动作块闭环推理，自动回退传统模式，见 [ADR-0003](docs/adr/0003-pluggable-computer-use-vla.md)）。
-- **原生桌面端 + 移动端 PWA + 语音输入**：
-  - **20 MB 原生 `ZenForge.app`**（Swift Cocoa + `WKWebView` + 内置 Release `zf-server` + macOS 原生 `Speech.framework` 实时语音输入）；
-  - **4 套主题瞬切**（Warm Cream / Obsidian Dark / Midnight Slate / Pure Light）、智能吸底防抖滚动、右侧 Git Diff / Approvals / Artifacts / Desktop 面板、24 项 Extensions（12 Skills + 12 MCP）一键发现页；
-  - 局域网安全扫码自动配对（本机 `127.0.0.1` 免登，局域网强制 Bearer Token 鉴权），`< 768px` 自动切换手机抽屉与底部安全区 Tab 栏；另附原生 SwiftUI 客户端源码（`apps/apple/`）。
+[![Rust Edition](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
+[![Crates](https://img.shields.io/badge/workspace-31%20crates-2ea44f)](Cargo.toml)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-111111?logo=apple&logoTagColor=111111)](#quick-start)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](Cargo.toml)
+[![Native App](https://img.shields.io/badge/ZenForge.app-24%20MB-ff69b4)](#why-zenforge)
+
+[Why ZenForge](#why-zenforge) · [Screenshots](#screenshots) · [Capabilities](#core-capabilities-today) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Roadmap](docs/ROADMAP.md)
+
+</div>
 
 ---
 
-## 仓库结构
+## Why ZenForge
 
-```text
-zenforge-rs/
-├── crates/                 # 30 个 Rust workspace crates（Edition 2024）
-│   ├── zf-core             # 核心事件（含 reasoning_delta）、消息、错误与配置
-│   ├── zf-runtime          # Agent Loop、动态 SystemPromptProvider、检查点、门禁与取消
-│   ├── zf-model            # OpenAI/DeepSeek/Anthropic 流式解析、重试与热切换
-│   ├── zf-tools            # 内置工具、沙箱化 shell、超时与输出截断
-│   ├── zf-memory           # 作用域记忆、去重更新、删除与摘要蒸馏
-│   ├── zf-compaction       # 上下文窗口压缩与摘要
-│   ├── zf-web              # 免费优先搜索路由、RRF、DNS 防 SSRF、Readability/Firecrawl、BM25
-│   ├── zf-computer-use     # 可插拔 DesktopRuntime、SessionLease、AX 后台模式、Dry-Run、VLA 路由
-│   ├── zf-subagent         # 4 个内置专职子智能体、DAG 编排、MessageBoard、Git Worktree 隔离
-│   ├── zf-mcp              # MCP stdio 客户端与 ArtifactSink 自动截图落盘
-│   ├── zf-sandbox / zf-policy / zf-approval / zf-redact
-│   ├── zf-store / zf-jobs / zf-goals / zf-schedule / zf-skills / zf-workflow ...
-│   ├── zf-server           # Axum HTTP + /ws 多路复用 + 静态 UI 托管 + 鉴权配对
-│   └── zf-cli              # CLI 与 `zenforge-rs acp`（JSON-RPC 2.0 IDE 协议）
-├── apps/
-│   ├── desktop/            # React + TypeScript + Vite 桌面与移动端 PWA 前端
-│   ├── macos-shell/        # 原生 Swift WKWebView 启动壳（内置语音桥 + 双击 Esc 急停）
-│   └── apple/              # 原生 SwiftUI Mac / iOS 客户端源码（含扫码配对）
-├── scripts/
-│   └── package-macos-app.sh # 一键打包、签名并安装 /Applications/ZenForge.app
-└── docs/
-    ├── LEARNING_GUIDE.md   # 4 章新手源码导读、Rust/Go 对照与 Codex/DSH 对标手册
-    └── adr/                # 架构决策记录（含 Computer Use 2.0 / VLA 设计）
+Most coding and desktop agents treat the **Agent Harness** (runtime, memory, tools, orchestration) and the **AI Infrastructure** (hardware probing, local workers, model routing) as two separate worlds that you have to glue together yourself. ZenForge unifies both into a single, cohesive **24 MB native desktop runtime** written in **Rust (31 crates, Edition 2024)** — with **zero bundled model weights** (local inference workers are opt-in), so the core stays small, fast, and yours.
+
+Built as a **clean, modular, pluggable Base Harness**: every core subsystem — Computer Use, Memory, Compaction, Swarm, Web Search, Inference Workers — sits behind explicit Rust traits. Subsystems can be swapped, benchmarked, or pushed to extreme optimization incrementally, without a big-bang rewrite.
+
+---
+
+## Screenshots
+
+<table>
+<tr>
+<td width="50%" align="center">
+<img src="docs/screenshots/chat-workspace.png" alt="Main Streaming Chat & Workspace" width="100%"/>
+<br/><sub><b>Main Streaming Chat & Workspace</b><br/>Dual-stream reasoning + tool cards, live token throughput, memory &amp; context budget</sub>
+</td>
+<td width="50%" align="center">
+<img src="docs/screenshots/zenpilot.png" alt="ZenPilot Standalone Real-Time Desktop Control" width="100%"/>
+<br/><sub><b>ZenPilot — Standalone Real-Time Desktop Control</b><br/>Native 20 fps screen stream, Fast / Smart modes, Double-Esc emergency brake</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<img src="docs/screenshots/teams.png" alt="Multi-Agent Teams & Swarm Blueprints" width="100%"/>
+<br/><sub><b>Multi-Agent Teams &amp; Swarm Blueprints</b><br/>One-click DAG teams with real <code>git worktree</code> write isolation</sub>
+</td>
+<td width="50%" align="center">
+<img src="docs/screenshots/extensions.png" alt="Pre-installed Office/Life Skills & Official MCP Registry" width="100%"/>
+<br/><sub><b>Pre-installed Skills &amp; Official MCP Registry</b><br/>Office/Life starter skills, curated MCP presets, live registry search</sub>
+</td>
+</tr>
+</table>
+
+---
+
+## Core Capabilities (Today)
+
+### 🖥️ ZenPilot — Standalone Real-Time Desktop Control
+- Native macOS **`ScreenCaptureKit`** 20 fps in-memory JPEG stream (`zf-screencap`) plus a native Windows runtime.
+- **SSE streaming multi-action bursts** for smooth, step-by-step computer use.
+- Persistent **Fast (No-Think)** vs **Smart (Thinking)** toggle per session.
+- **Physical mouse / keyboard auto-pause** — the loop yields the instant you touch the machine.
+- Global **Double-Esc Emergency Brake** — a physical kill switch for every action.
+
+### 🎙️ Local-First Voice Input (Zero Bundled Weights)
+- Cross-platform local Whisper ASR: **`mlx-whisper`** on Apple Silicon, **`faster-whisper`** on Windows/Linux (CUDA/CPU) — **100% `ffmpeg`-free**.
+- Graceful native fallback, keeping `ZenForge.app` at **~24 MB**.
+
+### 📱 Remote Mobile Access via Cloudflare Relay
+- Built-in outbound Rust **`wss://`** relay client.
+- Zero-cost **Cloudflare Workers + SQLite Durable Object** relay (`relay/`, WebSocket Hibernation) — idle rooms cost $0 on the Free Plan.
+- **Scan-on-Phone QR Auto-Pairing** — no VPN, no Clash routing conflicts, works as a full-screen mobile PWA on iOS & Android.
+
+### 🧠 Autonomous Owner Profile Memory (Hard-Budgeted)
+- Background incremental analysis of past conversations into a concise **Owner Profile**.
+- Strictly capped under a configurable character budget (default **`600 chars`**) so prompts never bloat.
+
+### 🧩 10 Pre-Installed Office & Life Skills + Live MCP Registry
+- Ships ready on day 1, dynamically loaded into the prompt:
+  **Word (`.docx`)**, **PowerPoint (`.pptx`)**, **Excel (`.xlsx`)**, **PDF**, **Data Visualization**, **Daily Writing**, **Meeting Notes**, **Deep Research**, **Code Review**, and **Life Planner**.
+- **27 curated MCP presets** + live **Official MCP Registry** search built in.
+
+### 👥 Multi-Agent Teams & Git Worktree Isolation
+- 4 one-click company / swarm blueprints:
+  - `Full-Stack Engineering Team`
+  - `Agent Swarm · Parallel Squad`
+  - `Deep Research & Synthesis Squad`
+  - `Bug Hunt & Security Audit`
+- **DAG scheduling** with real **`git worktree`** write isolation.
+
+### 🔎 Free-First Parallel Web Search Engine (`zf-web`)
+- **8-way parallel** `web_search` & `web_batch_fetch`.
+- DeepSeek Search + Google News RSS + Bing RSS + DuckDuckGo + Wikipedia + SearXNG.
+- **RRF fusion**, SSRF-safe **DNS pinning**, L1 native Rust Readability + BM25 passage recall.
+
+### ⚙️ Hardware-Aware AI Infra (`zf-infra`)
+- Auto-detects **Apple Silicon unified memory** / **NVIDIA CUDA VRAM**.
+- Manages local **MLX / vLLM / Whisper / VLA** workers and routes capabilities dynamically.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Clients["Clients"]
+        D["Desktop — ZenForge.app<br/>(macOS / Windows)"]
+        M["Mobile PWA<br/>(iOS / Android, QR pair)"]
+    end
+
+    R["Cloudflare Relay<br/>Workers + SQLite Durable Object<br/>(wss:// · WebSocket Hibernation)"]
+    S["zf-server<br/>Axum HTTP + /ws multiplex<br/>Auth · Pairing · Static UI"]
+
+    subgraph Harness["Agent Harness"]
+        RT["Runtime<br/>Agent Loop · Checkpoints"]
+        PM["Prompt / Memory<br/>Owner Profile · Compaction"]
+        TS["Teams / Swarm<br/>DAG · git worktree"]
+        ZP["ZenPilot<br/>Computer Use · Screen stream"]
+        SM["Skills / MCP<br/>10 Skills · 27 Presets"]
+        W["Web (zf-web)<br/>Parallel Search · RRF · Readability"]
+    end
+
+    subgraph Infra["zf-infra"]
+        CLOUD["Cloud Models<br/>DeepSeek · OpenAI · Anthropic"]
+        LOCAL["Local Workers<br/>MLX · CUDA · vLLM · Whisper · VLA"]
+    end
+
+    D -->|local 127.0.0.1| S
+    D -.->|optional remote| R
+    M -->|wss://| R --> S
+    S --> RT
+    RT --> PM & TS & ZP & SM & W
+    RT --> Infra
+    PM --> Infra
+    TS --> Infra
+    ZP --> Infra
+    W --> Infra
 ```
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 1. 一键打包并安装 macOS 桌面应用（推荐）
+### 1. macOS Native App (recommended)
 
-前置条件：macOS 14+、Rust toolchain、Node.js 20+、Xcode Command Line Tools。
+> Requirements: macOS 14+, Rust toolchain, Node.js 20+, Xcode Command Line Tools.
 
 ```bash
-# 构建前端、Release 后端、原生 Swift 壳并安装到 /Applications/ZenForge.app
+# Build frontend, release backend, and native Swift shell; install to /Applications/ZenForge.app
 ./scripts/package-macos-app.sh --install
 
-# 双击启动，或命令行打开
+# Launch
 open /Applications/ZenForge.app
 ```
 
-### 2. 纯命令行 / 服务端开发运行
+### 2. CLI / Server (all platforms)
 
 ```bash
-# 构建并运行全量 Rust 测试与 Clippy 质量门禁
+# Build and run the workspace test suite
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 
-# 构建桌面前端
+# Build the desktop frontend
 cd apps/desktop && npm install && npm run build && cd ../..
 
-# 启动服务端（自动探测 apps/desktop/dist 与 ~/.zenforge-rs 配置）
-cargo run --release --bin zf-server -- \
+# Start the server (auto-detects apps/desktop/dist and ~/.zenforge-rs config)
+cargo run -p zf-server -- \
   --addr 127.0.0.1:8787 \
   --subagents \
   --browser \
   --computer-use
 ```
 
-### 3. CLI 与 IDE ACP 协议
+### 3. Optional Self-Hosted Cloudflare Relay
 
 ```bash
-cargo run --bin zenforge-rs -- run "Inspect this workspace"
-cargo run --bin zenforge-rs -- replay <run_id>
-cargo run --bin zenforge-rs -- resume <run_id>
-cargo run --bin zenforge-rs -- acp
+cd relay
+npm install
+npx wrangler login
+npx wrangler deploy
 ```
 
----
-
-## 质量门禁
-
-- **格式与静态检查**：`cargo fmt --all -- --check` · `cargo clippy --workspace --all-targets -- -D warnings`
-- **单元测试**：`cargo test --workspace`（覆盖核心运行时、记忆策略、联网检索、Computer Use 2.0、多智能体 DAG、WebSocket 多路复用与 HTTP 路由）
-- **前端类型与构建**：`cd apps/desktop && npx tsc --noEmit && npm run build`
+Then paste the deployed `https://zenforge-relay.<subdomain>.workers.dev` URL into **Settings → Devices → Remote Access** and scan the QR code from your phone.
 
 ---
 
-## 许可
+## Roadmap
 
-Apache-2.0。架构参考了 Codex CLI、DSH 与 Freefall 等开源项目的设计思想，所有核心代码均为独立 Rust/TypeScript/Swift 原生实现。
+ZenForge evolves as a **pluggable Base Harness** — every pillar lands behind explicit Rust traits, one milestone at a time. Upcoming pillars include:
+
+- **Prompt Caching Architecture** — byte-stable static prefix + provider-aware cache breakpoints.
+- **Auto-Compaction · 3-Strategy Framework** — tool-output pruning, recency-weighted sliding compression, and full structured re-summary.
+- **Multi-Mode Swarm + Infra Coupling** — spontaneous subagents, research vs. coding topologies, hardware-aware concurrency.
+- **3-Layer "Dreaming" Memory** — session scratchpad, cross-session facts, and periodic consolidation.
+- **Skill Self-Optimization Replay Loop** — `Attempt → Reflect → Build → Qualify → Replay` (Tool-as-Cache).
+
+See the full **[Harness Evolution Roadmap →](docs/ROADMAP.md)**.
+
+---
+
+## License
+
+Apache-2.0. All core code is an independent native implementation in Rust, TypeScript, and Swift.
