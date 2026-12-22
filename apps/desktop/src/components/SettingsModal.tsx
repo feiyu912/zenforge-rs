@@ -17,7 +17,6 @@ import {
   type ModelProfileInput,
   type PairingInfo,
   type ThemeId,
-  type WebConfig,
   type WebTestResponse,
   type WebSearchConfig,
   type WebSearchConfigUpdate,
@@ -296,7 +295,6 @@ export function SettingsModal({
   const [editingId, setEditingId] = useState<string | null>(null);
 
   const [web, setWeb] = useState<{
-    searxng_url: string;
     exa_api_key: string;
     tavily_api_key: string;
     brave_api_key: string;
@@ -304,7 +302,6 @@ export function SettingsModal({
     rrf_merge: boolean;
     firecrawl_url: string;
   }>({
-    searxng_url: '',
     exa_api_key: '',
     tavily_api_key: '',
     brave_api_key: '',
@@ -327,7 +324,6 @@ export function SettingsModal({
     null,
   );
   const [searchKeysOpen, setSearchKeysOpen] = useState(false);
-  const [webSaving, setWebSaving] = useState(false);
   const [webTestKind, setWebTestKind] = useState<'search' | 'fetch'>('search');
   const [webTestQuery, setWebTestQuery] = useState('rust programming language');
   const [webTestUrl, setWebTestUrl] = useState('https://example.com');
@@ -383,24 +379,11 @@ export function SettingsModal({
 
     const loadWeb = async () => {
       try {
-        const cfg = await api.getWebConfig();
-        setWeb({
-          searxng_url: cfg.searxng_url ?? '',
-          exa_api_key: '',
-          tavily_api_key: '',
-          brave_api_key: '',
-          jina_fallback: !!cfg.jina_fallback,
-          rrf_merge: !!cfg.rrf_merge,
-          firecrawl_url: cfg.firecrawl_url ?? '',
-        });
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    };
-
-    const loadSearchCfg = async () => {
-      try {
-        const cfg = await api.webConfig();
+        const cfg = (await api.webConfig()) as WebSearchConfig & {
+          jina_fallback?: boolean;
+          rrf_merge?: boolean;
+          firecrawl_url?: string;
+        };
         setSearchCfg({
           searxng_url: cfg.searxng_url ?? '',
           has_deepseek_key: !!cfg.has_deepseek_key,
@@ -409,6 +392,15 @@ export function SettingsModal({
           has_exa_key: !!cfg.has_exa_key,
           active_providers: Array.isArray(cfg.active_providers) ? cfg.active_providers : [],
         });
+        setWeb((prev) => ({
+          ...prev,
+          exa_api_key: '',
+          tavily_api_key: '',
+          brave_api_key: '',
+          jina_fallback: !!cfg.jina_fallback,
+          rrf_merge: !!cfg.rrf_merge,
+          firecrawl_url: cfg.firecrawl_url ?? '',
+        }));
         setDeepseekKey('');
         setDeepseekClear(false);
         setSearchFeedback(null);
@@ -419,7 +411,6 @@ export function SettingsModal({
 
     void loadModels();
     void loadWeb();
-    void loadSearchCfg();
   }, [open, deviceToken, initialSection]);
 
   const fetchMemories = async (scope: string, q: string) => {
@@ -678,7 +669,15 @@ export function SettingsModal({
     setSearchSaving(true);
     setSearchFeedback(null);
     try {
-      const patch: WebSearchConfigUpdate = {};
+      const patch: WebSearchConfigUpdate & {
+        jina_fallback: boolean;
+        rrf_merge: boolean;
+        firecrawl_url: string;
+      } = {
+        jina_fallback: web.jina_fallback,
+        rrf_merge: web.rrf_merge,
+        firecrawl_url: web.firecrawl_url.trim(),
+      };
       const searxUrl = searchCfg.searxng_url.trim();
       if (searxUrl) patch.searxng_url = searxUrl;
       if (deepseekClear) {
@@ -690,7 +689,11 @@ export function SettingsModal({
       if (web.tavily_api_key.trim()) patch.tavily_api_key = web.tavily_api_key.trim();
       if (web.brave_api_key.trim()) patch.brave_api_key = web.brave_api_key.trim();
       if (web.exa_api_key.trim()) patch.exa_api_key = web.exa_api_key.trim();
-      const next = await api.updateWebConfig(patch);
+      const next = (await api.updateWebConfig(patch)) as WebSearchConfig & {
+        jina_fallback?: boolean;
+        rrf_merge?: boolean;
+        firecrawl_url?: string;
+      };
       setSearchCfg({
         searxng_url: next.searxng_url ?? '',
         has_deepseek_key: !!next.has_deepseek_key,
@@ -701,7 +704,15 @@ export function SettingsModal({
       });
       setDeepseekKey('');
       setDeepseekClear(false);
-      setWeb((prev) => ({ ...prev, tavily_api_key: '', brave_api_key: '', exa_api_key: '' }));
+      setWeb((prev) => ({
+        ...prev,
+        exa_api_key: '',
+        tavily_api_key: '',
+        brave_api_key: '',
+        jina_fallback: !!next.jina_fallback,
+        rrf_merge: !!next.rrf_merge,
+        firecrawl_url: next.firecrawl_url ?? '',
+      }));
       setSearchFeedback({ ok: true, message: 'Search settings saved.' });
     } catch (err) {
       setSearchFeedback({
@@ -713,38 +724,13 @@ export function SettingsModal({
     }
   };
 
-  const saveWeb = async () => {
-    setWebSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const payload: WebConfig = {
-        searxng_url: web.searxng_url,
-        jina_fallback: web.jina_fallback,
-        rrf_merge: web.rrf_merge,
-        firecrawl_url: web.firecrawl_url,
-      };
-      // Blank secret inputs keep the stored key server-side.
-      if (web.exa_api_key.trim()) payload.exa_api_key = web.exa_api_key.trim();
-      if (web.tavily_api_key.trim()) payload.tavily_api_key = web.tavily_api_key.trim();
-      if (web.brave_api_key.trim()) payload.brave_api_key = web.brave_api_key.trim();
-      const next = await api.setWebConfig(payload);
-      setWeb((prev) => ({ ...prev, exa_api_key: '', tavily_api_key: '', brave_api_key: '' }));
-      setNotice('Web search configuration saved.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setWebSaving(false);
-    }
-  };
-
   const runWebTest = async () => {
     setWebTesting(true);
     setWebTestError(null);
     setWebTestResult(null);
     try {
       const base = {
-        searxng_url: web.searxng_url,
+        searxng_url: searchCfg.searxng_url,
         jina_fallback: web.jina_fallback,
         rrf_merge: web.rrf_merge,
         firecrawl_url: web.firecrawl_url,
@@ -1991,99 +1977,10 @@ export function SettingsModal({
                   margin: '0 0 14px',
                 }}
               >
-                Free-first web search and layered webpage extraction. No keys are
-                required to search or fetch — configure optional backends below.
+                Free multi-source search works out of the box. Add a DeepSeek API key
+                or local SearXNG URL for higher accuracy.
               </p>
 
-              {/* Built-in free tools overview */}
-              <div
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  letterSpacing: '0.06em',
-                  textTransform: 'uppercase',
-                  color: 'var(--text-muted)',
-                  margin: '0 0 8px',
-                }}
-              >
-                Built-in Free Tools
-              </div>
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                  marginBottom: 20,
-                }}
-              >
-                {[
-                  {
-                    name: 'web_search',
-                    detail: 'Bing RSS · DuckDuckGo · Wikipedia · SearXNG',
-                  },
-                  {
-                    name: 'web_fetch',
-                    detail: 'L1 Native Rust Readability → L2 Jina / Firecrawl Local',
-                  },
-                  { name: 'web_batch_fetch', detail: 'Concurrent fetch (4×, per-domain throttle)' },
-                  { name: 'web_find', detail: 'BM25 passage recall over a fetched page' },
-                ].map((tool) => (
-                  <div
-                    key={tool.name}
-                    style={{
-                      flex: '1 1 220px',
-                      minWidth: 200,
-                      padding: '9px 11px',
-                      borderRadius: 10,
-                      border: '1px solid var(--border-color)',
-                      background: 'var(--surface-bg)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        marginBottom: 3,
-                      }}
-                    >
-                      <code
-                        style={{
-                          fontSize: 12,
-                          fontWeight: 600,
-                          color: 'var(--accent)',
-                        }}
-                      >
-                        {tool.name}
-                      </code>
-                      <span
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 600,
-                          padding: '1px 6px',
-                          borderRadius: 999,
-                          background: 'var(--accent-soft)',
-                          color: 'var(--accent)',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        Free
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 11.5,
-                        lineHeight: 1.4,
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      {tool.detail}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Search backends */}
               <div
                 style={{
                   fontSize: 11,
@@ -2152,7 +2049,7 @@ export function SettingsModal({
                     value={deepseekKey}
                     disabled={deepseekClear}
                     onChange={(e) => setDeepseekKey(e.target.value)}
-                    placeholder="sk-... (official api.deepseek.com/v1/tools/search)"
+                    placeholder="sk-..."
                   />
                   {searchCfg.has_deepseek_key && (
                     <button
@@ -2177,7 +2074,7 @@ export function SettingsModal({
                   onChange={(e) =>
                     setSearchCfg((prev) => ({ ...prev, searxng_url: e.target.value }))
                   }
-                  placeholder="http://127.0.0.1:8080 (free self-hosted aggregator)"
+                  placeholder="http://127.0.0.1:8080"
                 />
               </div>
 
@@ -2194,7 +2091,7 @@ export function SettingsModal({
                 aria-expanded={searchKeysOpen}
               >
                 {searchKeysOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                Other Search Keys (Optional)
+                Advanced (Optional)
               </button>
 
               {searchKeysOpen && (
@@ -2274,6 +2171,35 @@ export function SettingsModal({
                       placeholder="exa_…"
                     />
                   </div>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 12.5,
+                      marginBottom: 10,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={web.jina_fallback}
+                      onChange={(e) =>
+                        setWeb((prev) => ({ ...prev, jina_fallback: e.target.checked }))
+                      }
+                    />
+                    <span>Jina Reader fallback</span>
+                  </label>
+                  <div className="zf-field">
+                    <label>Firecrawl URL</label>
+                    <input
+                      value={web.firecrawl_url}
+                      onChange={(e) =>
+                        setWeb((prev) => ({ ...prev, firecrawl_url: e.target.value }))
+                      }
+                      placeholder="http://127.0.0.1:3002 (optional)"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -2304,90 +2230,6 @@ export function SettingsModal({
                     {searchFeedback.message}
                   </span>
                 )}
-              </div>
-
-              {/* Webpage extraction (L2) */}
-              <div
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  letterSpacing: '0.06em',
-                  textTransform: 'uppercase',
-                  color: 'var(--text-muted)',
-                  margin: '18px 0 8px',
-                }}
-              >
-                Webpage Extraction (L2)
-              </div>
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  fontSize: 12.5,
-                  marginBottom: 10,
-                  cursor: 'pointer',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={web.jina_fallback}
-                  onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, jina_fallback: e.target.checked }))
-                  }
-                />
-                <span>Jina Reader fallback for short JS-shell pages</span>
-              </label>
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  fontSize: 12.5,
-                  marginBottom: 10,
-                  cursor: 'pointer',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={web.rrf_merge}
-                  onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, rrf_merge: e.target.checked }))
-                  }
-                />
-                <span>Merge search providers in parallel via RRF</span>
-              </label>
-              <div className="zf-field">
-                <label>Firecrawl Local URL</label>
-                <input
-                  value={web.firecrawl_url}
-                  onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, firecrawl_url: e.target.value }))
-                  }
-                  placeholder="http://127.0.0.1:3002 (optional)"
-                />
-              </div>
-              <p
-                style={{
-                  fontSize: 11.5,
-                  lineHeight: 1.45,
-                  color: 'var(--text-secondary)',
-                  margin: '0 0 16px',
-                }}
-              >
-                When set, the local Firecrawl <code>/v1/scrape</code> endpoint is tried
-                first for extraction; any failure falls back cleanly to native Rust
-                extraction.
-              </p>
-
-              <div style={{ display: 'flex', gap: 8, marginBottom: 20 }}>
-                <button
-                  className="zf-btn primary"
-                  disabled={webSaving}
-                  onClick={saveWeb}
-                >
-                  {webSaving ? 'Saving…' : 'Save'}
-                </button>
               </div>
 
               {/* Live test box */}
