@@ -1250,6 +1250,10 @@ a:hover {
   border-color: var(--accent);
   color: var(--accent-contrast);
 }
+.zf-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 .zf-btn.primary:hover {
   opacity: 0.92;
 }

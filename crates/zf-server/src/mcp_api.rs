@@ -61,6 +61,10 @@ pub struct McpServerPreset {
     pub category: &'static str,
     pub description: &'static str,
     pub featured: bool,
+    /// Environment variables that must or may be supplied to run the server.
+    pub env_vars: &'static [&'static str],
+    /// Official repository or documentation URL.
+    pub homepage: &'static str,
 }
 
 /// Built-in preset catalog returned alongside the configured servers.
@@ -73,6 +77,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Browser",
             description: "Drive a headless Chromium: navigate, click, fill forms, and capture screenshots.",
             featured: true,
+            env_vars: &[],
+            homepage: "https://github.com/microsoft/playwright-mcp",
         },
         McpServerPreset {
             name: "Context7 Docs",
@@ -81,6 +87,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Docs & Search",
             description: "Pull up-to-date library documentation into the model's context on demand.",
             featured: true,
+            env_vars: &[],
+            homepage: "https://github.com/upstash/context7",
         },
         McpServerPreset {
             name: "Filesystem",
@@ -89,6 +97,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Coding",
             description: "Read, write, and search files through the reference filesystem server.",
             featured: true,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
         },
         McpServerPreset {
             name: "GitHub",
@@ -97,6 +107,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Coding",
             description: "Manage repositories, issues, and pull requests with the GitHub API.",
             featured: true,
+            env_vars: &["GITHUB_PERSONAL_ACCESS_TOKEN"],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/github",
         },
         McpServerPreset {
             name: "Sequential Thinking",
@@ -105,6 +117,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Productivity",
             description: "Structured multi-step reasoning scratchpad for complex planning tasks.",
             featured: true,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
         },
         McpServerPreset {
             name: "Git",
@@ -118,6 +132,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Coding",
             description: "Inspect commits, diffs, and branches of a local git repository.",
             featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
         },
         McpServerPreset {
             name: "SQLite",
@@ -126,6 +142,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Data",
             description: "Run read and write SQL queries against a local SQLite database.",
             featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/sqlite",
         },
         McpServerPreset {
             name: "PostgreSQL",
@@ -134,6 +152,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Data",
             description: "Inspect schemas and query a PostgreSQL database in read-only mode.",
             featured: false,
+            env_vars: &["POSTGRES_URL"],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres",
         },
         McpServerPreset {
             name: "Fetch Web",
@@ -142,6 +162,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Docs & Search",
             description: "Fetch web pages and convert their content to clean markdown.",
             featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
         },
         McpServerPreset {
             name: "Memory Graph",
@@ -150,6 +172,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Productivity",
             description: "Persist notes as a knowledge graph that survives across conversations.",
             featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
         },
         McpServerPreset {
             name: "Puppeteer",
@@ -158,6 +182,8 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Browser",
             description: "Automate a browser and scrape rendered pages with Puppeteer.",
             featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/puppeteer",
         },
         McpServerPreset {
             name: "Slack",
@@ -166,6 +192,158 @@ pub fn presets() -> Vec<McpServerPreset> {
             category: "Productivity",
             description: "Read channels and post messages in a Slack workspace.",
             featured: false,
+            env_vars: &["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"],
+            homepage: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/slack",
+        },
+        McpServerPreset {
+            name: "Chrome DevTools",
+            command: "npx",
+            args: &["-y", "chrome-devtools-mcp@latest"],
+            category: "Browser",
+            description: "Inspect pages, trace performance, and debug network and console output in Chrome.",
+            featured: true,
+            env_vars: &[],
+            homepage: "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+        },
+        McpServerPreset {
+            name: "Brave Search",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-brave-search"],
+            category: "Docs & Search",
+            description: "Search the web and local news with the Brave Search API.",
+            featured: true,
+            env_vars: &["BRAVE_API_KEY"],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search",
+        },
+        McpServerPreset {
+            name: "Firecrawl",
+            command: "npx",
+            args: &["-y", "firecrawl-mcp"],
+            category: "Docs & Search",
+            description: "Scrape, crawl, and search websites, returning clean markdown for the model.",
+            featured: true,
+            env_vars: &["FIRECRAWL_API_KEY"],
+            homepage: "https://github.com/mendableai/firecrawl-mcp-server",
+        },
+        McpServerPreset {
+            name: "Tavily Search",
+            command: "npx",
+            args: &["-y", "tavily-mcp@latest"],
+            category: "Docs & Search",
+            description: "AI-optimized web search and content extraction for research tasks.",
+            featured: true,
+            env_vars: &["TAVILY_API_KEY"],
+            homepage: "https://github.com/tavily-ai/tavily-mcp",
+        },
+        McpServerPreset {
+            name: "Exa Search",
+            command: "npx",
+            args: &["-y", "exa-mcp-server"],
+            category: "Docs & Search",
+            description: "Neural web search with semantic filtering and source discovery.",
+            featured: false,
+            env_vars: &["EXA_API_KEY"],
+            homepage: "https://github.com/exa-labs/exa-mcp-server",
+        },
+        McpServerPreset {
+            name: "Notion",
+            command: "npx",
+            args: &["-y", "@notionhq/notion-mcp-server"],
+            category: "Productivity",
+            description: "Read and write pages, databases, and blocks in a Notion workspace.",
+            featured: true,
+            env_vars: &["OPENAPI_MCP_HEADERS"],
+            homepage: "https://github.com/makenotion/notion-mcp-server",
+        },
+        McpServerPreset {
+            name: "Linear",
+            command: "npx",
+            args: &["-y", "mcp-remote", "https://mcp.linear.app/sse"],
+            category: "Productivity",
+            description: "Manage issues, projects, and cycles in Linear through its remote MCP server.",
+            featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/linear/linear-mcp",
+        },
+        McpServerPreset {
+            name: "Figma",
+            command: "npx",
+            args: &["-y", "figma-developer-mcp", "--stdio"],
+            category: "Design",
+            description: "Inspect Figma designs, components, and layout to generate front-end code.",
+            featured: true,
+            env_vars: &["FIGMA_API_KEY"],
+            homepage: "https://github.com/GLips/Figma-Context-MCP",
+        },
+        McpServerPreset {
+            name: "Supabase",
+            command: "npx",
+            args: &["-y", "@supabase/mcp-server-supabase@latest"],
+            category: "Data & Cloud",
+            description: "Inspect schemas, run queries, and manage projects on Supabase.",
+            featured: true,
+            env_vars: &["SUPABASE_ACCESS_TOKEN"],
+            homepage: "https://github.com/supabase-community/supabase-mcp",
+        },
+        McpServerPreset {
+            name: "Cloudflare",
+            command: "npx",
+            args: &["-y", "mcp-remote", "https://docs.mcp.cloudflare.com/mcp"],
+            category: "Data & Cloud",
+            description: "Look up Cloudflare developer documentation and platform guidance.",
+            featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/cloudflare/mcp-server-cloudflare",
+        },
+        McpServerPreset {
+            name: "Stripe",
+            command: "npx",
+            args: &["-y", "@stripe/mcp", "--tools=all"],
+            category: "Data & Cloud",
+            description: "Inspect customers, payments, and subscriptions through the Stripe API.",
+            featured: false,
+            env_vars: &["STRIPE_SECRET_KEY"],
+            homepage: "https://github.com/stripe/agent-toolkit",
+        },
+        McpServerPreset {
+            name: "Sentry",
+            command: "npx",
+            args: &["-y", "@sentry/mcp-server@latest"],
+            category: "Coding",
+            description: "Pull Sentry issues, stack traces, and trace details into the coding session.",
+            featured: false,
+            env_vars: &["SENTRY_ACCESS_TOKEN"],
+            homepage: "https://github.com/getsentry/sentry-mcp",
+        },
+        McpServerPreset {
+            name: "Time",
+            command: "uvx",
+            args: &["mcp-server-time"],
+            category: "Productivity",
+            description: "Get the current time and convert between time zones.",
+            featured: false,
+            env_vars: &[],
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+        },
+        McpServerPreset {
+            name: "Upstash Redis",
+            command: "npx",
+            args: &["-y", "@upstash/mcp-server"],
+            category: "Data & Cloud",
+            description: "Read and write keys in an Upstash Redis database.",
+            featured: false,
+            env_vars: &["UPSTASH_EMAIL", "UPSTASH_API_KEY"],
+            homepage: "https://github.com/upstash/mcp-server",
+        },
+        McpServerPreset {
+            name: "Obsidian",
+            command: "npx",
+            args: &["-y", "mcp-obsidian"],
+            category: "Productivity",
+            description: "Search and read notes from a local Obsidian vault through the Local REST API.",
+            featured: false,
+            env_vars: &["OBSIDIAN_API_KEY"],
+            homepage: "https://github.com/MarkusPfundstein/mcp-obsidian",
         },
     ]
 }
@@ -1130,7 +1308,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["servers"], json!([]));
         let presets = value["presets"].as_array().unwrap();
-        assert_eq!(presets.len(), 12);
+        assert!(presets.len() >= 24);
         assert_eq!(presets[0]["name"], "Playwright Browser");
         assert_eq!(presets[0]["command"], "npx");
         assert_eq!(presets[0]["category"], "Browser");
@@ -1153,6 +1331,43 @@ mod tests {
             assert!(preset["description"].is_string());
             assert!(preset["featured"].is_boolean());
         }
+    }
+
+    #[test]
+    fn preset_catalog_is_complete_and_well_formed() {
+        let list = presets();
+        assert!(list.len() >= 24);
+        for preset in &list {
+            assert!(!preset.name.trim().is_empty(), "empty name: {preset:?}");
+            assert!(
+                !preset.command.trim().is_empty(),
+                "empty command for {}",
+                preset.name
+            );
+            assert!(
+                !preset.category.trim().is_empty(),
+                "empty category for {}",
+                preset.name
+            );
+            assert!(
+                !preset.description.trim().is_empty(),
+                "empty description for {}",
+                preset.name
+            );
+            assert!(
+                !preset.homepage.trim().is_empty(),
+                "empty homepage for {}",
+                preset.name
+            );
+            assert!(
+                preset.homepage.starts_with("https://"),
+                "homepage is not a URL for {}: {}",
+                preset.name,
+                preset.homepage
+            );
+        }
+        let names: std::collections::BTreeSet<&str> = list.iter().map(|p| p.name).collect();
+        assert_eq!(names.len(), list.len(), "duplicate preset names");
     }
 
     #[test]

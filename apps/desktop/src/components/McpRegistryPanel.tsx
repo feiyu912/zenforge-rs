@@ -203,8 +203,11 @@ function RegistryCard({
 
 export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPanelProps) {
   const [query, setQuery] = useState('');
+  /** Last submitted query; null until the user searches or browses. */
+  const [submitted, setSubmitted] = useState<string | null>(null);
   const [items, setItems] = useState<RegistryServerItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
   const [offline, setOffline] = useState(false);
   const [offlineError, setOfflineError] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -214,12 +217,16 @@ export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPane
   const requestSeq = useRef(0);
 
   const search = useCallback(async (q: string) => {
+    const trimmed = q.trim();
     const seq = ++requestSeq.current;
+    setSubmitted(trimmed);
+    setHasSearched(true);
     setLoading(true);
     setOfflineError(null);
     setFeedback(null);
+    setExpandedKey(null);
     try {
-      const res = await api.mcpRegistry(q);
+      const res = await api.mcpRegistry(trimmed);
       if (seq !== requestSeq.current) return;
       setItems(res.servers ?? []);
       setOffline(Boolean(res.offline));
@@ -234,7 +241,22 @@ export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPane
     }
   }, []);
 
-  useEffect(() => { void search(''); }, [search]);
+  /** Collapse search results back to the hint state. */
+  const clearResults = () => {
+    requestSeq.current += 1;
+    setQuery('');
+    setSubmitted(null);
+    setHasSearched(false);
+    setItems([]);
+    setLoading(false);
+    setOffline(false);
+    setOfflineError(null);
+    setExpandedKey(null);
+    setFeedback(null);
+  };
+
+  // Invalidate any in-flight request when the panel unmounts.
+  useEffect(() => () => { requestSeq.current += 1; }, []);
 
   const isInstalled = (item: RegistryServerItem) =>
     Boolean(installedNames?.has(item.title.toLowerCase())) || Boolean(installedNames?.has(item.name.toLowerCase()));
@@ -279,20 +301,28 @@ export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPane
     void install(item, key);
   };
 
+  const showHint = !hasSearched;
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 16 }}>
-      <QuickImportCard onImported={onImported} />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 24 }}>
       <div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
-          <h2 style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>Public MCP Registry</h2>
-          <form onSubmit={(e) => { e.preventDefault(); void search(query); }} style={{ display: 'flex', gap: 6, flex: '1 1 260px', maxWidth: 420 }}>
+          <h2 style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>Official MCP Registry</h2>
+          <form onSubmit={(e) => { e.preventDefault(); void search(query); }} style={{ display: 'flex', gap: 6, flex: '1 1 260px', maxWidth: 460 }}>
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search the official registry…"
+              placeholder="Search 1,000+ community servers…"
               style={{ flex: 1, minWidth: 0, padding: '7px 11px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--surface-bg)', outline: 'none' }}
             />
-            <button className="zf-btn" type="submit" disabled={loading}>{loading ? '…' : 'Search'}</button>
+            <button className="zf-btn primary" type="submit" disabled={loading}>
+              {loading ? '…' : 'Search'}
+            </button>
+            {!showHint && (
+              <button className="zf-btn" type="button" onClick={clearResults}>
+                Clear
+              </button>
+            )}
           </form>
         </div>
 
@@ -300,41 +330,78 @@ export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPane
           <FeedbackBanner
             feedback={{
               kind: 'error',
-              message: `Public MCP registry is unreachable right now. You can still paste a config or command above and click Import${offlineError ? ` (${offlineError})` : '.'}`,
+              message: `Public MCP registry is unreachable right now. You can still paste a config or command below and click Import${offlineError ? ` (${offlineError})` : '.'}`,
             }}
           />
         )}
         <FeedbackBanner feedback={feedback} />
 
-        {loading && items.length === 0 ? (
+        {showHint ? (
+          <div
+            className="zf-ext-card"
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: '1 1 280px' }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                Search 1,000+ servers in the official MCP Registry, or pick a
+                curated server above.
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                Try “github”, “postgres”, “browser”, “slack”… or browse what&apos;s newest.
+              </div>
+            </div>
+            <button
+              className="zf-btn"
+              type="button"
+              disabled={loading}
+              onClick={() => void search('')}
+            >
+              {loading ? 'Loading…' : 'Browse latest'}
+            </button>
+          </div>
+        ) : loading && items.length === 0 ? (
           <p style={{ color: 'var(--text-secondary)' }}>Loading registry servers…</p>
         ) : (
-          <div className="zf-grid-2">
-            {items.map((item) => {
-              const key = itemKey(item);
-              const installing = installingKey === key;
-              return (
-                <RegistryCard
-                  key={key}
-                  item={item}
-                  installed={isInstalled(item)}
-                  expanded={expandedKey === key}
-                  installing={installing}
-                  envDrafts={envDrafts}
-                  onToggleEnv={() => (expandedKey === key ? setExpandedKey(null) : clickInstall(item))}
-                  onEnvChange={(name, value) => setEnvDrafts((prev) => ({ ...prev, [`${key}:${name}`]: value }))}
-                  onInstall={() => void install(item, key)}
-                />
-              );
-            })}
-            {!loading && items.length === 0 && !offline && (
-              <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
-                {query.trim() ? `No registry servers match “${query.trim()}”.` : 'No servers returned by the public MCP registry.'}
-              </p>
+          <>
+            {submitted === '' && !loading && items.length > 0 && (
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
+                Latest additions to the registry
+              </div>
             )}
-          </div>
+            <div className="zf-grid-2">
+              {items.map((item) => {
+                const key = itemKey(item);
+                const installing = installingKey === key;
+                return (
+                  <RegistryCard
+                    key={key}
+                    item={item}
+                    installed={isInstalled(item)}
+                    expanded={expandedKey === key}
+                    installing={installing}
+                    envDrafts={envDrafts}
+                    onToggleEnv={() => (expandedKey === key ? setExpandedKey(null) : clickInstall(item))}
+                    onEnvChange={(name, value) => setEnvDrafts((prev) => ({ ...prev, [`${key}:${name}`]: value }))}
+                    onInstall={() => void install(item, key)}
+                  />
+                );
+              })}
+              {!loading && items.length === 0 && !offline && (
+                <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
+                  {submitted ? `No registry servers match “${submitted}”.` : 'No servers returned by the public MCP registry.'}
+                </p>
+              )}
+            </div>
+          </>
         )}
       </div>
+      <QuickImportCard onImported={onImported} />
     </div>
   );
 }

@@ -1,9 +1,9 @@
 //! The four `zf-web` tools exposed to the model:
 //!
 //! * `web_search` — cache → fallback/RRF router; accepts `queries: [...]` to
-//!   run up to 6 queries concurrently and merge/dedup by URL
+//!   run up to 8 queries concurrently and merge/dedup by URL
 //! * `web_fetch` — cache → L1/L2 safe fetch, wrapped as untrusted content
-//! * `web_batch_fetch` — concurrent fetch (`buffer_unordered(4)`) with a
+//! * `web_batch_fetch` — concurrent fetch (`buffer_unordered(8)`) with a
 //!   per-domain concurrency semaphore
 //! * `web_find` — fetch a page and return the Top-K BM25 passages matching a
 //!   query
@@ -132,13 +132,13 @@ pub const DEFAULT_SEARCH_RESULTS: usize = 5;
 /// Hard ceiling on search results.
 pub const MAX_SEARCH_RESULTS: usize = 10;
 /// Hard ceiling on queries accepted by one parallel `web_search` call.
-pub const MAX_SEARCH_QUERIES: usize = 6;
+pub const MAX_SEARCH_QUERIES: usize = 8;
 /// Maximum query length in bytes.
 pub const MAX_QUERY_BYTES: usize = 512;
 /// Maximum query characters.
 pub const MAX_QUERY_CHARS: usize = 400;
 /// Concurrency ceiling for `web_batch_fetch`.
-pub const BATCH_CONCURRENCY: usize = 4;
+pub const BATCH_CONCURRENCY: usize = 8;
 /// Per-domain concurrency ceiling for `web_batch_fetch`.
 pub const PER_DOMAIN_CONCURRENCY: usize = 2;
 /// Default Top-K for `web_find`.
@@ -485,7 +485,7 @@ impl Tool for WebSearchTool {
     fn description(&self) -> &str {
         "Search the web and return the top results (title, url, snippet). Uses cached, \
          free-first multi-provider fallback (SearXNG/DuckDuckGo/Wikipedia) with optional \
-         paid-provider keys and RRF merging. Pass `queries: [...]` (up to 6) to run several \
+         paid-provider keys and RRF merging. Pass `queries: [...]` (up to 8) to run several \
          search angles concurrently instead of issuing slow sequential single-query calls, \
          and use `web_batch_fetch` to fetch multiple pages in parallel."
     }
@@ -498,7 +498,7 @@ impl Tool for WebSearchTool {
                 "queries": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Multiple search queries to run in parallel (max 6); results are merged and deduplicated by URL. Prefer this over sequential single-query calls for multi-angle research.",
+                    "description": "Multiple search queries to run in parallel (max 8); results are merged and deduplicated by URL. Prefer this over sequential single-query calls for multi-angle research.",
                     "maxItems": MAX_SEARCH_QUERIES
                 },
                 "max_results": {
@@ -705,7 +705,7 @@ impl Tool for WebBatchFetchTool {
     }
 
     fn description(&self) -> &str {
-        "Fetch up to 8 http(s) URLs concurrently (4 at a time, with per-domain \
+        "Fetch up to 8 http(s) URLs concurrently (8 at a time, with per-domain \
          throttling). Each document is returned inside an <external_web_document \
          untrusted=\"true\"> boundary; failures are reported per URL."
     }

@@ -92,6 +92,20 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
     true
 }
 
+/// Matches the RFC 2544 benchmarking range `198.18.0.0/15`, which macOS/Windows
+/// TUN/Fake-IP proxies (Clash/Surge/Mihomo) use to map public domains.
+pub fn is_proxy_fake_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+/// Whether a DNS answer for a non-literal hostname is acceptable as a connect
+/// target: public unicast, or a Fake-IP proxy address. Literal IP hosts are
+/// still gated by [`is_public_ip`] alone in [`validate_url`].
+fn is_acceptable_resolved_ip(ip: IpAddr) -> bool {
+    is_public_ip(ip) || matches!(ip, IpAddr::V4(v4) if is_proxy_fake_ipv4(v4))
+}
+
 fn is_public_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_v4(v4);
@@ -173,13 +187,27 @@ pub struct ValidatedTarget {
 /// Checks that `addrs` is non-empty and contains only public unicast
 /// addresses. This is the single gate between "resolved" and "pinnable": a
 /// mixed public+private answer set is rejected wholesale (fail-closed).
+/// Used for literal IP hosts, where Fake-IP addresses are not allowed either.
 pub fn validate_pinned_addrs(addrs: &[SocketAddr]) -> Result<Vec<SocketAddr>> {
+    validate_pinned_addrs_with(addrs, is_public_ip)
+}
+
+/// Like [`validate_pinned_addrs`], but additionally accepts Fake-IP proxy
+/// addresses for hosts that were resolved via DNS (non-literal hostnames).
+fn validate_resolved_pinned_addrs(addrs: &[SocketAddr]) -> Result<Vec<SocketAddr>> {
+    validate_pinned_addrs_with(addrs, is_acceptable_resolved_ip)
+}
+
+fn validate_pinned_addrs_with(
+    addrs: &[SocketAddr],
+    accept: impl Fn(IpAddr) -> bool,
+) -> Result<Vec<SocketAddr>> {
     if addrs.is_empty() {
         return Err(ZfError::Tool(
             "WEB_BLOCKED_URL: hostname resolved to no addresses".into(),
         ));
     }
-    if let Some(bad) = addrs.iter().find(|addr| !is_public_ip(addr.ip())) {
+    if let Some(bad) = addrs.iter().find(|addr| !accept(addr.ip())) {
         return Err(ZfError::Tool(format!(
             "WEB_BLOCKED_URL: {} is a non-public address",
             bad.ip()
@@ -213,7 +241,7 @@ pub async fn resolve_validated_target(url: &reqwest::Url) -> Result<ValidatedTar
             )));
         }
     };
-    let addrs = validate_pinned_addrs(&resolved)?;
+    let addrs = validate_resolved_pinned_addrs(&resolved)?;
     Ok(ValidatedTarget {
         url: url.clone(),
         host,
@@ -269,7 +297,10 @@ impl Resolve for PublicOnlyResolver {
             if addrs.is_empty() {
                 return Err("hostname resolved to no addresses".into());
             }
-            if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+            if addrs
+                .iter()
+                .any(|addr| !is_acceptable_resolved_ip(addr.ip()))
+            {
                 return Err("hostname resolves to a non-public IP address".into());
             }
             let out: Vec<SocketAddr> = addrs;
@@ -1136,6 +1167,42 @@ mod tests {
         for allowed in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
             assert!(is_public_ip(ip(allowed)), "{allowed} should be allowed");
         }
+    }
+
+    #[test]
+    fn accepts_fake_ip_for_resolved_hostname_but_rejects_literal() {
+        // Literal `198.18.x.x` URLs stay blocked.
+        for literal in ["http://198.18.0.1/", "http://198.19.255.254/"] {
+            let err = validate_url(literal).unwrap_err();
+            assert!(
+                err.to_string().contains("WEB_BLOCKED_URL"),
+                "{literal}: {err}"
+            );
+        }
+        assert!(!is_public_ip(ip("198.18.0.125")));
+        assert!(is_proxy_fake_ipv4("198.18.0.125".parse().unwrap()));
+        assert!(is_proxy_fake_ipv4("198.19.1.2".parse().unwrap()));
+        assert!(!is_proxy_fake_ipv4("198.20.0.1".parse().unwrap()));
+        // A DNS answer of `198.18.0.125` for a public hostname is accepted...
+        let fake = [SocketAddr::new(ip("198.18.0.125"), 443)];
+        assert_eq!(
+            validate_resolved_pinned_addrs(&fake).unwrap(),
+            fake.to_vec()
+        );
+        // ...while real private/loopback/metadata DNS answers remain blocked.
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "100.64.0.1",
+        ] {
+            let addrs = [SocketAddr::new(ip(bad), 443)];
+            let err = validate_resolved_pinned_addrs(&addrs).unwrap_err();
+            assert!(err.to_string().contains("WEB_BLOCKED_URL"), "{bad}: {err}");
+        }
+        // Fake-IP is still rejected when passed to the literal-only gate.
+        assert!(validate_pinned_addrs(&fake).is_err());
     }
 
     #[test]

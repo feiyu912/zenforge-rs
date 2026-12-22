@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-transform-types --test src/api.test.ts"
+    "test": "node --experimental-transform-types --test src/api.test.ts src/mcpPresets.test.ts"
   },
   "dependencies": {
     "react": "^19.0.0",

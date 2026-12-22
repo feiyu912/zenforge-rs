@@ -653,6 +653,20 @@ export interface McpPreset {
   category: string;
   description: string;
   featured: boolean;
+  /** Environment variables the server needs at launch (e.g. API keys). */
+  env_vars?: string[];
+  /** Official repository or documentation URL. */
+  homepage?: string;
+}
+
+/** Env-var names a preset requires, including legacy string form; empty means zero-config. */
+export function presetEnvRequirements(preset: Pick<McpPreset, 'env_vars'>): string[] {
+  return (preset.env_vars ?? []).map((name) => name.trim()).filter(Boolean);
+}
+
+/** True when the preset can be installed with one click (no API key prompt). */
+export function isZeroConfigPreset(preset: Pick<McpPreset, 'env_vars'>): boolean {
+  return presetEnvRequirements(preset).length === 0;
 }
 
 export interface ImportMcpResponse {

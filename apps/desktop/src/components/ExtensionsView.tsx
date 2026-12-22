@@ -1,20 +1,34 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   api,
+  isZeroConfigPreset,
+  presetEnvRequirements,
   type McpPreset,
   type McpServerInfo,
   type SkillCatalogItem,
   type SkillInfo,
 } from '../api';
+import {
+  FEATURED_CATEGORY,
+  filterPresets,
+  homepageHost,
+  presetCategories,
+  sortRecommendedPresets,
+} from '../mcpPresets';
 import { McpRegistryPanel } from './McpRegistryPanel';
 
 type SubTab = 'discover' | 'skills' | 'mcp';
+
+const MONO_FONT = '"SF Mono", ui-monospace, monospace';
 
 const CATEGORY_ICONS: Record<string, string> = {
   coding: '⌘',
   research: '◎',
   productivity: '✓',
   data: '▤',
+  'data & cloud': '▤',
+  'docs & search': '◍',
+  browser: '◍',
   web: '◍',
   automation: '⚙',
   official: '✦',
@@ -29,6 +43,345 @@ const CATEGORY_ICONS: Record<string, string> = {
 
 function iconFor(category: string): string {
   return CATEGORY_ICONS[category.toLowerCase()] ?? '✦';
+}
+
+function PresetCard({
+  preset,
+  installed,
+  installing,
+  expanded,
+  envDrafts,
+  onEnvChange,
+  onToggle,
+  onInstall,
+}: {
+  preset: McpPreset;
+  installed: boolean;
+  installing: boolean;
+  expanded: boolean;
+  envDrafts: Record<string, string>;
+  onEnvChange: (name: string, value: string) => void;
+  onToggle: () => void;
+  onInstall: () => void;
+}) {
+  const envVars = presetEnvRequirements(preset);
+  const needsKey = envVars.length > 0;
+  const missingEnv = envVars.some(
+    (name) => !(envDrafts[`${preset.name}:${name}`] ?? '').trim()
+  );
+  const host = homepageHost(preset.homepage);
+  return (
+    <div
+      className="zf-ext-card"
+      style={
+        expanded
+          ? { borderColor: 'var(--accent)', background: 'var(--surface-hover)' }
+          : undefined
+      }
+    >
+      <div className="zf-ext-name">
+        <span
+          style={{
+            width: 26,
+            height: 26,
+            flex: '0 0 26px',
+            borderRadius: 8,
+            display: 'grid',
+            placeItems: 'center',
+            background: 'var(--accent-soft)',
+            color: 'var(--accent)',
+            fontSize: 13,
+          }}
+        >
+          {iconFor(preset.category)}
+        </span>
+        <span>{preset.name}</span>
+        <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
+          {preset.category}
+        </span>
+      </div>
+      <div className="zf-ext-desc">{preset.description}</div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          flexWrap: 'wrap',
+        }}
+      >
+        {preset.featured && (
+          <span
+            className="zf-ext-tag"
+            style={{
+              color: 'var(--accent)',
+              background: 'var(--accent-soft)',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            ★ Featured
+          </span>
+        )}
+        {needsKey ? (
+          <span
+            className="zf-ext-tag"
+            style={{ whiteSpace: 'nowrap', color: 'var(--text-primary)' }}
+          >
+            Needs API Key
+          </span>
+        ) : (
+          <span
+            className="zf-ext-tag"
+            style={{
+              whiteSpace: 'nowrap',
+              color: 'var(--diff-add-text)',
+              background: 'var(--diff-add-bg)',
+            }}
+          >
+            Zero-config
+          </span>
+        )}
+        {host && (
+          <a
+            href={preset.homepage}
+            target="_blank"
+            rel="noreferrer noopener"
+            style={{
+              marginLeft: 'auto',
+              fontSize: 11.5,
+              color: 'var(--accent)',
+              textDecoration: 'none',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {host} ↗
+          </a>
+        )}
+      </div>
+      <div
+        style={{
+          fontSize: 11,
+          color: 'var(--text-muted)',
+          fontFamily: MONO_FONT,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {[preset.command, ...(preset.args ?? [])].join(' ')}
+      </div>
+      {expanded && needsKey && (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 10,
+            borderRadius: 8,
+            background: 'var(--surface-active)',
+            border: '1px solid var(--border-color)',
+          }}
+        >
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+            Enter your {envVars.length > 1 ? 'keys' : 'key'} to run this server.
+            Stored locally on this device.
+          </div>
+          {envVars.map((name) => (
+            <div
+              key={name}
+              style={{ display: 'flex', flexDirection: 'column', gap: 3 }}
+            >
+              <label
+                style={{
+                  fontSize: 11,
+                  fontWeight: 500,
+                  color: 'var(--text-secondary)',
+                  fontFamily: MONO_FONT,
+                }}
+              >
+                {name}{' '}
+                <span style={{ color: 'var(--text-muted)' }}>(required)</span>
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                autoFocus
+                value={envDrafts[`${preset.name}:${name}`] ?? ''}
+                onChange={(e) => onEnvChange(name, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !installing && !missingEnv) {
+                    e.preventDefault();
+                    onInstall();
+                  }
+                  if (e.key === 'Escape' && !installing) {
+                    e.preventDefault();
+                    onToggle();
+                  }
+                }}
+                placeholder={`Paste ${name}`}
+                style={{
+                  padding: '6px 9px',
+                  borderRadius: 7,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--surface-bg)',
+                  color: 'var(--text-primary)',
+                  fontFamily: MONO_FONT,
+                  fontSize: 12,
+                  outline: 'none',
+                }}
+              />
+            </div>
+          ))}
+          <div className="zf-ext-actions" style={{ paddingTop: 2 }}>
+            <button
+              className="zf-btn primary"
+              disabled={installing || missingEnv}
+              onClick={onInstall}
+            >
+              {installing ? 'Installing…' : 'Save & Install'}
+            </button>
+            <button
+              className="zf-btn"
+              disabled={installing}
+              onClick={onToggle}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="zf-ext-actions" style={{ alignItems: 'center' }}>
+        {installed ? (
+          <span
+            className="zf-ext-tag"
+            style={{
+              color: 'var(--accent)',
+              background: 'var(--accent-soft)',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            ✓ Installed
+          </span>
+        ) : needsKey && expanded ? (
+          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            Fill in {envVars.join(', ')} above to install.
+          </span>
+        ) : (
+          <button
+            className="zf-btn primary"
+            disabled={installing}
+            onClick={onToggle}
+          >
+            {installing ? 'Installing…' : needsKey ? 'Set API Key…' : '+ Install'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RecommendedMcpSection({
+  presets,
+  categories,
+  activeCategory,
+  onCategoryChange,
+  installedNames,
+  busy,
+  expandedPreset,
+  envDrafts,
+  onEnvChange,
+  onToggle,
+  onInstall,
+  filterNote,
+}: {
+  presets: McpPreset[];
+  categories: string[];
+  activeCategory: string;
+  onCategoryChange: (cat: string) => void;
+  installedNames: Set<string>;
+  busy: string | null;
+  expandedPreset: string | null;
+  envDrafts: Record<string, string>;
+  onEnvChange: (presetName: string, name: string, value: string) => void;
+  onToggle: (preset: McpPreset) => void;
+  onInstall: (preset: McpPreset) => void;
+  filterNote: string;
+}) {
+  return (
+    <>
+      {filterNote && (
+        <div
+          style={{
+            fontSize: 11.5,
+            color: 'var(--text-muted)',
+            marginBottom: 10,
+          }}
+        >
+          {filterNote}
+        </div>
+      )}
+      <div
+        style={{
+          display: 'flex',
+          gap: 6,
+          flexWrap: 'wrap',
+          marginBottom: 12,
+        }}
+      >
+        {categories.map((cat) => (
+          <button
+            key={cat}
+            onClick={() => onCategoryChange(cat)}
+            className="zf-ext-tag"
+            style={{
+              cursor: 'pointer',
+              border:
+                activeCategory === cat
+                  ? '1px solid var(--accent)'
+                  : '1px solid transparent',
+              background:
+                activeCategory === cat
+                  ? 'var(--accent-soft)'
+                  : 'var(--surface-active)',
+              color:
+                activeCategory === cat
+                  ? 'var(--accent)'
+                  : 'var(--text-secondary)',
+              padding: '4px 11px',
+            }}
+          >
+            {cat === FEATURED_CATEGORY ? `★ ${cat}` : cat}
+          </button>
+        ))}
+      </div>
+      <div className="zf-grid-2">
+        {presets.map((preset) => {
+          const installed = installedNames.has(preset.name.toLowerCase());
+          const isBusy = busy === `mcp:${preset.name}`;
+          return (
+            <PresetCard
+              key={preset.name}
+              preset={preset}
+              installed={installed}
+              installing={isBusy}
+              expanded={expandedPreset === preset.name}
+              envDrafts={envDrafts}
+              onEnvChange={(name, value) =>
+                onEnvChange(preset.name, name, value)
+              }
+              onToggle={() => onToggle(preset)}
+              onInstall={() => onInstall(preset)}
+            />
+          );
+        })}
+        {presets.length === 0 && (
+          <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
+            No connectors match this filter.
+          </p>
+        )}
+      </div>
+    </>
+  );
 }
 
 export function ExtensionsView() {
@@ -52,8 +405,13 @@ export function ExtensionsView() {
   const [customMcpArgs, setCustomMcpArgs] = useState('');
   const [showMcpForm, setShowMcpForm] = useState(false);
 
-  const load = async () => {
-    setLoading(true);
+  const [presetCategory, setPresetCategory] = useState('All');
+  const [expandedPreset, setExpandedPreset] = useState<string | null>(null);
+  const [presetEnvDrafts, setPresetEnvDrafts] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const [skillRes, mcpRes] = await Promise.all([
@@ -67,7 +425,7 @@ export function ExtensionsView() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -88,14 +446,30 @@ export function ExtensionsView() {
   const categories = useMemo(() => {
     const set = new Set<string>(['All']);
     for (const item of catalog) set.add(item.category);
-    for (const item of presets) set.add(item.category);
     return Array.from(set).sort((a, b) =>
       a === 'All' ? -1 : b === 'All' ? 1 : a.localeCompare(b)
     );
-  }, [catalog, presets]);
+  }, [catalog]);
 
   const q = query.trim().toLowerCase();
   const activeCategory = category || 'All';
+
+  const presetCats = useMemo(() => presetCategories(presets), [presets]);
+
+  const activePresetCategory =
+    presetCategory !== 'All' && !presetCats.includes(presetCategory)
+      ? 'All'
+      : presetCategory;
+
+  const recommendedPresets = useMemo(
+    () => sortRecommendedPresets(presets),
+    [presets]
+  );
+
+  const filteredPresets = useMemo(
+    () => filterPresets(recommendedPresets, activePresetCategory, query),
+    [recommendedPresets, activePresetCategory, query]
+  );
 
   const filteredCatalog = useMemo(
     () =>
@@ -110,21 +484,6 @@ export function ExtensionsView() {
         return matchesCategory && matchesQuery;
       }),
     [catalog, activeCategory, q]
-  );
-
-  const filteredPresets = useMemo(
-    () =>
-      presets.filter((item) => {
-        const matchesCategory =
-          activeCategory === 'All' || item.category === activeCategory;
-        const matchesQuery =
-          !q ||
-          [item.name, item.description, item.category, item.command, ...item.args].some(
-            (v) => v.toLowerCase().includes(q)
-          );
-        return matchesCategory && matchesQuery;
-      }),
-    [presets, activeCategory, q]
   );
 
   const filteredSkills = useMemo(
@@ -190,18 +549,42 @@ export function ExtensionsView() {
   const installPreset = async (preset: McpPreset) => {
     setBusy(`mcp:${preset.name}`);
     setError(null);
+    const env: Record<string, string> = {};
+    for (const name of presetEnvRequirements(preset)) {
+      const value = (presetEnvDrafts[`${preset.name}:${name}`] ?? '').trim();
+      if (value) env[name] = value;
+    }
+    setNotice(null);
     try {
       await api.addMcpServer({
         name: preset.name,
         command: preset.command,
-        args: preset.args,
+        args: preset.args ?? [],
+        ...(Object.keys(env).length > 0 ? { env } : {}),
       });
-      await load();
+      setExpandedPreset((cur) => (cur === preset.name ? null : cur));
+      setPresetEnvDrafts((prev) => {
+        const next = { ...prev };
+        for (const key of Object.keys(next)) {
+          if (key.startsWith(`${preset.name}:`)) delete next[key];
+        }
+        return next;
+      });
+      setNotice(`Installed ${preset.name}`);
+      await load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
     }
+  };
+
+  const clickPreset = (preset: McpPreset) => {
+    if (isZeroConfigPreset(preset)) {
+      void installPreset(preset);
+      return;
+    }
+    setExpandedPreset((cur) => (cur === preset.name ? null : preset.name));
   };
 
   const createCustomSkill = async () => {
@@ -258,8 +641,8 @@ export function ExtensionsView() {
       <div className="zf-page-inner">
         <h1 className="zf-page-title">Extensions Discover Hub</h1>
         <p className="zf-page-sub">
-          One-click curated skills and official MCP connectors to expand your
-          agent&apos;s capabilities.
+          One-click curated skills, recommended MCP servers, and live search
+          across the official MCP Registry.
         </p>
 
         <div
@@ -355,6 +738,40 @@ export function ExtensionsView() {
             }}
           >
             {error}
+          </div>
+        )}
+
+        {notice && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '8px 12px',
+              borderRadius: 10,
+              marginBottom: 14,
+              border: '1px solid var(--accent)',
+              background: 'var(--accent-soft)',
+              color: 'var(--accent)',
+              fontSize: 12,
+            }}
+          >
+            <span style={{ flex: 1 }}>✓ {notice}</span>
+            <button
+              onClick={() => setNotice(null)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'inherit',
+                cursor: 'pointer',
+                fontSize: 14,
+                lineHeight: 1,
+                padding: 0,
+              }}
+              aria-label="Dismiss"
+            >
+              ×
+            </button>
           </div>
         )}
 
@@ -504,13 +921,153 @@ export function ExtensionsView() {
             <div
               style={{
                 display: 'flex',
+                alignItems: 'baseline',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                marginBottom: 6,
+              }}
+            >
+              <h2 style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>
+                Recommended MCP Servers{' '}
+                <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
+                  ({filteredPresets.length}/{recommendedPresets.length})
+                </span>
+              </h2>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                For live community servers, open the MCP Connectors tab.
+              </span>
+            </div>
+
+            <RecommendedMcpSection
+              presets={filteredPresets}
+              categories={presetCats}
+              activeCategory={activePresetCategory}
+              onCategoryChange={setPresetCategory}
+              installedNames={installedServerNames}
+              busy={busy}
+              expandedPreset={expandedPreset}
+              envDrafts={presetEnvDrafts}
+              onEnvChange={(presetName, name, value) =>
+                setPresetEnvDrafts((prev) => ({
+                  ...prev,
+                  [`${presetName}:${name}`]: value,
+                }))
+              }
+              onToggle={clickPreset}
+              onInstall={(preset) => void installPreset(preset)}
+              filterNote={
+                q
+                  ? `Filtered by “${query.trim()}” — clear the search box to see all ${recommendedPresets.length} presets.`
+                  : ''
+              }
+            />
+          </>
+        ) : tab === 'skills' ? (
+          <>
+            <div className="zf-grid-2">
+              {filteredSkills.map((skill) => (
+                <div className="zf-ext-card" key={skill.path || skill.name}>
+                  <div className="zf-ext-name">
+                    <span>{skill.name}</span>
+                    <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
+                      {skill.source}
+                    </span>
+                  </div>
+                  <div className="zf-ext-desc">{skill.description}</div>
+                  <div className="zf-ext-actions">
+                    <span
+                      className="zf-ext-tag"
+                      style={{
+                        color: 'var(--accent)',
+                        background: 'var(--accent-soft)',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      ✓ Installed
+                    </span>
+                    <button
+                      className="zf-btn"
+                      disabled={busy === `skill-remove:${skill.name}`}
+                      onClick={() => removeSkill(skill.name)}
+                    >
+                      {busy === `skill-remove:${skill.name}` ? 'Working…' : 'Remove'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+              {filteredSkills.length === 0 && (
+                <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
+                  No installed skills yet. Browse the Discover tab to add one.
+                </p>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div style={{ marginBottom: 24 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                  marginBottom: 8,
+                }}
+              >
+                <h2 style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>
+                  Recommended MCP Servers{' '}
+                  <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
+                    ({filteredPresets.length}/{recommendedPresets.length})
+                  </span>
+                </h2>
+                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  Curated presets — one click for zero-config, inline key entry for the rest.
+                </span>
+              </div>
+              <RecommendedMcpSection
+                presets={filteredPresets}
+                categories={presetCats}
+                activeCategory={activePresetCategory}
+                onCategoryChange={setPresetCategory}
+                installedNames={installedServerNames}
+                busy={busy}
+                expandedPreset={expandedPreset}
+                envDrafts={presetEnvDrafts}
+                onEnvChange={(presetName, name, value) =>
+                  setPresetEnvDrafts((prev) => ({
+                    ...prev,
+                    [`${presetName}:${name}`]: value,
+                  }))
+                }
+                onToggle={clickPreset}
+                onInstall={(preset) => void installPreset(preset)}
+                filterNote={
+                  q
+                    ? `Filtered by “${query.trim()}” — clear the search box to see all ${recommendedPresets.length} presets.`
+                    : ''
+                }
+              />
+            </div>
+
+            <McpRegistryPanel
+              onImported={() => load(true)}
+              installedNames={installedServerNames}
+            />
+
+            <div
+              style={{
+                display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
                 marginBottom: 10,
               }}
             >
               <h2 style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>
-                Official MCP Connectors
+                Installed MCP Connectors ({servers.length})
               </h2>
               <button
                 className="zf-btn"
@@ -572,148 +1129,34 @@ export function ExtensionsView() {
             )}
 
             <div className="zf-grid-2">
-              {filteredPresets.map((preset) => {
-                const installed = installedServerNames.has(preset.name.toLowerCase());
-                const isBusy = busy === `mcp:${preset.name}`;
-                return (
-                  <div className="zf-ext-card" key={preset.name}>
-                    <div className="zf-ext-name">
-                      <span
-                        style={{
-                          width: 26,
-                          height: 26,
-                          flex: '0 0 26px',
-                          borderRadius: 8,
-                          display: 'grid',
-                          placeItems: 'center',
-                          background: 'var(--accent-soft)',
-                          color: 'var(--accent)',
-                          fontSize: 13,
-                        }}
-                      >
-                        {iconFor(preset.category)}
-                      </span>
-                      <span>{preset.name}</span>
-                      <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
-                        {preset.category}
-                      </span>
-                    </div>
-                    <div className="zf-ext-desc">{preset.description}</div>
-                    <div
-                      style={{
-                        fontSize: 11,
-                        color: 'var(--text-muted)',
-                        fontFamily: '"SF Mono", ui-monospace, monospace',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {[preset.command, ...preset.args].join(' ')}
-                    </div>
-                    <div className="zf-ext-actions">
-                      {installed ? (
-                        <span
-                          className="zf-ext-tag"
-                          style={{
-                            color: 'var(--accent)',
-                            background: 'var(--accent-soft)',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          ✓ Installed
-                        </span>
-                      ) : (
-                        <button
-                          className="zf-btn primary"
-                          disabled={isBusy}
-                          onClick={() => installPreset(preset)}
-                        >
-                          {isBusy ? 'Installing…' : '+ Install'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-              {filteredPresets.length === 0 && (
-                <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
-                  No connectors match this filter.
-                </p>
-              )}
-            </div>
-          </>
-        ) : tab === 'skills' ? (
-          <>
-            <div className="zf-grid-2">
-              {filteredSkills.map((skill) => (
-                <div className="zf-ext-card" key={skill.path || skill.name}>
+              {filteredServers.map((server) => (
+                <div className="zf-ext-card" key={server.id}>
                   <div className="zf-ext-name">
-                    <span>{skill.name}</span>
+                    <span>{server.name}</span>
                     <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
-                      {skill.source}
+                      {server.enabled ? 'Enabled' : 'Disabled'}
                     </span>
                   </div>
-                  <div className="zf-ext-desc">{skill.description}</div>
-                  <div className="zf-ext-actions">
-                    <span
-                      className="zf-ext-tag"
-                      style={{
-                        color: 'var(--accent)',
-                        background: 'var(--accent-soft)',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      ✓ Installed
-                    </span>
-                    <button
-                      className="zf-btn"
-                      disabled={busy === `skill-remove:${skill.name}`}
-                      onClick={() => removeSkill(skill.name)}
-                    >
-                      {busy === `skill-remove:${skill.name}` ? 'Working…' : 'Remove'}
-                    </button>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--text-muted)',
+                      fontFamily: MONO_FONT,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {[server.command, ...server.args].join(' ')}
                   </div>
                 </div>
               ))}
-              {filteredSkills.length === 0 && (
+              {filteredServers.length === 0 && (
                 <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
-                  No installed skills yet. Browse the Discover tab to add one.
+                  No MCP connectors installed yet. Install a recommended server
+                  or search the registry above.
                 </p>
               )}
-            </div>
-          </>
-        ) : (
-          <>
-            <McpRegistryPanel onImported={load} installedNames={installedServerNames} />
-            <div className="zf-grid-2">
-            {filteredServers.map((server) => (
-              <div className="zf-ext-card" key={server.id}>
-                <div className="zf-ext-name">
-                  <span>{server.name}</span>
-                  <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
-                    {server.enabled ? 'Enabled' : 'Disabled'}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    color: 'var(--text-muted)',
-                    fontFamily: '"SF Mono", ui-monospace, monospace',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {[server.command, ...server.args].join(' ')}
-                </div>
-              </div>
-            ))}
-            {filteredServers.length === 0 && (
-              <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
-                No MCP connectors installed yet.
-              </p>
-            )}
             </div>
           </>
         )}

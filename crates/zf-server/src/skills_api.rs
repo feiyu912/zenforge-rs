@@ -143,6 +143,158 @@ pub fn catalog() -> Vec<SkillCatalogItem> {
             content: "Distill the meeting input into a short structured summary: context, key decisions, open questions, and action items with an explicit owner and due date when stated. Remove filler and repetition. Do not fabricate decisions or owners that were not mentioned; mark ambiguous items clearly.",
             featured: false,
         },
+        SkillCatalogItem {
+            id: "systematic-debugging",
+            name: "Systematic Debugging",
+            category: "Coding",
+            description: "Phase-gated debugging: reproduce, isolate, hypothesize, verify root cause before fixing.",
+            content: "Debug in strict phases; do not patch until the root cause is proven. 1) Reproduce the failure deterministically and record the exact command, input, and observed vs expected output. 2) Isolate by shrinking the input, disabling layers, and bisecting commits or code paths to the smallest trigger. 3) Form one falsifiable hypothesis and design the cheapest probe that can disprove it; run it and record the result. 4) Verify the root cause explains every symptom and why the bug is deterministic. 5) Write a failing regression test, apply the smallest fix at the root cause, and confirm the test flips red-to-green. 6) Audit sibling paths for the same defect and note any follow-up.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "test-driven-development",
+            name: "Test-Driven Development",
+            category: "Coding",
+            description: "Red-green-refactor loop that encodes each behavior in a focused failing test first.",
+            content: "Drive every behavior through red-green-refactor. 1) Write exactly one focused test for the next slice of behavior and run it; confirm it fails for the right reason (assertion failure, not compile or setup error). 2) Write the minimal implementation to pass, even if naive. 3) Run the full suite; if anything else breaks, revert the last change instead of stacking new edits. 4) Refactor under green, changing structure without behavior, and rerun. 5) Add edge-case tests (empty, boundary, error, concurrent) once the happy path is green. 6) Keep tests deterministic: no real network, sleeps, or wall-clock time; inject fakes and assert behavior rather than private internals.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "refactoring-surgeon",
+            name: "Safe Refactoring",
+            category: "Coding",
+            description: "Makes structural changes under a passing test suite with tiny, reversible steps.",
+            content: "Refactor as a sequence of tiny, behavior-preserving steps with a green test suite as the safety net. 1) Identify the smell precisely (long function, deep nesting, duplication, wrong boundary, primitive obsession, hidden temporal coupling) and name the target design. 2) Add or verify tests around the current behavior first; if there are none, write characterization tests that lock in existing output before touching code. 3) Apply one mechanical transformation at a time (extract function, rename, inline, move, collapse conditional, parametrize), rerunning tests after each. 4) Keep public APIs stable unless the task calls for a break; if you must break, update callers in the same change. 5) Use compiler- and type-driven searching (find all references) to prove no call site was missed. 6) Stop and report if tests go red or a behavior change appears that the task did not request.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "rust-systems-craft",
+            name: "Rust Systems Craft",
+            category: "Coding",
+            description: "Idiomatic Rust ownership, error, and concurrency review for production systems code.",
+            content: "Craft production Rust with a bias toward correctness and zero-cost abstractions. 1) Model state with enums and make invalid states unrepresentable via newtypes and private invariants. 2) Prefer owned types in struct fields and borrow only at call boundaries; flag unnecessary clones and `Arc<Mutex<_>>` defaults. 3) Use `thiserror` for library error enums and `anyhow` only at binary boundaries; never `unwrap()`/`expect()` on user input, I/O, or spawn paths. 4) Bound concurrency: prefer structured tasks over detached `spawn`, and be explicit about `Send + Sync` and lock ordering to avoid deadlocks. 5) Avoid blocking calls inside async (`std::fs`, `Mutex`) and watch for holding a lock across `.await`. 6) Match the crate's lint and edition conventions, and suggest `#[must_use]`, `const`, and iterator-based code where it clarifies intent.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "api-contract-design",
+            name: "API Contract Design",
+            category: "Coding",
+            description: "Designs explicit HTTP/RPC contracts with schemas, errors, versioning, and idempotency.",
+            content: "Design the interface as an explicit, versioned contract. 1) Start from use cases and resources, not tables; name endpoints consistently and use standard methods and status codes. 2) Define request and response schemas with types, required vs optional fields, formats, and validation limits for every operation. 3) Specify the error envelope (machine code, human message, field-level details) and which status codes each failure maps to. 4) Define pagination, filtering, sorting, and idempotency keys so retries are safe. 5) Call out backward-compatibility and versioning rules: additive changes only, deprecation headers, and how breaking changes are gated. 6) Ship a compact OpenAPI or schema sketch plus a few concrete request/response examples and a short list of alternatives considered.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "performance-profiler",
+            name: "Performance Profiling",
+            category: "Coding",
+            description: "Measures before optimizing: finds the real hot path, quantifies cost, and verifies gains.",
+            content: "Optimize only what is measured. 1) Define the target metric (p50/p99 latency, throughput, memory, or CPU) and capture a baseline with a repeatable benchmark. 2) Profile instead of guessing: sample CPU and heap, inspect flame graphs or traces, and name the actual hot path. 3) Quantify each candidate issue (algorithmic complexity, allocation churn, lock contention, redundant I/O or serialization, N+1 queries) before changing code. 4) Choose the change with the best impact-to-risk ratio and state expected complexity or cost before and after. 5) Implement, rerun the same benchmark, and report the measured delta with variance. 6) Guard the win with a regression benchmark or test, and explicitly list micro-optimizations you rejected as off the hot path.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "frontend-design-craft",
+            name: "Frontend Design Craft",
+            category: "Design",
+            description: "Shapes polished, intentional UI with clear hierarchy, tokens, and real states.",
+            content: "Design the UI with an explicit visual direction rather than template defaults. 1) State the aesthetic intent and target feel in one sentence, then choose a restrained palette, type scale, spacing rhythm, and radius/shadow system; express them as tokens. 2) Establish clear hierarchy: one focal point per view, consistent alignment and spacing, and intentional density. 3) Design every state, not just the happy path: loading skeletons, empty, error, partial, and success states with real copy. 4) Ensure responsive behavior down to narrow widths and handle long text, overflow, and focus order. 5) Avoid design debt: no magic pixel values, one-off colors, or inline styles where tokens exist. 6) Review the result at the end from the user's eye level and fix the weakest spacing, contrast, or motion detail.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "ui-accessibility-audit",
+            name: "Accessibility Audit",
+            category: "Design",
+            description: "Audits UI against WCAG: semantics, keyboard flow, focus, contrast, and ARIA.",
+            content: "Audit the interface against WCAG 2.1 AA. 1) Check semantics first: headings form a logical outline, landmarks and lists are used correctly, and every control has an accessible name. 2) Walk the entire keyboard flow: every interactive element is reachable and operable, focus order matches visual order, and focus is visible and trapped appropriately in modals. 3) Verify images, icons, and form fields have labels or alt text, and errors are announced and linked to inputs. 4) Test color contrast for text and UI components, and confirm state is never conveyed by color alone. 5) Use ARIA only to fill gaps, not to patch bad markup; flag redundant or invalid roles. 6) Report each issue with element, WCAG criterion, severity, and the concrete fix, and prioritize blockers that prevent keyboard or screen-reader use.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "web-performance-cwv",
+            name: "Core Web Vitals Optimization",
+            category: "Design",
+            description: "Improves LCP, INP, and CLS by targeting the real bottleneck with field-like measurements.",
+            content: "Optimize Core Web Vitals with measurement first. 1) Capture a baseline for LCP, INP, and CLS on a representative page and device, noting throttling and the worst interaction. 2) For LCP, identify the largest element and its critical path: server response, blocking CSS/JS, font loading, or unoptimized images. 3) For INP, find long tasks and slow event handlers; break up heavy work, defer non-critical work, and reduce hydration cost. 4) For CLS, reserve space for media and ads, set explicit dimensions, and avoid layout-shifting late injection. 5) Apply the highest-leverage fix, rerun the benchmark, and report the measured delta. 6) Guard against regressions with a performance budget or CI check, and list remaining tradeoffs.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "security-audit",
+            name: "Security & OWASP Audit",
+            category: "Security",
+            description: "Threat-models and audits code for OWASP Top 10 risks with reachable exploit paths.",
+            content: "Run a security audit anchored in the OWASP Top 10 and the app's actual attack surface. 1) Map trust boundaries: public endpoints, auth/session handling, file uploads, background jobs, and outbound requests. 2) Check for injection (SQL, command, template, header), unsafe deserialization, and path traversal in every sink that touches user input. 3) Verify access control and authentication at the server, not just the UI: IDOR, missing ownership checks, and privilege escalation. 4) Hunt for secrets in source/history, insecure defaults, CORS and CSRF gaps, SSRF, and weak crypto or randomness. 5) For each finding give location, a realistic exploit scenario, severity, reachability, and a concrete remediation. 6) Separate confirmed, reachable issues from theoretical ones, and end with a prioritized fix order.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "sql-query-optimizer",
+            name: "SQL Query Optimizer",
+            category: "Data",
+            description: "Reads query plans and indexes their way to faster, correct SQL without changing results.",
+            content: "Optimize slow queries by reading the plan, not by eye. 1) Understand the goal and current plan: capture EXPLAIN ANALYZE, note row estimates vs actuals, and identify scans, sorts, and joins that dominate. 2) Verify correctness first: grain, join keys, null handling, timezones, and fan-out; results must not change. 3) Target the bottleneck with the right tool: a matching composite or partial index, rewritten predicate to allow index use, pre-aggregation, EXISTS vs IN, or eliminating repeated work. 4) For ORM and N+1 cases, batch with a single join or `IN` query and fetch only needed columns. 5) Re-run EXPLAIN ANALYZE and report the measured latency/rows change. 6) Call out index write overhead, lock impact, and any query that should become a materialized view or scheduled job.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "data-analysis-report",
+            name: "Data Analysis & Reporting",
+            category: "Data",
+            description: "Turns raw data into a defensible analysis with clear metrics, caveats, and a recommendation.",
+            content: "Produce an analysis a decision-maker can act on. 1) Restate the business question and define the metric and time window precisely, including what is excluded. 2) Validate the data first: row counts, key uniqueness, missing values, date ranges, and surprising outliers; document cleaning steps. 3) Analyze along the grain that answers the question: segment, cohort, or funnel, and separate correlation from causation. 4) Show the key numbers with comparisons (prior period, baseline, or control) rather than raw counts alone. 5) State confounders, sampling bias, and small-sample caveats explicitly; distinguish what the data proves from what it suggests. 6) End with a concise recommendation and the next check that would confirm or refute it.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "deep-web-research",
+            name: "Deep Multi-Angle Research",
+            category: "Research",
+            description: "Fans out across sources and viewpoints, then synthesizes a sourced, conflict-aware brief.",
+            content: "Treat the topic as a multi-angle research brief. 1) Decompose into 4-6 sub-questions covering context, evidence, counterarguments, current state, and practical implications. 2) Gather from diverse primary and secondary sources; prefer official docs, papers, and first-party data over aggregators, and note publication dates. 3) For every material claim, record source, date, and confidence; actively look for evidence that contradicts the emerging view. 4) Synthesize rather than summarize: group findings by sub-question, separate established fact from interpretation, and call out conflicts. 5) Produce a cited brief (inline links or numbered sources), with a short list of takeaways and remaining unknowns. 6) Flag anything you could not verify rather than guessing.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "codebase-onboarding",
+            name: "Codebase Architecture Map",
+            category: "Research",
+            description: "Reads an unfamiliar repo and returns an architecture map of how the system actually works.",
+            content: "Onboard someone to an unfamiliar codebase by mapping how it actually runs. 1) Identify entry points (CLI, server, main, jobs) and trace the primary request or command path end to end. 2) Map module/crate/package boundaries and the dependency direction between them; note cycles or layering violations. 3) Locate core domain models, configuration, and persistence boundaries, and how data flows through them. 4) Find cross-cutting concerns: auth, logging, error types, feature flags, and test strategy. 5) Produce a concise architecture map (components, responsibilities, key files with paths) and the 3-5 files a newcomer should read first. 6) Include how to build, run, and test locally, plus the top things that are easy to get wrong.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "technical-spec-writer",
+            name: "Technical RFC & Spec Writer",
+            category: "Research",
+            description: "Writes decision-ready RFCs with problem framing, alternatives, risks, and rollout.",
+            content: "Write an RFC that gets a decision made. 1) Frame the problem and why now: user impact, constraints, and the success metric for solving it. 2) State goals and explicit non-goals, then the proposed design with enough detail to implement: components, data flow, interfaces, and failure modes. 3) Compare at least two real alternatives (including doing nothing) with honest tradeoffs. 4) Cover risks and mitigations: security, migration, backward compatibility, performance, and operational cost. 5) Define the rollout: phases, flags, observability, and rollback plan. 6) Close with open questions and the specific decision or feedback needed from reviewers, keeping the document scannable.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "skill-creator",
+            name: "Skill Creator",
+            category: "Automation",
+            description: "Creates focused, testable Agent Skills with clear triggers, procedures, and boundaries.",
+            content: "Author an Agent Skill that an agent can follow reliably. 1) Start from a name and one-line description that makes the trigger obvious, published as SKILL.md frontmatter (name, description). 2) Put the procedure in actionable, ordered steps: when to use it, the exact workflow, and what done looks like. 3) Make it decision-complete: include inputs, constraints, examples, and the failure modes it must avoid, using concrete commands or schemas over vague prose. 4) Keep it scoped to one recurring task; move shared material into references rather than bloating the main file. 5) Validate by walking a realistic scenario through the skill and checking every step is executable without hidden context. 6) Specify when not to use it, and keep the language concise and imperative.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "mcp-server-builder",
+            name: "MCP Server Builder",
+            category: "Automation",
+            description: "Designs and scaffolds MCP servers with typed tools, safe schemas, and clean transport.",
+            content: "Build an MCP server that agents can use safely and predictably. 1) Scope the tool surface from real agent tasks; expose a small set of intent-named tools rather than low-level API mirrors. 2) Define strict JSON schemas for each tool's input and output, with validated bounds and helpful descriptions, and reject unexpected fields. 3) Separate read-only from mutating/destructive tools, and require confirmation or explicit parameters for the latter. 4) Handle errors as structured results rather than crashes, and keep secrets out of logs and responses. 5) Implement transport (stdio or HTTP) with timeouts, cancellation, and graceful shutdown, and return large outputs in chunked or paginated form. 6) Ship a smoke test that launches the server, lists tools, and calls each one on a happy path and an edge case.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "ci-cd-debugger",
+            name: "CI/CD Pipeline Debugger",
+            category: "Automation",
+            description: "Diagnoses failing builds and deployments from logs, confirms the root cause, and verifies the fix.",
+            content: "Debug the pipeline like a production incident. 1) Locate the first true failure in the log, not the cascade of errors after it, and capture the exact step, command, and exit code. 2) Classify the cause: environment/dependency drift, caching or workspace state, flaky test or resource limit, permission/secret, or an actual code defect. 3) Reproduce the failing step locally with the same runtime, env, and flags; confirm whether it is deterministic. 4) Apply the smallest fix to the pipeline config or code, addressing the root cause rather than disabling checks. 5) Re-run the pipeline and verify the previously failing step and the full job pass. 6) Add a guard against recurrence (pinned version, cache key fix, retry policy, or a CI test) and note the change in the PR.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "incident-postmortem",
+            name: "Incident Postmortem",
+            category: "Automation",
+            description: "Writes a blameless postmortem with timeline, root cause, and owned follow-ups.",
+            content: "Write a blameless, evidence-based postmortem. 1) Summarize impact in numbers: duration, affected users or requests, data or revenue impact, and severity. 2) Build a tight timeline from alerts, logs, and deploys showing detection, escalation, mitigation, and resolution. 3) Identify the root cause and contributing factors (technical, process, monitoring gaps) without naming or blaming individuals. 4) Explain why existing safeguards did not catch or stop it earlier. 5) List concrete follow-ups with owners and due dates: detection, prevention, and mitigation improvements, prioritized by impact. 6) Note what went well and any open questions, and keep the document short enough to be read.",
+            featured: false,
+        },
     ]
 }
 
@@ -581,7 +733,7 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let catalog = value["catalog"].as_array().unwrap();
-        assert_eq!(catalog.len(), 12);
+        assert!(catalog.len() >= 28);
         assert!(catalog.iter().all(|item| item["name"].is_string()
             && item["category"].is_string()
             && item["description"].is_string()
@@ -609,5 +761,43 @@ mod tests {
         assert!(path.is_file(), "expected {}", path.display());
         let markdown = std::fs::read_to_string(&path).unwrap();
         assert!(markdown.contains(&installed_name), "{markdown}");
+    }
+
+    #[test]
+    fn curated_catalog_has_unique_non_empty_identifiers() {
+        let items = catalog();
+        assert!(
+            items.len() >= 28,
+            "expected at least 28 curated skills, got {}",
+            items.len()
+        );
+
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for item in &items {
+            assert!(!item.id.trim().is_empty(), "empty catalog id");
+            assert!(!item.name.trim().is_empty(), "empty catalog name");
+            assert!(
+                !item.category.trim().is_empty(),
+                "empty category for {}",
+                item.id
+            );
+            assert!(
+                !item.description.trim().is_empty(),
+                "empty description for {}",
+                item.id
+            );
+            assert!(
+                !item.content.trim().is_empty(),
+                "empty content for {}",
+                item.id
+            );
+            assert!(ids.insert(item.id), "duplicate catalog id `{}`", item.id);
+            assert!(
+                names.insert(item.name),
+                "duplicate catalog name `{}`",
+                item.name
+            );
+        }
     }
 }
