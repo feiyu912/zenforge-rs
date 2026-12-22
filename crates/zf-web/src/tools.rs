@@ -28,13 +28,18 @@ use crate::bm25::{Bm25Index, render_hits as render_passages};
 use crate::cache::WebCache;
 use crate::fetch::{FetchOptions, fetch_page, wrap_untrusted};
 use crate::provider::{
-    BingRssProvider, BraveProvider, DuckDuckGoProvider, ExaProvider, SearchHit, SearchProvider,
-    SearxngProvider, TavilyProvider, WikipediaProvider,
+    BingRssProvider, BraveProvider, DeepSeekSearchProvider, DuckDuckGoProvider, ExaProvider,
+    GoogleNewsRssProvider, SearchHit, SearchProvider, SearxngProvider, TavilyProvider,
+    WikipediaProvider,
 };
 use crate::router::{FallbackSearchRouter, normalize_url};
 
 /// File name of the persisted web configuration inside the data dir.
 pub const WEB_CONFIG_FILE: &str = "web-config.json";
+
+/// A fully instantiated search router that can be cloned cheaply into
+/// [`WebSettings`] for live reloading without rebuilding providers.
+pub type SharedSearchRouter = Arc<FallbackSearchRouter>;
 
 /// Error building a provider router or client.
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +61,8 @@ impl From<BuildError> for ZfError {
 }
 
 /// Partial update applied by `POST /config/web`. Omitted fields keep their
-/// current values; blank secrets keep the stored key.
+/// current values; blank secrets keep the stored key unless explicitly
+/// cleared by the server.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct WebConfigUpdate {
     #[serde(default)]
@@ -65,6 +71,8 @@ pub struct WebConfigUpdate {
     pub jina_fallback: Option<bool>,
     #[serde(default)]
     pub rrf_merge: Option<bool>,
+    #[serde(default)]
+    pub deepseek_api_key: Option<String>,
     #[serde(default)]
     pub exa_api_key: Option<String>,
     #[serde(default)]
@@ -119,6 +127,10 @@ impl WebConfig {
             searxng_url,
             jina_fallback: update.jina_fallback.unwrap_or(self.jina_fallback),
             rrf_merge: update.rrf_merge.unwrap_or(self.rrf_merge),
+            deepseek_api_key: keep_secret(
+                &self.deepseek_api_key,
+                update.deepseek_api_key.as_deref(),
+            ),
             exa_api_key: keep_secret(&self.exa_api_key, update.exa_api_key.as_deref()),
             tavily_api_key: keep_secret(&self.tavily_api_key, update.tavily_api_key.as_deref()),
             brave_api_key: keep_secret(&self.brave_api_key, update.brave_api_key.as_deref()),
@@ -161,6 +173,9 @@ pub struct WebConfig {
     /// Query providers concurrently and merge via RRF.
     #[serde(default)]
     pub rrf_merge: bool,
+    /// Official DeepSeek Search API key (`POST /v1/tools/search`).
+    #[serde(default)]
+    pub deepseek_api_key: String,
     #[serde(default)]
     pub exa_api_key: String,
     #[serde(default)]
@@ -179,34 +194,72 @@ impl WebConfig {
             searxng_url: self.searxng_url.clone(),
             jina_fallback: self.jina_fallback,
             rrf_merge: self.rrf_merge,
-            exa_api_key_set: !self.exa_api_key.is_empty(),
-            tavily_api_key_set: !self.tavily_api_key.is_empty(),
-            brave_api_key_set: !self.brave_api_key.is_empty(),
+            deepseek_api_key_set: !self.deepseek_api_key.trim().is_empty(),
+            exa_api_key_set: !self.exa_api_key.trim().is_empty(),
+            tavily_api_key_set: !self.tavily_api_key.trim().is_empty(),
+            brave_api_key_set: !self.brave_api_key.trim().is_empty(),
             firecrawl_url: self.firecrawl_url.clone(),
         }
     }
 
+    /// Stable names of the search providers that would be active for this
+    /// configuration, in priority order (no network or provider builds).
+    pub fn active_provider_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.searxng_url.trim().is_empty() {
+            names.push("searxng".to_string());
+        }
+        if !self.deepseek_api_key.trim().is_empty() {
+            names.push("deepseek".to_string());
+        }
+        if !self.exa_api_key.trim().is_empty() {
+            names.push("exa".to_string());
+        }
+        if !self.tavily_api_key.trim().is_empty() {
+            names.push("tavily".to_string());
+        }
+        if !self.brave_api_key.trim().is_empty() {
+            names.push("brave".to_string());
+        }
+        names.push("google_news_rss".to_string());
+        names.push("bing_rss".to_string());
+        names.push("duckduckgo".to_string());
+        names.push("wikipedia".to_string());
+        names
+    }
+
     /// Builds the router from the configured providers in priority order:
-    /// SearXNG (if configured) → Exa/Tavily/Brave (if API key configured) →
-    /// Bing RSS (free, global + China direct) → DuckDuckGo (free) → Wikipedia (free).
+    /// SearXNG (if configured) → DeepSeek (if key) → Exa/Tavily/Brave (if key)
+    /// → key-free fallbacks: Google News RSS → Bing RSS → DuckDuckGo →
+    /// Wikipedia.
     pub fn build_router(&self) -> std::result::Result<FallbackSearchRouter, BuildError> {
+        Ok(FallbackSearchRouter::new(self.build_providers()?).with_rrf_merge(self.rrf_merge))
+    }
+
+    fn build_providers(&self) -> std::result::Result<Vec<Arc<dyn SearchProvider>>, BuildError> {
         let mut providers: Vec<Arc<dyn SearchProvider>> = Vec::new();
         if !self.searxng_url.trim().is_empty() {
             providers.push(Arc::new(SearxngProvider::new(self.searxng_url.trim())?));
         }
-        if !self.exa_api_key.is_empty() {
-            providers.push(Arc::new(ExaProvider::new(self.exa_api_key.clone())?));
+        if !self.deepseek_api_key.trim().is_empty() {
+            providers.push(Arc::new(DeepSeekSearchProvider::new(
+                self.deepseek_api_key.trim(),
+            )?));
         }
-        if !self.tavily_api_key.is_empty() {
-            providers.push(Arc::new(TavilyProvider::new(self.tavily_api_key.clone())?));
+        if !self.exa_api_key.trim().is_empty() {
+            providers.push(Arc::new(ExaProvider::new(self.exa_api_key.trim())?));
         }
-        if !self.brave_api_key.is_empty() {
-            providers.push(Arc::new(BraveProvider::new(self.brave_api_key.clone())?));
+        if !self.tavily_api_key.trim().is_empty() {
+            providers.push(Arc::new(TavilyProvider::new(self.tavily_api_key.trim())?));
         }
+        if !self.brave_api_key.trim().is_empty() {
+            providers.push(Arc::new(BraveProvider::new(self.brave_api_key.trim())?));
+        }
+        providers.push(Arc::new(GoogleNewsRssProvider::new()?));
         providers.push(Arc::new(BingRssProvider::new()?));
         providers.push(Arc::new(DuckDuckGoProvider::new()?));
         providers.push(Arc::new(WikipediaProvider::new()?));
-        Ok(FallbackSearchRouter::new(providers).with_rrf_merge(self.rrf_merge))
+        Ok(providers)
     }
 
     /// Loads `<data-dir>/web-config.json`, returning the default config when
@@ -222,6 +275,27 @@ impl WebConfig {
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WebConfig::default()),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Builds a configuration from environment variables (`SEARXNG_URL`,
+    /// `DEEPSEEK_API_KEY`, `EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`).
+    /// Missing variables are left empty.
+    pub fn from_env() -> WebConfig {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default()
+        };
+        WebConfig {
+            searxng_url: var("SEARXNG_URL").trim_end_matches('/').to_string(),
+            deepseek_api_key: var("DEEPSEEK_API_KEY"),
+            exa_api_key: var("EXA_API_KEY"),
+            tavily_api_key: var("TAVILY_API_KEY"),
+            brave_api_key: var("BRAVE_API_KEY"),
+            ..WebConfig::default()
         }
     }
 
@@ -242,6 +316,7 @@ pub struct WebConfigView {
     pub searxng_url: String,
     pub jina_fallback: bool,
     pub rrf_merge: bool,
+    pub deepseek_api_key_set: bool,
     pub exa_api_key_set: bool,
     pub tavily_api_key_set: bool,
     pub brave_api_key_set: bool,
@@ -249,14 +324,29 @@ pub struct WebConfigView {
 }
 
 /// Live, swappable web configuration shared by the four tools.
+///
+/// Holds a pre-built search router ([`SharedSearchRouter`]) alongside the
+/// config snapshot; [`WebSettings::replace_with_router`] swaps both atomically
+/// so `POST /config/web` updates take effect on the next tool call without a
+/// restart or provider rebuild.
 pub struct WebSettings {
     config: Mutex<WebConfig>,
+    router: Mutex<Option<SharedSearchRouter>>,
 }
 
 impl WebSettings {
     pub fn new(config: WebConfig) -> Self {
         Self {
             config: Mutex::new(config),
+            router: Mutex::new(None),
+        }
+    }
+
+    /// Builds settings with a router already instantiated for `config`.
+    pub fn with_router(config: WebConfig, router: SharedSearchRouter) -> Self {
+        Self {
+            config: Mutex::new(config),
+            router: Mutex::new(Some(router)),
         }
     }
 
@@ -267,9 +357,33 @@ impl WebSettings {
             .clone()
     }
 
-    /// Replaces the config and drops cached search results that may be stale.
+    /// Replaces the config, drops any cached router (rebuilt lazily from the
+    /// new config) and drops cached search results that may be stale.
     pub fn replace(&self, config: WebConfig) {
         *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+        *self.router.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Replaces the live config and router together in one step.
+    pub fn replace_with_router(&self, config: WebConfig, router: SharedSearchRouter) {
+        *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+        *self.router.lock().unwrap_or_else(PoisonError::into_inner) = Some(router);
+    }
+
+    /// Returns the live router, building one from the current config if the
+    /// settings were constructed without a router (or after [`Self::replace`]).
+    ///
+    /// The mutex is held across the build so concurrent callers converge on
+    /// a single router for the same config snapshot.
+    pub fn router(&self) -> Result<SharedSearchRouter> {
+        let mut guard = self.router.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(router) = guard.as_ref() {
+            return Ok(Arc::clone(router));
+        }
+        let config = self.snapshot();
+        let router: SharedSearchRouter = Arc::new(config.build_router().map_err(ZfError::from)?);
+        *guard = Some(Arc::clone(&router));
+        Ok(router)
     }
 }
 
@@ -302,8 +416,8 @@ impl WebToolContext {
         )
     }
 
-    /// Runs a cached search: cache key → search_cache; on miss, builds the
-    /// router from the live settings.
+    /// Runs a cached search: cache key → search_cache; on miss, uses the live
+    /// router (built from the current settings when none is installed).
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchOutcome> {
         let config = self.settings.snapshot();
         let key = format!("{}::{}", config_cache_fingerprint(&config), query);
@@ -317,7 +431,7 @@ impl WebToolContext {
                 cached: true,
             });
         }
-        let router = config.build_router().map_err(ZfError::from)?;
+        let router = self.settings.router()?;
         let routed = router.search(query, limit).await?;
         if let Ok(json) = serde_json::to_string(&routed.hits) {
             let _ = self.cache.put_search(&key, &json);
@@ -356,9 +470,10 @@ impl WebToolContext {
 
 fn config_cache_fingerprint(config: &WebConfig) -> String {
     format!(
-        "src={}|rrf={}|exa={}|tavily={}|brave={}|fc={}",
+        "src={}|rrf={}|ds={}|exa={}|tavily={}|brave={}|fc={}",
         config.searxng_url,
         config.rrf_merge,
+        config.deepseek_api_key.is_empty(),
         config.exa_api_key.is_empty(),
         config.tavily_api_key.is_empty(),
         config.brave_api_key.is_empty(),
@@ -888,20 +1003,96 @@ mod tests {
             searxng_url: "https://searx.local".into(),
             jina_fallback: true,
             rrf_merge: true,
+            deepseek_api_key: "deepseek-secret".into(),
             exa_api_key: "exa-secret".into(),
             tavily_api_key: "tvly-secret".into(),
             brave_api_key: "brave-secret".into(),
             firecrawl_url: "http://127.0.0.1:3002".into(),
         };
         let json = serde_json::to_string(&config.view()).unwrap();
-        for secret in ["exa-secret", "tvly-secret", "brave-secret"] {
+        for secret in [
+            "deepseek-secret",
+            "exa-secret",
+            "tvly-secret",
+            "brave-secret",
+        ] {
             assert!(!json.contains(secret), "view leaked {secret}: {json}");
         }
+        assert!(json.contains("\"deepseek_api_key_set\":true"));
         assert!(json.contains("\"exa_api_key_set\":true"));
         assert!(json.contains("\"tavily_api_key_set\":true"));
         assert!(json.contains("\"brave_api_key_set\":true"));
         assert!(json.contains("\"jina_fallback\":true"));
         assert!(json.contains("\"firecrawl_url\":\"http://127.0.0.1:3002\""));
+    }
+
+    #[test]
+    fn active_provider_names_follow_priority_order() {
+        let bare = WebConfig::default();
+        assert_eq!(
+            bare.active_provider_names(),
+            vec!["google_news_rss", "bing_rss", "duckduckgo", "wikipedia"]
+        );
+        let full = WebConfig {
+            searxng_url: "https://searx.local".into(),
+            deepseek_api_key: "ds".into(),
+            exa_api_key: "exa".into(),
+            tavily_api_key: "tvly".into(),
+            brave_api_key: "brave".into(),
+            ..WebConfig::default()
+        };
+        assert_eq!(
+            full.active_provider_names(),
+            vec![
+                "searxng",
+                "deepseek",
+                "exa",
+                "tavily",
+                "brave",
+                "google_news_rss",
+                "bing_rss",
+                "duckduckgo",
+                "wikipedia"
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_update_sets_deepseek_key_and_keeps_blank_existing() {
+        let base = WebConfig::default();
+        let merged = base
+            .merged(&WebConfigUpdate {
+                deepseek_api_key: Some("ds-key".into()),
+                ..WebConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(merged.deepseek_api_key, "ds-key");
+        let kept = merged
+            .merged(&WebConfigUpdate {
+                deepseek_api_key: Some("   ".into()),
+                ..WebConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(kept.deepseek_api_key, "ds-key");
+    }
+
+    #[test]
+    fn settings_router_swaps_live_after_replace_with_router() {
+        let settings = WebSettings::new(WebConfig::default());
+        // Lazily built from default config.
+        let first = settings.router().unwrap();
+        assert!(Arc::ptr_eq(&first, &settings.router().unwrap()));
+        // Replacing config drops the cached router.
+        settings.replace(WebConfig {
+            rrf_merge: true,
+            ..WebConfig::default()
+        });
+        let rebuilt = settings.router().unwrap();
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+        // Replacing with an explicit router installs it without rebuilding.
+        let explicit: SharedSearchRouter = Arc::new(WebConfig::default().build_router().unwrap());
+        settings.replace_with_router(WebConfig::default(), Arc::clone(&explicit));
+        assert!(Arc::ptr_eq(&explicit, &settings.router().unwrap()));
     }
 
     #[test]

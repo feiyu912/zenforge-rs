@@ -635,10 +635,14 @@ async fn build_state(
     .map_err(|error| std::io::Error::other(format!("failed to build tools: {error}")))?;
 
     // Web retrieval: `zf-web` tools (cache + multi-provider fallback +
-    // concurrent fetch + BM25 page search) replace the base web tools.
-    let web_config = zf_server::WebConfigManager::load(&args.data_dir)
-        .map_err(|error| std::io::Error::other(format!("load web config: {error}")))?;
-    for tool in zf_web::build_tools(web_config.tool_context()) {
+    // concurrent fetch + BM25 page search) replace the base web tools. The
+    // persisted config merges with env keys and reuses a DeepSeek model key;
+    // `POST /config/web` hot-swaps the live router without a restart.
+    let web_config =
+        zf_server::WebConfigManager::load_effective(&args.data_dir, Some(&model_config.snapshot()))
+            .map_err(|error| std::io::Error::other(format!("load web config: {error}")))?;
+    let web_tool_ctx = web_config.tool_context();
+    for tool in zf_web::build_tools(Arc::clone(&web_tool_ctx)) {
         tools.register(tool);
     }
 

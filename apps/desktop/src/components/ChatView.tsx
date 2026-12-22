@@ -1428,6 +1428,59 @@ interface WebStepView {
   status: WebStepStatus;
 }
 
+/** Total search queries across all `web_search` steps (incl. parallel `queries`). */
+function countWebSearches(steps: WebStepView[]): number {
+  let total = 0;
+  for (const step of steps) {
+    const normalized = step.name.toLowerCase().replace(/^[a-z0-9_-]+\./, '');
+    if (normalized !== 'web_search') continue;
+    const parsed = parseArgs(step.args);
+    const queries = parsed?.queries;
+    if (Array.isArray(queries)) {
+      const nonEmpty = queries.filter((q) => asText(q).trim() !== '').length;
+      total += nonEmpty;
+      continue;
+    }
+    const single = parsed ? asText(parsed.query).trim() : '';
+    total += single ? 1 : 0;
+  }
+  return total;
+}
+
+/** Total fetched URLs across all `web_fetch` / `web_batch_fetch` steps. */
+function countWebFetches(steps: WebStepView[]): number {
+  let total = 0;
+  for (const step of steps) {
+    const normalized = step.name.toLowerCase().replace(/^[a-z0-9_-]+\./, '');
+    const parsed = parseArgs(step.args);
+    if (normalized === 'web_batch_fetch') {
+      const urls = parsed?.urls;
+      if (Array.isArray(urls)) {
+        total += urls.filter((u) => asText(u).trim() !== '').length;
+      }
+      continue;
+    }
+    if (normalized === 'web_fetch') {
+      const target = parsed ? asText(parsed.url ?? parsed.uri ?? parsed.href).trim() : '';
+      if (target) total += 1;
+    }
+  }
+  return total;
+}
+
+/** Compact 1-line summary of a web group's search and fetch counts. */
+function webGroupSummary(steps: WebStepView[]): string {
+  const parts: string[] = [];
+  const searches = countWebSearches(steps);
+  const fetches = countWebFetches(steps);
+  if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'query' : 'queries'}`);
+  if (fetches > 0) parts.push(`${fetches} ${fetches === 1 ? 'page' : 'pages'}`);
+  if (parts.length === 0) {
+    return `${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`;
+  }
+  return parts.join(' · ');
+}
+
 /** Short human-readable hint for a web step: the query, or the target domain. */
 function webStepPreview(step: { name: string; args: unknown }): string {
   const parsed = parseArgs(step.args);
@@ -1479,6 +1532,7 @@ function WebStepGroupCard({
   const allFailed = !running && steps.length > 0 && succeeded === 0;
   const previews = webGroupPreviews(steps);
   const previewText = previews.map((p) => truncate(p, 36)).join(' · ');
+  const summary = webGroupSummary(steps);
 
   return (
     <div className={`zf-web-group${running ? ' is-running' : ''}`}>
@@ -1497,15 +1551,11 @@ function WebStepGroupCard({
           {running ? <Loader2 size={13} style={spinStyle} /> : <Globe size={13} />}
         </span>
         <span className="zf-web-group-label">
-          {running ? `Searching the web${steps.length > 1 ? ` (${steps.length} steps)` : ''}` : 'Searched the web'}
+          {running ? 'Searching the web' : 'Searched the web'}
           {running && <span className="zf-web-group-ellipsis" aria-hidden="true" />}
         </span>
-        {!running && previewText && <span className="zf-web-group-preview">· {previewText}</span>}
-        {!running && allFailed && <span className="zf-web-group-note is-failed">{failed} failed</span>}
-        {!running && !allFailed && steps.length > 1 && (
-          <span className="zf-web-group-count">· {succeeded} steps</span>
-        )}
-        {running && steps.length > 1 && <span className="zf-web-group-count">· {steps.length}</span>}
+        <span className="zf-web-group-count">· {summary}</span>
+        {!running && allFailed && <span className="zf-web-group-note is-failed">· {failed} failed</span>}
         <span className="zf-web-group-chevron" aria-hidden="true">
           {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </span>

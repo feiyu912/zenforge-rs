@@ -1,10 +1,11 @@
 //! Model-agnostic search and fetch provider traits plus the built-in
 //! free-first search backends.
 //!
-//! `SearxngProvider` (self-hosted, free), `BingRssProvider` (key-free RSS),
-//! `DuckDuckGoProvider` (key-free HTML) and `WikipediaProvider` (key-free
-//! MediaWiki API) need no API key. The remaining providers (`Exa`, `Tavily`,
-//! `Brave`) activate only when a key is configured.
+//! `SearxngProvider` (self-hosted, free), `GoogleNewsRssProvider` (key-free
+//! news RSS), `BingRssProvider` (key-free RSS), `DuckDuckGoProvider` (key-free
+//! HTML) and `WikipediaProvider` (key-free MediaWiki API) need no API key. The
+//! remaining providers (`DeepSeekSearch`, `Exa`, `Tavily`, `Brave`) activate
+//! only when a key is configured.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -15,6 +16,10 @@ use zf_tools::html_text::html_to_text;
 pub const MAX_RESPONSE_BYTES: usize = 2_000_000;
 /// Upper bound on snippet length in characters.
 pub const MAX_SNIPPET_CHARS: usize = 400;
+/// Upper bound on rich page content returned by full-content providers
+/// (e.g. DeepSeek `need_content: true`) so one search round can carry enough
+/// context for the model without flooding the window.
+pub const MAX_CONTENT_CHARS: usize = 1200;
 /// Per-request timeout for search calls.
 pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// TCP/TLS connect timeout so blocked endpoints fail fast and trip the breaker.
@@ -29,6 +34,8 @@ const WIKIPEDIA_API: &str = "https://zh.wikipedia.org/w/api.php";
 const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
 const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const DEEPSEEK_SEARCH_ENDPOINT: &str = "https://api.deepseek.com/v1/tools/search";
+const GOOGLE_NEWS_RSS_ENDPOINT: &str = "https://news.google.com/rss/search";
 
 /// One uniform search hit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -105,6 +112,13 @@ fn provider_err(provider: &str, message: impl std::fmt::Display) -> ZfError {
 fn truncate_snippet(snippet: &str) -> String {
     let collapsed = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(MAX_SNIPPET_CHARS).collect()
+}
+
+/// Collapses whitespace and truncates rich page content to
+/// [`MAX_CONTENT_CHARS`] characters for the `web_search` snippet field.
+fn truncate_content(content: &str) -> String {
+    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(MAX_CONTENT_CHARS).collect()
 }
 
 async fn read_capped(response: reqwest::Response, provider: &str) -> Result<String> {
@@ -685,6 +699,179 @@ pub fn parse_brave(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
         .collect())
 }
 
+/// Official DeepSeek Search provider (`POST /v1/tools/search`).
+///
+/// Sends `need_content: true` so each hit carries the page's readable content
+/// (truncated to [`MAX_CONTENT_CHARS`]) in `snippet`, letting the model answer
+/// from one search round. Requires an API key.
+pub struct DeepSeekSearchProvider {
+    api_key: String,
+    endpoint: String,
+    client: reqwest::Client,
+}
+
+impl DeepSeekSearchProvider {
+    /// Builds a provider against the official endpoint.
+    pub fn new(api_key: impl Into<String>) -> Result<Self> {
+        Self::with_endpoint(api_key, DEEPSEEK_SEARCH_ENDPOINT)
+    }
+
+    /// Builds a provider against an explicit `endpoint` (used by tests).
+    pub fn with_endpoint(api_key: impl Into<String>, endpoint: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            api_key: api_key.into(),
+            endpoint: endpoint.into(),
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for DeepSeekSearchProvider {
+    fn name(&self) -> &str {
+        "deepseek"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let count = limit.clamp(1, 20);
+        let payload = serde_json::json!({
+            "query": query,
+            "count": count,
+            "need_content": true,
+        });
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| provider_err("deepseek", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "deepseek",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "deepseek").await?;
+        parse_deepseek(&body, count)
+    }
+}
+
+/// Parses a DeepSeek Search response into [`SearchHit`]s.
+///
+/// Accepts results under a top-level `results`, `data.results`, or `items`
+/// array. Each entry needs a `url`/`link` and `title`; `content` is preferred
+/// over `snippet`/`summary` and truncated to [`MAX_CONTENT_CHARS`].
+pub fn parse_deepseek(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| provider_err("deepseek", format!("invalid JSON: {err}")))?;
+    let results = value
+        .get("results")
+        .or_else(|| value.get("data").and_then(|data| data.get("results")))
+        .or_else(|| value.get("items"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(max_results)
+        .filter_map(|item| {
+            let url = item
+                .get("url")
+                .or_else(|| item.get("link"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                return None;
+            }
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| url.clone());
+            let snippet = ["content", "snippet", "summary"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(Value::as_str))
+                .map(truncate_content)
+                .unwrap_or_default();
+            Some(SearchHit {
+                title,
+                url,
+                snippet,
+            })
+        })
+        .collect())
+}
+
+/// Key-free Google News RSS search provider.
+///
+/// Uses the `hl=zh-CN&gl=CN&ceid=CN:zh-Hans` feed when the query contains
+/// non-ASCII characters (Chinese/Japanese/Korean) and `hl=en-US&gl=US&ceid=US:en`
+/// otherwise, giving fast key-free Chinese/English news recall.
+pub struct GoogleNewsRssProvider {
+    endpoint: String,
+    client: reqwest::Client,
+}
+
+impl GoogleNewsRssProvider {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            endpoint: GOOGLE_NEWS_RSS_ENDPOINT.to_string(),
+            client: build_client(DEFAULT_TIMEOUT)?,
+        })
+    }
+}
+
+/// Picks the Google News locale parameters for a query: `zh-CN` feed for
+/// non-ASCII (e.g. CJK) queries, `en-US` otherwise.
+pub fn google_news_locale(query: &str) -> (&'static str, &'static str, &'static str) {
+    if !query.is_ascii() {
+        ("zh-CN", "CN", "CN:zh-Hans")
+    } else {
+        ("en-US", "US", "US:en")
+    }
+}
+
+#[async_trait]
+impl SearchProvider for GoogleNewsRssProvider {
+    fn name(&self) -> &str {
+        "google_news_rss"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let (hl, gl, ceid) = google_news_locale(query);
+        let response = self
+            .client
+            .get(&self.endpoint)
+            .header("Accept", "application/rss+xml, application/xml, text/xml")
+            .query(&[("q", query), ("hl", hl), ("gl", gl), ("ceid", ceid)])
+            .send()
+            .await
+            .map_err(|err| provider_err("google_news_rss", format!("request: {err}")))?;
+        if !response.status().is_success() {
+            return Err(provider_err(
+                "google_news_rss",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
+        }
+        let body = read_capped(response, "google_news_rss").await?;
+        let hits = parse_google_news_rss(&body, limit);
+        if hits.is_empty() {
+            return Err(provider_err("google_news_rss", "no results parsed"));
+        }
+        Ok(hits)
+    }
+}
+
+/// Parses a Google News RSS 2.0 XML response into uniform [`SearchHit`]s.
+pub fn parse_google_news_rss(xml: &str, max_results: usize) -> Vec<SearchHit> {
+    parse_rss_items(xml, max_results)
+}
+
 /// Key-free Bing RSS search provider (`https://cn.bing.com/search?format=rss`).
 ///
 /// Works directly without a proxy in both global and China networks and returns
@@ -753,6 +940,12 @@ fn extract_xml_tag<'a>(slice: &'a str, tag: &str) -> Option<&'a str> {
 
 /// Parses a Bing RSS 2.0 XML response into uniform [`SearchHit`]s.
 pub fn parse_bing_rss(xml: &str, max_results: usize) -> Vec<SearchHit> {
+    parse_rss_items(xml, max_results)
+}
+
+/// Parses RSS 2.0 `<item>` entries (`<title>`, `<link>`, `<description>`) into
+/// uniform [`SearchHit`]s. Shared by the Bing and Google News RSS providers.
+fn parse_rss_items(xml: &str, max_results: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     let mut rest = xml;
     while hits.len() < max_results {
@@ -879,5 +1072,159 @@ mod tests {
         let hits = parse_bing_rss(xml, 1);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].url, "https://a.example");
+    }
+
+    #[test]
+    fn parses_deepseek_top_level_results_and_prefers_content() {
+        let long = "x".repeat(MAX_CONTENT_CHARS + 200);
+        let body = serde_json::json!({
+            "results": [
+                {
+                    "title": "Rust 2026",
+                    "url": "https://rust.example/post",
+                    "content": long,
+                    "snippet": "short"
+                },
+                {
+                    "title": "Fallback",
+                    "link": "https://fallback.example/",
+                    "summary": "summary only"
+                }
+            ]
+        })
+        .to_string();
+        let hits = parse_deepseek(&body, 5).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Rust 2026");
+        assert_eq!(hits[0].url, "https://rust.example/post");
+        // rich content preferred over snippet, truncated to MAX_CONTENT_CHARS
+        assert_eq!(hits[0].snippet.chars().count(), MAX_CONTENT_CHARS);
+        assert_eq!(hits[1].url, "https://fallback.example/");
+        assert_eq!(hits[1].snippet, "summary only");
+    }
+
+    #[test]
+    fn parses_deepseek_nested_and_items_shapes() {
+        let nested =
+            r#"{"data":{"results":[{"title":"N","url":"https://n.dev","snippet":"nested"}]}}"#;
+        let hits = parse_deepseek(nested, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://n.dev");
+        assert_eq!(hits[0].snippet, "nested");
+
+        let items = r#"{"items":[{"title":"I","url":"https://i.dev"}]}"#;
+        let hits = parse_deepseek(items, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "I");
+
+        // Entries without a URL are skipped; malformed JSON errors.
+        let skipped = r#"{"results":[{"title":"no url"},{"url":"https://ok.dev"}]}"#;
+        let hits = parse_deepseek(skipped, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "https://ok.dev");
+        assert!(parse_deepseek("not json", 5).is_err());
+    }
+
+    #[test]
+    fn parses_google_news_rss_items() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>"AI" - Google News</title>
+  <item>
+    <title>Rust 发布新版本 - 科技日报</title>
+    <link>https://news.google.com/rss/articles/abc</link>
+    <description>Rust 编程语言发布新版本</description>
+  </item>
+  <item>
+    <title>Missing Link</title>
+    <description>ignored</description>
+  </item>
+  <item>
+    <title>OpenAI news</title>
+    <link>https://news.google.com/rss/articles/def</link>
+    <description>Latest AI &amp; ML updates</description>
+  </item>
+</channel></rss>"#;
+        let hits = parse_google_news_rss(xml, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Rust 发布新版本 - 科技日报");
+        assert_eq!(hits[0].url, "https://news.google.com/rss/articles/abc");
+        assert_eq!(hits[0].snippet, "Rust 编程语言发布新版本");
+        assert_eq!(hits[1].snippet, "Latest AI & ML updates");
+        assert_eq!(parse_google_news_rss(xml, 1).len(), 1);
+    }
+
+    #[test]
+    fn google_news_locale_switches_on_non_ascii_queries() {
+        assert_eq!(
+            google_news_locale("人工智能 新闻"),
+            ("zh-CN", "CN", "CN:zh-Hans")
+        );
+        assert_eq!(google_news_locale("rust news"), ("en-US", "US", "US:en"));
+    }
+
+    #[tokio::test]
+    async fn deepseek_provider_sends_bearer_auth_and_need_content() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut req = String::new();
+            // Read headers + body (Content-Length bounded).
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(idx) = req.find("\r\n\r\n") {
+                    let head = &req[..idx];
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= idx + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"results":[{"title":"DS","url":"https://ds.dev","content":"body"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            req
+        });
+
+        let provider = DeepSeekSearchProvider::with_endpoint(
+            "ds-test-key",
+            format!("http://{addr}/v1/tools/search"),
+        )
+        .unwrap();
+        let hits = provider.search("rust web search", 30).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "DS");
+        assert_eq!(hits[0].url, "https://ds.dev");
+        assert_eq!(hits[0].snippet, "body");
+
+        let req = server.await.unwrap();
+        assert!(req.starts_with("POST /v1/tools/search "), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer ds-test-key"),
+            "{req}"
+        );
+        // Count clamps to 20 and need_content is always requested.
+        assert!(req.contains(r#""count":20"#), "{req}");
+        assert!(req.contains(r#""need_content":true"#), "{req}");
     }
 }

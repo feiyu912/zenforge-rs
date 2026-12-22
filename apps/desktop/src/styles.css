@@ -634,6 +634,13 @@ a:hover {
   white-space: nowrap;
   flex-shrink: 0;
 }
+.zf-web-group-head .zf-web-group-count {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex-shrink: 1;
+}
 .zf-web-group-chevron {
   margin-left: auto;
   display: inline-flex;

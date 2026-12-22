@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brain, Cpu, X } from 'lucide-react';
+import { Brain, ChevronDown, ChevronRight, Cpu, X } from 'lucide-react';
 import { InfraPanel } from './InfraPanel';
 import {
   api,
@@ -19,6 +19,8 @@ import {
   type ThemeId,
   type WebConfig,
   type WebTestResponse,
+  type WebSearchConfig,
+  type WebSearchConfigUpdate,
 } from '../api';
 
 export type SettingsSectionId = 'appearance' | 'models' | 'memory' | 'web-search' | 'infra' | 'devices';
@@ -310,11 +312,21 @@ export function SettingsModal({
     rrf_merge: false,
     firecrawl_url: '',
   });
-  const [webKeyState, setWebKeyState] = useState<{
-    exa: boolean;
-    tavily: boolean;
-    brave: boolean;
-  }>({ exa: false, tavily: false, brave: false });
+  const [searchCfg, setSearchCfg] = useState<WebSearchConfig>({
+    searxng_url: '',
+    has_deepseek_key: false,
+    has_tavily_key: false,
+    has_brave_key: false,
+    has_exa_key: false,
+    active_providers: [],
+  });
+  const [deepseekKey, setDeepseekKey] = useState('');
+  const [deepseekClear, setDeepseekClear] = useState(false);
+  const [searchSaving, setSearchSaving] = useState(false);
+  const [searchFeedback, setSearchFeedback] = useState<{ ok: boolean; message: string } | null>(
+    null,
+  );
+  const [searchKeysOpen, setSearchKeysOpen] = useState(false);
   const [webSaving, setWebSaving] = useState(false);
   const [webTestKind, setWebTestKind] = useState<'search' | 'fetch'>('search');
   const [webTestQuery, setWebTestQuery] = useState('rust programming language');
@@ -381,18 +393,33 @@ export function SettingsModal({
           rrf_merge: !!cfg.rrf_merge,
           firecrawl_url: cfg.firecrawl_url ?? '',
         });
-        setWebKeyState({
-          exa: !!cfg.exa_api_key_set,
-          tavily: !!cfg.tavily_api_key_set,
-          brave: !!cfg.brave_api_key_set,
-        });
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     };
 
+    const loadSearchCfg = async () => {
+      try {
+        const cfg = await api.webConfig();
+        setSearchCfg({
+          searxng_url: cfg.searxng_url ?? '',
+          has_deepseek_key: !!cfg.has_deepseek_key,
+          has_tavily_key: !!cfg.has_tavily_key,
+          has_brave_key: !!cfg.has_brave_key,
+          has_exa_key: !!cfg.has_exa_key,
+          active_providers: Array.isArray(cfg.active_providers) ? cfg.active_providers : [],
+        });
+        setDeepseekKey('');
+        setDeepseekClear(false);
+        setSearchFeedback(null);
+      } catch {
+        // Older servers may not expose the key-free view; keep defaults.
+      }
+    };
+
     void loadModels();
     void loadWeb();
+    void loadSearchCfg();
   }, [open, deviceToken, initialSection]);
 
   const fetchMemories = async (scope: string, q: string) => {
@@ -647,6 +674,45 @@ export function SettingsModal({
     }
   };
 
+  const saveSearchSettings = async () => {
+    setSearchSaving(true);
+    setSearchFeedback(null);
+    try {
+      const patch: WebSearchConfigUpdate = {};
+      const searxUrl = searchCfg.searxng_url.trim();
+      if (searxUrl) patch.searxng_url = searxUrl;
+      if (deepseekClear) {
+        patch.deepseek_api_key = '';
+      } else if (deepseekKey.trim()) {
+        patch.deepseek_api_key = deepseekKey.trim();
+      }
+      // Only include optional keys the user actually typed; blank keeps stored.
+      if (web.tavily_api_key.trim()) patch.tavily_api_key = web.tavily_api_key.trim();
+      if (web.brave_api_key.trim()) patch.brave_api_key = web.brave_api_key.trim();
+      if (web.exa_api_key.trim()) patch.exa_api_key = web.exa_api_key.trim();
+      const next = await api.updateWebConfig(patch);
+      setSearchCfg({
+        searxng_url: next.searxng_url ?? '',
+        has_deepseek_key: !!next.has_deepseek_key,
+        has_tavily_key: !!next.has_tavily_key,
+        has_brave_key: !!next.has_brave_key,
+        has_exa_key: !!next.has_exa_key,
+        active_providers: Array.isArray(next.active_providers) ? next.active_providers : [],
+      });
+      setDeepseekKey('');
+      setDeepseekClear(false);
+      setWeb((prev) => ({ ...prev, tavily_api_key: '', brave_api_key: '', exa_api_key: '' }));
+      setSearchFeedback({ ok: true, message: 'Search settings saved.' });
+    } catch (err) {
+      setSearchFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSearchSaving(false);
+    }
+  };
+
   const saveWeb = async () => {
     setWebSaving(true);
     setError(null);
@@ -663,11 +729,6 @@ export function SettingsModal({
       if (web.tavily_api_key.trim()) payload.tavily_api_key = web.tavily_api_key.trim();
       if (web.brave_api_key.trim()) payload.brave_api_key = web.brave_api_key.trim();
       const next = await api.setWebConfig(payload);
-      setWebKeyState({
-        exa: !!next.exa_api_key_set,
-        tavily: !!next.tavily_api_key_set,
-        brave: !!next.brave_api_key_set,
-      });
       setWeb((prev) => ({ ...prev, exa_api_key: '', tavily_api_key: '', brave_api_key: '' }));
       setNotice('Web search configuration saved.');
     } catch (err) {
@@ -2033,71 +2094,216 @@ export function SettingsModal({
                   margin: '0 0 8px',
                 }}
               >
-                Search Backends
+                Active Providers
               </div>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  marginBottom: 20,
+                }}
+              >
+                {(searchCfg.active_providers.length > 0
+                  ? searchCfg.active_providers
+                  : ['Bing RSS']
+                ).map((provider) => (
+                  <span
+                    key={provider}
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 550,
+                      padding: '2px 9px',
+                      borderRadius: 999,
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--surface-bg)',
+                      color: 'var(--text-secondary)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {provider}
+                  </span>
+                ))}
+              </div>
+
+              <div className="zf-field">
+                <label>
+                  DeepSeek Search API Key
+                  {searchCfg.has_deepseek_key && !deepseekClear && (
+                    <span
+                      style={{
+                        marginLeft: 6,
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        padding: '1px 7px',
+                        borderRadius: 999,
+                        background: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      Configured
+                    </span>
+                  )}
+                </label>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <input
+                    type="password"
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={deepseekKey}
+                    disabled={deepseekClear}
+                    onChange={(e) => setDeepseekKey(e.target.value)}
+                    placeholder="sk-... (official api.deepseek.com/v1/tools/search)"
+                  />
+                  {searchCfg.has_deepseek_key && (
+                    <button
+                      type="button"
+                      className="zf-btn"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        setDeepseekClear((v) => !v);
+                        setDeepseekKey('');
+                      }}
+                    >
+                      {deepseekClear ? 'Undo' : 'Clear'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="zf-field">
                 <label>SearXNG URL</label>
                 <input
-                  value={web.searxng_url}
+                  value={searchCfg.searxng_url}
                   onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, searxng_url: e.target.value }))
+                    setSearchCfg((prev) => ({ ...prev, searxng_url: e.target.value }))
                   }
-                  placeholder="http://localhost:8080/search"
+                  placeholder="http://127.0.0.1:8080 (free self-hosted aggregator)"
                 />
               </div>
-              <div className="zf-field">
-                <label>
-                  Exa API Key
-                  {webKeyState.exa && (
-                    <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)' }}>
-                      set — blank keeps it
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="password"
-                  value={web.exa_api_key}
-                  onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, exa_api_key: e.target.value }))
-                  }
-                  placeholder="exa_…"
-                />
-              </div>
-              <div className="zf-field">
-                <label>
-                  Tavily API Key
-                  {webKeyState.tavily && (
-                    <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)' }}>
-                      set — blank keeps it
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="password"
-                  value={web.tavily_api_key}
-                  onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, tavily_api_key: e.target.value }))
-                  }
-                  placeholder="tvly-…"
-                />
-              </div>
-              <div className="zf-field">
-                <label>
-                  Brave API Key
-                  {webKeyState.brave && (
-                    <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)' }}>
-                      set — blank keeps it
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="password"
-                  value={web.brave_api_key}
-                  onChange={(e) =>
-                    setWeb((prev) => ({ ...prev, brave_api_key: e.target.value }))
-                  }
-                  placeholder="BSA…"
-                />
+
+              <button
+                type="button"
+                className="zf-btn"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  margin: '2px 0 12px',
+                }}
+                onClick={() => setSearchKeysOpen((v) => !v)}
+                aria-expanded={searchKeysOpen}
+              >
+                {searchKeysOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                Other Search Keys (Optional)
+              </button>
+
+              {searchKeysOpen && (
+                <div style={{ marginBottom: 4 }}>
+                  <div className="zf-field">
+                    <label>
+                      Tavily API Key
+                      {searchCfg.has_tavily_key && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          Configured
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={web.tavily_api_key}
+                      onChange={(e) =>
+                        setWeb((prev) => ({ ...prev, tavily_api_key: e.target.value }))
+                      }
+                      placeholder="tvly-…"
+                    />
+                  </div>
+                  <div className="zf-field">
+                    <label>
+                      Brave API Key
+                      {searchCfg.has_brave_key && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          Configured
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={web.brave_api_key}
+                      onChange={(e) =>
+                        setWeb((prev) => ({ ...prev, brave_api_key: e.target.value }))
+                      }
+                      placeholder="BSA…"
+                    />
+                  </div>
+                  <div className="zf-field">
+                    <label>
+                      Exa API Key
+                      {searchCfg.has_exa_key && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          Configured
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={web.exa_api_key}
+                      onChange={(e) =>
+                        setWeb((prev) => ({ ...prev, exa_api_key: e.target.value }))
+                      }
+                      placeholder="exa_…"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  marginBottom: 20,
+                }}
+              >
+                <button
+                  className="zf-btn primary"
+                  disabled={searchSaving}
+                  onClick={saveSearchSettings}
+                >
+                  {searchSaving ? 'Saving…' : 'Save Search Settings'}
+                </button>
+                {searchFeedback && (
+                  <span
+                    style={{
+                      fontSize: 12,
+                      color: searchFeedback.ok
+                        ? 'var(--accent)'
+                        : 'var(--diff-del-text)',
+                    }}
+                  >
+                    {searchFeedback.message}
+                  </span>
+                )}
               </div>
 
               {/* Webpage extraction (L2) */}

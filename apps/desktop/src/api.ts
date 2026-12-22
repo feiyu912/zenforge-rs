@@ -554,6 +554,25 @@ export interface WebConfig {
   brave_api_key_set?: boolean;
 }
 
+/** Key-free view served by `GET /config/web`. */
+export interface WebSearchConfig {
+  searxng_url: string;
+  has_deepseek_key: boolean;
+  has_tavily_key: boolean;
+  has_brave_key: boolean;
+  has_exa_key: boolean;
+  active_providers: string[];
+}
+
+/** Partial update sent to `POST /config/web`; omitted fields keep their value. */
+export interface WebSearchConfigUpdate {
+  searxng_url?: string;
+  deepseek_api_key?: string;
+  tavily_api_key?: string;
+  brave_api_key?: string;
+  exa_api_key?: string;
+}
+
 export interface WebTestSearchResult {
   title: string;
   url: string;
@@ -800,6 +819,50 @@ const get = <T>(path: string) => request<T>('GET', path);
 const post = <T>(path: string, body: unknown = {}) => request<T>('POST', path, body);
 const del = <T>(path: string) => request<T>('DELETE', path);
 
+const PROVIDER_LABELS: Record<string, string> = {
+  deepseek: 'DeepSeek Search',
+  searxng: 'SearXNG',
+  google_news_rss: 'Google News',
+  google_news: 'Google News',
+  bing_rss: 'Bing RSS',
+  bing: 'Bing RSS',
+  duckduckgo: 'DuckDuckGo',
+  wikipedia: 'Wikipedia',
+  exa: 'Exa',
+  tavily: 'Tavily',
+  brave: 'Brave',
+};
+
+function providerLabel(name: string): string {
+  return PROVIDER_LABELS[name.trim().toLowerCase()] ?? name;
+}
+
+function deriveActiveProviders(raw: Record<string, unknown>): string[] {
+  if (Array.isArray(raw.active_providers)) {
+    return raw.active_providers.map((p) => providerLabel(String(p)));
+  }
+  const names: string[] = [];
+  if (String(raw.searxng_url ?? '').trim()) names.push('searxng');
+  if (raw.has_deepseek_key ?? raw.deepseek_api_key_set) names.push('deepseek');
+  if (raw.has_exa_key ?? raw.exa_api_key_set) names.push('exa');
+  if (raw.has_tavily_key ?? raw.tavily_api_key_set) names.push('tavily');
+  if (raw.has_brave_key ?? raw.brave_api_key_set) names.push('brave');
+  names.push('google_news_rss', 'bing_rss', 'duckduckgo', 'wikipedia');
+  return names.map(providerLabel);
+}
+
+function normalizeWebSearchConfig(raw: unknown): WebSearchConfig {
+  const cfg = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    searxng_url: typeof cfg.searxng_url === 'string' ? cfg.searxng_url : '',
+    has_deepseek_key: !!(cfg.has_deepseek_key ?? cfg.deepseek_api_key_set),
+    has_tavily_key: !!(cfg.has_tavily_key ?? cfg.tavily_api_key_set),
+    has_brave_key: !!(cfg.has_brave_key ?? cfg.brave_api_key_set),
+    has_exa_key: !!(cfg.has_exa_key ?? cfg.exa_api_key_set),
+    active_providers: deriveActiveProviders(cfg),
+  };
+}
+
 export const api = {
   health: () => get<{ ok: boolean }>('/health'),
   runs: () => get<{ runs: RunSummary[] }>('/runs'),
@@ -942,6 +1005,9 @@ export const api = {
     post<ModelProbeResponse>('/config/model/test', probe),
   getWebConfig: () => get<WebConfig>('/config/web'),
   setWebConfig: (cfg: WebConfig) => post<WebConfig>('/config/web', cfg),
+  webConfig: () => get<unknown>('/config/web').then(normalizeWebSearchConfig),
+  updateWebConfig: (patch: WebSearchConfigUpdate) =>
+    post<unknown>('/config/web', patch).then(normalizeWebSearchConfig),
   testWeb: (req: WebTestRequest) => post<WebTestResponse>('/config/web/test', req),
   getRuntimeConfig: () => get<RuntimeConfig>('/config/runtime'),
   setRuntimeConfig: (cfg: RuntimeConfig) => post<RuntimeConfig>('/config/runtime', cfg),

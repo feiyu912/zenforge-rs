@@ -32,13 +32,15 @@ pub use fetch::{
     validate_redirect_target_resolved, validate_url, wrap_untrusted,
 };
 pub use provider::{
-    BingRssProvider, BraveProvider, DuckDuckGoProvider, ExaProvider, FetchProvider, FetchedPage,
-    SearchHit, SearchProvider, SearxngProvider, TavilyProvider, WikipediaProvider, parse_bing_rss,
-    parse_brave, parse_exa, parse_searxng, parse_tavily, parse_wikipedia,
+    BingRssProvider, BraveProvider, DeepSeekSearchProvider, DuckDuckGoProvider, ExaProvider,
+    FetchProvider, FetchedPage, GoogleNewsRssProvider, MAX_CONTENT_CHARS, MAX_SNIPPET_CHARS,
+    SearchHit, SearchProvider, SearxngProvider, TavilyProvider, WikipediaProvider,
+    google_news_locale, parse_bing_rss, parse_brave, parse_deepseek, parse_exa,
+    parse_google_news_rss, parse_searxng, parse_tavily, parse_wikipedia,
 };
 pub use router::{DEFAULT_COOLDOWN, FallbackSearchRouter, RoutedSearch, normalize_url, rrf_merge};
 pub use tools::{
-    BATCH_CONCURRENCY, BuildError, PER_DOMAIN_CONCURRENCY, WebBatchFetchTool, WebConfig,
-    WebConfigUpdate, WebConfigView, WebFetchTool, WebFindTool, WebSearchTool, WebSettings,
-    WebToolContext, build_tools, render_with_provenance,
+    BATCH_CONCURRENCY, BuildError, PER_DOMAIN_CONCURRENCY, SharedSearchRouter, WebBatchFetchTool,
+    WebConfig, WebConfigUpdate, WebConfigView, WebFetchTool, WebFindTool, WebSearchTool,
+    WebSettings, WebToolContext, build_tools, render_with_provenance,
 };
