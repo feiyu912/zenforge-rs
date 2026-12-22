@@ -14,7 +14,7 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](Cargo.toml)
 [![Native App](https://img.shields.io/badge/ZenForge.app-24%20MB-ff69b4)](#为什么选择-zenforge)
 
-[为什么选择 ZenForge](#为什么选择-zenforge) · [界面截图](#界面截图) · [核心能力](#当前已具备的核心能力) · [架构](#架构) · [快速开始](#快速开始) · [路线图](docs/ROADMAP.md)
+[为什么选择 ZenForge](#为什么选择-zenforge) · [界面截图](#界面截图) · [核心能力](#当前已具备的核心能力) · [架构](#架构) · [快速开始](#快速开始)
 
 </div>
 
@@ -182,20 +182,6 @@ npx wrangler deploy
 ```
 
 然后将部署得到的 `https://zenforge-relay.<subdomain>.workers.dev` 地址粘贴到 **设置 → 设备 → 远程访问**，并用手机扫描二维码。
-
----
-
-## 路线图
-
-ZenForge 作为 **可插拔 Base Harness** 持续演进 —— 每个支柱都位于明确的 Rust trait 之后，一个里程碑一个里程碑地落地。即将到来：
-
-- **Prompt 缓存架构** —— 字节稳定的静态前缀 + 针对各提供商的缓存断点。
-- **自动压缩 · 三策略框架** —— 工具输出裁剪、按新近度加权的滑动压缩、完整结构化重摘要。
-- **多模式 Swarm + 基础设施耦合** —— 自发子智能体、研究/编码双拓扑、硬件感知并发。
-- **三层「做梦」记忆** —— 会话便签、跨会话事实、周期性整合。
-- **技能自优化回放闭环** —— `Attempt → Reflect → Build → Qualify → Replay`（Tool-as-Cache）。
-
-完整路线图见 **[Harness 演进路线图 →](docs/ROADMAP.md)**。
 
 ---
 

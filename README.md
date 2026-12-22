@@ -14,7 +14,7 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](Cargo.toml)
 [![Native App](https://img.shields.io/badge/ZenForge.app-24%20MB-ff69b4)](#why-zenforge)
 
-[Why ZenForge](#why-zenforge) · [Screenshots](#screenshots) · [Capabilities](#core-capabilities-today) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Roadmap](docs/ROADMAP.md)
+[Why ZenForge](#why-zenforge) · [Screenshots](#screenshots) · [Capabilities](#core-capabilities-today) · [Architecture](#architecture) · [Quick Start](#quick-start)
 
 </div>
 
@@ -182,20 +182,6 @@ npx wrangler deploy
 ```
 
 Then paste the deployed `https://zenforge-relay.<subdomain>.workers.dev` URL into **Settings → Devices → Remote Access** and scan the QR code from your phone.
-
----
-
-## Roadmap
-
-ZenForge evolves as a **pluggable Base Harness** — every pillar lands behind explicit Rust traits, one milestone at a time. Upcoming pillars include:
-
-- **Prompt Caching Architecture** — byte-stable static prefix + provider-aware cache breakpoints.
-- **Auto-Compaction · 3-Strategy Framework** — tool-output pruning, recency-weighted sliding compression, and full structured re-summary.
-- **Multi-Mode Swarm + Infra Coupling** — spontaneous subagents, research vs. coding topologies, hardware-aware concurrency.
-- **3-Layer "Dreaming" Memory** — session scratchpad, cross-session facts, and periodic consolidation.
-- **Skill Self-Optimization Replay Loop** — `Attempt → Reflect → Build → Qualify → Replay` (Tool-as-Cache).
-
-See the full **[Harness Evolution Roadmap →](docs/ROADMAP.md)**.
 
 ---
 
