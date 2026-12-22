@@ -3571,3 +3571,854 @@ a:hover {
   box-shadow: 0 0 0 2px var(--sidebar-bg);
   pointer-events: none;
 }
+
+/* ============================================================
+   Agent Teams orchestrator
+   ============================================================ */
+.zf-tm-page {
+  padding: 20px 24px 32px;
+}
+.zf-tm-inner {
+  max-width: 1020px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.zf-tm-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.zf-tm-header-copy {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.zf-tm-header-copy .zf-page-sub {
+  margin: 0;
+  max-width: 64ch;
+}
+.zf-tm-hardware {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.zf-tm-hardware > svg {
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+.zf-tm-hardware-rec {
+  color: var(--accent);
+  font-weight: 550;
+}
+.zf-tm-hardware-muted {
+  color: var(--text-muted);
+}
+
+.zf-tm-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--diff-del-text);
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.zf-tm-alert > span {
+  flex: 1;
+  min-width: 0;
+}
+.zf-tm-alert.subtle {
+  border-color: var(--border-color);
+  background: var(--surface-active);
+  color: var(--text-secondary);
+}
+.zf-tm-alert-close {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: inherit;
+  opacity: 0.8;
+}
+.zf-tm-alert-close:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.zf-tm-section {
+  min-width: 0;
+}
+.zf-tm-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.zf-tm-section-title {
+  font-size: 13px;
+  font-weight: 650;
+  margin: 0;
+}
+.zf-tm-section-hint,
+.zf-tm-section-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Blueprint picker */
+.zf-tm-blueprints {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.zf-tm-blueprint {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 12px 13px;
+  border-radius: 13px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  text-align: left;
+  color: var(--text-primary);
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+.zf-tm-blueprint:hover {
+  border-color: var(--accent);
+  background: var(--canvas-bg);
+}
+.zf-tm-blueprint:focus-visible,
+.zf-tm-launch-btn:focus-visible,
+.zf-tm-drawer-toggle:focus-visible,
+.zf-tm-run-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.zf-tm-blueprint.active {
+  border-color: var(--accent);
+  background: var(--canvas-bg);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.zf-tm-blueprint-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.zf-tm-blueprint-icon {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+}
+.zf-tm-blueprint-name {
+  font-size: 13px;
+  font-weight: 650;
+  min-width: 0;
+  line-height: 1.3;
+}
+.zf-tm-blueprint-check {
+  margin-left: auto;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+.zf-tm-blueprint-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.zf-tm-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.zf-tm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.zf-tm-badge.soft {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.zf-tm-blueprint-pipeline {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-color);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* Launch box */
+.zf-tm-launch {
+  border: 1px solid var(--border-color);
+  border-radius: 15px;
+  background: var(--surface-bg);
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.zf-tm-launch-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.zf-tm-launch-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.zf-tm-launch-icon {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 15px;
+}
+.zf-tm-launch-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.zf-tm-launch-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.zf-tm-launch-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.zf-tm-pipeline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 4px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.zf-tm-pipeline-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.zf-tm-pipeline-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--canvas-bg);
+  white-space: nowrap;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+.zf-tm-pipeline-glyph {
+  color: var(--accent);
+  font-size: 11px;
+}
+.zf-tm-pipeline-arrow,
+.zf-tm-pipeline-par {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.zf-tm-pipeline-compact .zf-tm-pipeline-node {
+  background: var(--surface-bg);
+  font-weight: 500;
+  font-size: 10.5px;
+}
+.zf-tm-goal-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.zf-tm-goal {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  min-height: 84px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-color);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.5;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.zf-tm-goal::placeholder {
+  color: var(--text-muted);
+}
+.zf-tm-goal:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.zf-tm-launch-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.zf-tm-launch-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.zf-tm-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.zf-tm-meta-chip.warn {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+.zf-tm-meta-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.zf-tm-launch-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 11px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  box-shadow: var(--shadow-soft);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.zf-tm-launch-btn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+.zf-tm-launch-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.zf-tm-launch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+.zf-tm-spin {
+  animation: zf-tm-spin 0.9s linear infinite;
+}
+@keyframes zf-tm-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Collapsible customize drawer */
+.zf-tm-drawer {
+  border: 1px solid var(--border-color);
+  border-radius: 13px;
+  background: var(--surface-bg);
+  min-width: 0;
+  overflow: hidden;
+}
+.zf-tm-drawer-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 13px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  min-width: 0;
+}
+.zf-tm-drawer-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.zf-tm-drawer-toggle-icon {
+  display: inline-flex;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+.zf-tm-drawer-toggle-label {
+  min-width: 0;
+}
+.zf-tm-drawer-toggle-meta {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.zf-tm-drawer-body {
+  border-top: 1px solid var(--border-color);
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.zf-tm-drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.zf-tm-drawer-body .zf-field {
+  margin-bottom: 0;
+  min-width: 0;
+}
+.zf-tm-drawer-body .zf-field input,
+.zf-tm-drawer-body .zf-field textarea {
+  width: 100%;
+  min-width: 0;
+  background: var(--canvas-bg);
+}
+.zf-tm-drawer-body .zf-field label {
+  font-size: 11.5px;
+}
+.zf-tm-dag-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-active);
+  min-width: 0;
+}
+.zf-tm-dag-bar-title {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex: 0 0 auto;
+}
+.zf-tm-dag-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.zf-tm-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.zf-tm-task {
+  border: 1px solid var(--border-color);
+  border-radius: 11px;
+  background: var(--canvas-bg);
+  padding: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.zf-tm-task-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.zf-tm-task-index {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+.zf-tm-task-remove {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.zf-tm-task-remove:hover {
+  border-color: var(--diff-del-text);
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+.zf-tm-task-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  min-width: 0;
+}
+.zf-tm-task-prompt {
+  margin-bottom: 0;
+}
+.zf-tm-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  align-self: flex-start;
+}
+.zf-tm-check input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+.zf-tm-task-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Run history */
+.zf-tm-runs {
+  min-width: 0;
+}
+.zf-tm-refresh {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+.zf-tm-refresh:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.zf-tm-refresh:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.zf-tm-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 22px 16px;
+  border: 1px dashed var(--border-color);
+  border-radius: 13px;
+  background: var(--surface-bg);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  text-align: center;
+  min-width: 0;
+}
+.zf-tm-run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.zf-tm-run {
+  border: 1px solid var(--border-color);
+  border-radius: 13px;
+  background: var(--surface-bg);
+  overflow: hidden;
+  min-width: 0;
+}
+.zf-tm-run.running {
+  border-color: var(--accent);
+}
+.zf-tm-run.error {
+  border-color: var(--diff-del-text);
+}
+.zf-tm-run-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  text-align: left;
+  min-width: 0;
+}
+.zf-tm-run-head:hover {
+  background: var(--surface-hover);
+}
+.zf-tm-run-chevron {
+  display: inline-flex;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+.zf-tm-run-id {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.zf-tm-run-progress {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.zf-tm-run-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.zf-tm-run-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.zf-tm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  flex: 0 0 auto;
+}
+.zf-tm-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.85;
+}
+.zf-tm-pill.ok {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+.zf-tm-pill.running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.zf-tm-pill.running .zf-tm-pill-dot {
+  animation: zf-tm-pulse 1.2s ease-in-out infinite;
+}
+.zf-tm-pill.error {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+@keyframes zf-tm-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.zf-tm-run-error {
+  padding: 7px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--diff-del-text);
+  background: var(--diff-del-bg);
+  border-top: 1px solid var(--border-color);
+  overflow-wrap: anywhere;
+}
+.zf-tm-run-body {
+  border-top: 1px solid var(--border-color);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.zf-tm-run-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.zf-tm-task-result {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--canvas-bg);
+  padding: 9px 10px;
+  min-width: 0;
+}
+.zf-tm-task-result.error {
+  border-color: var(--diff-del-text);
+}
+.zf-tm-task-result-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.zf-tm-task-result-id {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.zf-tm-role-tag {
+  font-size: 10.5px;
+  font-weight: 550;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zf-tm-task-result-meta {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.zf-tm-task-result-summary {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.zf-tm-task-result-error {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--diff-del-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .zf-tm-page {
+    padding: 16px 14px 96px;
+  }
+  .zf-tm-blueprints {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .zf-tm-drawer-grid,
+  .zf-tm-task-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .zf-tm-run-time {
+    margin-left: 0;
+  }
+  .zf-tm-task-result-meta {
+    margin-left: 0;
+  }
+  .zf-tm-drawer-toggle-meta {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .zf-tm-spin,
+  .zf-tm-pill.running .zf-tm-pill-dot {
+    animation: none;
+  }
+  .zf-tm-launch-btn {
+    transition: none;
+  }
+}
