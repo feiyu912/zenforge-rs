@@ -486,6 +486,39 @@ export function SettingsModal({
     return () => window.clearInterval(timer);
   }, [open, section, relay?.enabled, relay?.state]);
 
+  // URL encoded into the "Scan on Phone" QR; embeds the one-time pairing code
+  // when available so scanning auto-pairs the phone.
+  const relayPublicUrl = relay?.public_url ?? '';
+  const relayQrTarget = relayPublicUrl
+    ? `${relayPublicUrl.replace(/\/+$/, '')}/${
+        pairing?.code ? `?pair=${encodeURIComponent(String(pairing.code))}` : ''
+      }`
+    : '';
+
+  // Render the relay pairing QR locally with `qrcode` (no external network).
+  useEffect(() => {
+    if (!open || section !== 'devices' || !relayQrTarget) {
+      setRelayQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(relayQrTarget, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 220,
+      color: { dark: '#111216', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setRelayQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setRelayQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, section, relayQrTarget]);
+
   if (!open) return null;
 
   const selectTheme = (id: ThemeId) => {
@@ -928,47 +961,15 @@ export function SettingsModal({
         : relayState === 'error'
           ? '#EF4444'
           : 'var(--text-muted)';
-  const relayPublicUrl = relay?.public_url ?? '';
   const relayPairLink =
     relayPublicUrl && pairing?.code
-      ? `${relayPublicUrl.replace(/\/+$/, '')}?pair=${encodeURIComponent(String(pairing.code))}`
+      ? `${relayPublicUrl.replace(/\/+$/, '')}/?pair=${encodeURIComponent(String(pairing.code))}`
       : '';
   const relayMobileLink = relayPublicUrl
     ? `zenforge://connect?url=${encodeURIComponent(relayPublicUrl)}${
         pairing?.code ? `&code=${encodeURIComponent(String(pairing.code))}` : ''
       }`
     : '';
-  // URL encoded into the "Scan on Phone" QR; embeds the one-time pairing code
-  // when available so scanning auto-pairs the phone.
-  const relayQrTarget = relayPublicUrl
-    ? `${relayPublicUrl.replace(/\/+$/, '')}${
-        pairing?.code ? `?pair=${encodeURIComponent(String(pairing.code))}` : ''
-      }`
-    : '';
-
-  // Render the relay pairing QR locally with `qrcode` (no external network).
-  useEffect(() => {
-    if (!open || section !== 'devices' || !relayQrTarget) {
-      setRelayQrDataUrl('');
-      return;
-    }
-    let cancelled = false;
-    QRCode.toDataURL(relayQrTarget, {
-      errorCorrectionLevel: 'M',
-      margin: 2,
-      width: 220,
-      color: { dark: '#111216', light: '#FFFFFF' },
-    })
-      .then((url) => {
-        if (!cancelled) setRelayQrDataUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setRelayQrDataUrl('');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, section, relayQrTarget]);
 
   return (
     <div
