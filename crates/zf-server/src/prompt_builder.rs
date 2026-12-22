@@ -121,6 +121,10 @@ pub async fn build(sources: &PromptSources) -> String {
         sections.push(instructions);
     }
 
+    if let Some(skills) = load_skills_block(&sources.data_dir, &workspace) {
+        sections.push(skills);
+    }
+
     sections.push(policy_instructions(policy));
 
     if policy != MemoryPolicy::Off {
@@ -178,6 +182,27 @@ fn read_capped(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     Some(truncate_bytes(&text, MAX_INSTRUCTION_BYTES))
+}
+
+/// Renders every skill installed under the user store (`<data_dir>/skills`)
+/// and, when present, the workspace store (`<workspace>/.zenforge/skills`) as
+/// one system prompt block. Missing, empty, or invalid stores are skipped so a
+/// malformed skill never breaks chat.
+fn load_skills_block(data_dir: &Path, workspace: &Path) -> Option<String> {
+    let user_dir = data_dir.join("skills");
+    let user_block = zf_skills::load_system_prompt(&user_dir).ok().flatten();
+    let workspace_dir = workspace.join(".zenforge").join("skills");
+    let workspace_block = if workspace_dir.is_dir() {
+        zf_skills::load_system_prompt(&workspace_dir).ok().flatten()
+    } else {
+        None
+    };
+    match (user_block, workspace_block) {
+        (Some(user), Some(workspace)) => Some(format!("{user}\n\n{workspace}")),
+        (Some(user), None) => Some(user),
+        (None, Some(workspace)) => Some(workspace),
+        (None, None) => None,
+    }
 }
 
 /// Truncates `text` to at most `max` bytes without splitting a char.
@@ -455,5 +480,56 @@ mod tests {
             "{}",
             rendered.len()
         );
+    }
+
+    #[tokio::test]
+    async fn installed_skills_are_appended_to_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let skill_dir = data_dir.join("skills").join("word-docx");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: word-docx\ndescription: Word Documents (.docx)\n---\nUse python-docx to build tables.\n",
+        )
+        .unwrap();
+
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        let sources = PromptSources::new(&data_dir, &workspace, memories);
+        let prompt = build(&sources).await;
+        assert!(prompt.contains("## Available Skills"), "{prompt}");
+        assert!(prompt.contains("### word-docx"), "{prompt}");
+        assert!(
+            prompt.contains("Use python-docx to build tables."),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_skills_are_appended_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let skill_dir = workspace
+            .join(".zenforge")
+            .join("skills")
+            .join("team-style");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: team-style\ndescription: Team style guide\n---\nFollow the team style.\n",
+        )
+        .unwrap();
+
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        let sources = PromptSources::new(&data_dir, &workspace, memories);
+        let prompt = build(&sources).await;
+        assert!(prompt.contains("### team-style"), "{prompt}");
+        assert!(prompt.contains("Follow the team style."), "{prompt}");
     }
 }

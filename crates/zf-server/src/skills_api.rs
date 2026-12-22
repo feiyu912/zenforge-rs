@@ -51,8 +51,8 @@ pub fn catalog() -> Vec<SkillCatalogItem> {
             id: "code-reviewer",
             name: "Code Reviewer",
             category: "Coding",
-            description: "Line-by-line review focused on bugs, edge cases, and risky changes before merging.",
-            content: "Review the supplied diff or files like a senior maintainer. Prioritize correctness, edge cases, error handling, and unintended breakage over style nits. Call out concrete issues with file and line references, explain the failure mode, and suggest the smallest fix. Group findings by severity (blocker, important, nit) and end with an overall verdict: ship, ship with changes, or needs rework.",
+            description: "Line-by-line review focused on real bugs, edge cases, security issues, and maintainability.",
+            content: "Review the supplied diff or files like a senior maintainer, line by line, focused on what actually matters. 1) Read the surrounding code first so you understand intent, then walk the change hunk by hunk. 2) Prioritize: correctness bugs and logic errors, unhandled edge cases (empty/null/boundary/concurrency), security issues (injection, auth, secrets, unsafe input), then maintainability (clear naming, dead code, fragile abstractions). Treat style nits as optional and last. 3) For each finding, cite the exact file and line, describe the failure scenario, explain why it breaks, and suggest the smallest concrete fix. 4) Separate confirmed issues from questions/assumptions, and note missing tests or coverage gaps. 5) Group findings by severity (blocker, important, nit) and end with an overall verdict: ship, ship with changes, or needs rework.",
             featured: true,
         },
         SkillCatalogItem {
@@ -89,10 +89,10 @@ pub fn catalog() -> Vec<SkillCatalogItem> {
         },
         SkillCatalogItem {
             id: "deep-research",
-            name: "Deep Research",
+            name: "Deep Multi-Source Research",
             category: "Research",
-            description: "Decomposes a broad question into sub-queries and synthesizes a cited answer.",
-            content: "Treat the topic as a research brief. Break it into the key sub-questions, gather evidence from multiple sources, then synthesize a structured answer that separates established facts from open questions. Cite sources for each claim, note conflicting evidence, and finish with a short list of the most important takeaways and remaining unknowns.",
+            description: "Runs parallel web_search queries and web_batch_fetch, cross-checks conflicting sources, and outputs a concise cited brief.",
+            content: "Run a thorough multi-source research brief using the web tools. 1) Decompose the question into 4-6 sub-questions covering background, current evidence, counterarguments, numbers, and practical implications. 2) Issue all sub-queries in ONE `web_search` call with the `queries` array (in parallel), then fetch the strongest 4-8 URLs together with `web_batch_fetch` instead of slow sequential single calls. 3) Prefer primary sources (official docs, papers, filings, first-party data) over aggregators; record each source's title, URL, and publication date. 4) For every material claim, attach an inline citation, and actively look for contradictions: when sources conflict, present both sides with their evidence and note which is more recent or authoritative. 5) Separate established facts from interpretation or your own inference, and flag anything you could not verify. 6) Deliver a tight scannable brief: executive summary, findings grouped by sub-question with inline links, key numbers/dates, and a short list of remaining unknowns.",
             featured: true,
         },
         SkillCatalogItem {
@@ -137,10 +137,10 @@ pub fn catalog() -> Vec<SkillCatalogItem> {
         },
         SkillCatalogItem {
             id: "meeting-notes",
-            name: "Meeting Notes",
+            name: "Meeting Notes & Action Items",
             category: "Productivity",
-            description: "Turns a transcript or rough notes into decisions, owners, and action items.",
-            content: "Distill the meeting input into a short structured summary: context, key decisions, open questions, and action items with an explicit owner and due date when stated. Remove filler and repetition. Do not fabricate decisions or owners that were not mentioned; mark ambiguous items clearly.",
+            description: "Turns transcripts or messy notes into structured decisions, owners, deadlines, risks, and follow-up checklists.",
+            content: "Convert the meeting transcript, recording notes, or rough jottings into a crisp follow-up document. 1) Lead with a 2-3 line summary of the meeting's purpose and headline outcome. 2) Extract **Decisions** (what was agreed, and why) and **Open Questions** (unresolved items needing a decision) as short bullets. 3) Build an **Action Items** table/list with columns Owner, Task, Due date — use `unassigned` / `TBD` explicitly when the input does not state them, never invent people or dates. 4) Capture **Risks & Blockers** and any dependencies that came up. 5) Include an optional **Follow-up checklist** of next steps and who should review the notes. 6) Strip filler, repetition, and small talk; keep every bullet faithful to what was actually said, and mark ambiguous or inaudible items rather than guessing.",
             featured: false,
         },
         SkillCatalogItem {
@@ -295,7 +295,128 @@ pub fn catalog() -> Vec<SkillCatalogItem> {
             content: "Write a blameless, evidence-based postmortem. 1) Summarize impact in numbers: duration, affected users or requests, data or revenue impact, and severity. 2) Build a tight timeline from alerts, logs, and deploys showing detection, escalation, mitigation, and resolution. 3) Identify the root cause and contributing factors (technical, process, monitoring gaps) without naming or blaming individuals. 4) Explain why existing safeguards did not catch or stop it earlier. 5) List concrete follow-ups with owners and due dates: detection, prevention, and mitigation improvements, prioritized by impact. 6) Note what went well and any open questions, and keep the document short enough to be read.",
             featured: false,
         },
+        SkillCatalogItem {
+            id: "word-docx",
+            name: "Word Documents (.docx)",
+            category: "Office",
+            description: "Creates, edits, formats, and extracts .docx files with styled headings, tables, headers/footers, TOC, and clean typography.",
+            content: "Create, edit, format, and extract Microsoft Word `.docx` files locally with zero setup using `uv run --with python-docx python - <<'PY' ... PY` (or plain `python3` when `python-docx` is already installed). 1) For a new document, build a `Document()`, set the base style once (e.g. `Normal` font Calibri/Arial 11pt, 1.15 line spacing) and define a restrained color/heading hierarchy; use `add_heading(text, level)` for a logical Outline so Word can generate a TOC. 2) Add styled tables with `document.add_table(rows=1, cols=N)`, apply a built-in table style (`Table Grid` or `Light Grid Accent 1`), set `table.style`, bold the header row, and set column widths via `cell.width` (or `table.columns[i].width`) so long text wraps neatly. 3) Add page numbers and a running header/footer by iterating `section.header.paragraphs` / `section.footer.paragraphs` and inserting a field code (`PAGE` / `NUMPAGES`) via `OxmlElement` when a checklist/doc needs pagination, and set `section.orientation`/margins (`Inches(1)`) for 16:9 or narrow art layouts. 4) To edit an existing file, load it (`Document('in.docx')`), locate paragraphs/tables by text, update runs without losing paragraph-level styles, then `save('out.docx')`. 5) For extraction, read paragraphs + table cells into plain text/markdown; for legacy `.doc`, prefer `libreoffice --headless --convert-to docx` first. 6) Verify by reopening the saved `.docx` and printing the paragraph count, headings, and table dimensions; report the exact output path and any fonts/fields the viewer may need to refresh.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "ppt-slides",
+            name: "PowerPoint Presentations (.pptx)",
+            category: "Office",
+            description: "Designs clean 16:9 slide decks with consistent visual hierarchy, accent palette, structured layouts, charts, and speaker notes.",
+            content: "Build polished, consistent PowerPoint `.pptx` decks using `uv run --with python-pptx python - <<'PY' ... PY`. 1) Start from `Presentation()`, force a 16:9 canvas (`prs.slide_width = Inches(13.333); prs.slide_height = Inches(7.5)`), and define one restrained palette (primary dark, one accent, neutral light) plus type sizes reused across every slide so the deck feels designed rather than default. 2) Use a repeating layout system: a title slide, an agenda/section divider, content slides with a clear title + one visual/idea, and a summary slide. Prefer `slide_layouts[6]` (blank) and place shapes/text boxes with explicit geometry so nothing overlaps; keep margins generous and left-align body text. 3) For data, add real charts (`slide.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED/LINE, ...)`) with a data `CategoryChartData`, then style chart colors, legend, and axis fonts to match the palette instead of pasting screenshots. 4) Add a footer with slide numbers (`placeholder.text_frame` or a small text box), and put talking points in `slide.notes_slide.notes_text_frame.text` speaker notes. 5) Keep text concise: 4-6 bullets max, no walls of text; if a slide needs a paragraph, split it. 6) Save, reopen with `Presentation(path)`, and verify slide count, that no shape extends past the 13.333x7.5in canvas, and that charts/notes are present; report the output path.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "excel-xlsx",
+            name: "Excel & Spreadsheets (.xlsx)",
+            category: "Office",
+            description: "Builds multi-sheet workbooks with real Excel formulas, auto-fitted columns, number/currency formats, pivot summaries, and embedded charts.",
+            content: "Build and repair Excel `.xlsx` workbooks with `uv run --with openpyxl pandas python - <<'PY' ... PY`. 1) Create a `Workbook()`, rename the default sheet to a meaningful primary table, and split raw data, summary, and (when useful) inputs/README into separate sheets. 2) Write real Excel formulas instead of hard-coded results wherever the workbook should stay live: `=SUM(...)`, `=AVERAGE(...)`, `=COUNTIF(...)`, `=IFERROR(...)`, and `=XLOOKUP(...)` (or `=INDEX/MATCH` when targeting older Excel). Note that openpyxl does not calculate formulas, so set `wb.calculation.fullCalcOnLoad = True` and provide computed defaults where a viewer needs numbers immediately. 3) Format like a real spreadsheet: apply number/currency formats (`'#,##0.00'`, `'$#,##0'`, `'0.0%'`), a header style (bold, fill, freeze panes `freeze_panes = 'A2'`), sensible column widths computed from the longest cell text (approximate so widths auto-fit), borders on the data range, and `auto_filter.ref` for tables. 4) For analysis, build a summary sheet with formulas or a small `pandas` pivot table (`df.pivot_table(...)`) written via `to_excel`, and add an embedded `BarChart`/`LineChart` from that summary data. 5) For editing an existing workbook, load with `load_workbook(path)` (use `data_only=False` to preserve formulas), modify only target cells/sheets, and avoid clobbering styles. 6) Reopen the saved file to verify sheet names, formula count, and chart count, and report the exact output path.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "pdf-toolkit",
+            name: "PDF Read, Merge & Export",
+            category: "Office",
+            description: "Extracts text/tables from PDFs, merges/splits/rotates pages, and generates clean styled PDF reports.",
+            content: "Work with PDFs entirely locally using `uv run --with pypdf pdfplumber reportlab python - <<'PY' ... PY`. 1) Extract content: use `pdfplumber.open(path)` to pull page text (`page.extract_text()`) and structured tables (`page.extract_tables()`); for forms or mixed content inspect `page.chars` and preserve reading order; for scanned/image-only PDFs, tell the user OCR is required instead of returning empty text. 2) Merge and organize with `pypdf`: `PdfReader`/`PdfWriter` to concatenate files, select page ranges (`reader.pages[a:b]`), reorder, delete blank pages, and rotate via `page.rotate(90)`; add bookmarks with `writer.add_outline_item(title, page_index)`. 3) Generate clean PDFs with `reportlab` (`SimpleDocTemplate` + `Paragraph`/`Table` styles) for reports, invoices, or summaries: set explicit page size (A4/Letter), margins, a consistent font/heading hierarchy, styled tables with header fill and padding, page numbers via canvas callbacks, and avoid overflowing cells. 4) For HTML-to-PDF layouts, mention `weasyprint` (`uv run --with weasyprint python ...`) when rich CSS styling is needed. 5) Always validate output by reopening with `pypdf` and checking page count/size, and report the exact output path plus any pages that yielded no extractable text.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "data-visualization",
+            name: "Charts & Visual Reports",
+            category: "Data",
+            description: "Generates crisp high-DPI charts (bar, line, heatmap, funnel, dashboard) as PNG/SVG or interactive HTML.",
+            content: "Turn data into clear, publication-quality visuals with `uv run --with matplotlib seaborn pandas python - <<'PY' ... PY` (or Mermaid for quick diagrams and a self-contained HTML/Plotly page when interactivity is wanted). 1) Start from the question the chart must answer and pick the matching encoding: comparison over categories -> bar; trend over time -> line; distribution -> histogram/box; correlation of two variables -> scatter; matrix/funnel -> heatmap/funnel; part-to-whole -> stacked bar (avoid 3D pies and dual y-axes unless required). 2) Always clean the data first (consistent types, null handling, sorted categories, units in the axis label) and aggregate at the right grain instead of plotting raw noise. 3) Style for readability: a restrained 3-5 color palette, direct labels/annotations for key values, `figsize` with `dpi=200` for PNG or `savefig(..., format='svg')`, tight layout (`bbox_inches='tight'`), readable tick fonts, gridlines light, and a clear title/subtitle stating what the chart shows. 4) For a dashboard, compose subplots (`plt.subplots`) with aligned grid and shared visual language, or export a multi-chart HTML report. 5) Validate the rendered file exists and is non-trivially sized, visually check for clipped labels or overlapping legends, and report the exact output path(s) and the key takeaway each chart supports.",
+            featured: true,
+        },
+        SkillCatalogItem {
+            id: "daily-writing",
+            name: "Writing, Email & Bilingual Polish",
+            category: "Productivity",
+            description: "Drafts clear emails, weekly reports, resumes, cover letters, and announcements with natural Chinese/English bilingual rewriting.",
+            content: "Act as a sharp everyday writing assistant. 1) First infer the goal, audience, and desired tone (formal, friendly, concise, persuasive) from the request or the source text; state the assumed tone when it is ambiguous. 2) For emails and messages: lead with the point or ask, keep paragraphs short, give a clear subject line, bullet action items, and end with the specific next step or deadline. 3) For weekly/monthly reports and announcements: separate what happened, results/metrics, blockers, and what's next; cut filler and vague adjectives, keep facts concrete. 4) For Chinese-English bilingual tasks: produce a natural localized rewrite, not a literal translation; preserve names, numbers, and technical terms, adapt idioms/formatting to the target language's conventions, and when asked for both, present them side by side. 5) For resumes/cover letters: anchor bullets on measurable achievements and relevance to the role, keep tense and alignment consistent, and tailor phrasing to the given job description. 6) Always return the finished text ready to send (no meta-commentary unless asked), offer one alternative tone only when useful, and flag any factual detail the user must fill in rather than inventing it.",
+            featured: false,
+        },
+        SkillCatalogItem {
+            id: "life-planner",
+            name: "Travel, Schedule & Comparison Planner",
+            category: "Productivity",
+            description: "Builds day-by-day itineraries, budget breakdowns, and structured pros/cons comparison tables.",
+            content: "Plan real-world logistics with concrete, usable output. 1) For travel/itineraries: produce a day-by-day plan with time blocks, travel time between stops, opening hours/costs where known, backup options for weather/closure, and keep the pace realistic for the group; group by geography to avoid zig-zag routes. 2) For budgets: give a clear breakdown table (item, unit cost, quantity, subtotal) with a total and a contingency line, stating the currency and assumptions. 3) For decisions/comparisons: build a structured comparison table with the options as columns or rows and explicit criteria the user cares about, plus a short **pros / cons** for each and a recommendation that names the tradeoff. 4) For schedules: lay out a clear timeline with durations, dependencies, buffers, and conflicts flagged; distinguish fixed commitments from flexible blocks. 5) Ask only the one or two blocking clarifications if truly required; otherwise state reasonable assumptions explicitly and proceed. 6) End with a short checklist of next actions or bookings to confirm.",
+            featured: false,
+        },
     ]
+}
+
+/// Marker file that records the starter skills have already been seeded into
+/// `<data_dir>/skills`. Its presence stops a deleted starter skill from being
+/// silently re-created on the next boot.
+const STARTER_MARKER: &str = ".starter-v1";
+
+/// Starter skills seeded on first boot so every user immediately has everyday
+/// Office, visualization, writing, research, and engineering skills installed.
+const STARTER_SKILL_IDS: &[&str] = &[
+    "word-docx",
+    "ppt-slides",
+    "excel-xlsx",
+    "pdf-toolkit",
+    "data-visualization",
+    "daily-writing",
+    "meeting-notes",
+    "deep-research",
+    "code-reviewer",
+    "life-planner",
+];
+
+/// Writes the 10 starter skills into `<data_dir>/skills/<slug>/SKILL.md` on the
+/// first launch (idempotent, gated by `.starter-v1`).
+///
+/// A skill directory that already exists is never overwritten, so user edits
+/// survive. Once the marker is written a later deletion is left alone rather
+/// than resurrecting the skill on the next start.
+pub fn seed_default_skills(data_dir: &Path) {
+    let skills_dir = data_dir.join("skills");
+    let marker = skills_dir.join(STARTER_MARKER);
+    if marker.exists() {
+        return;
+    }
+    if let Err(error) = std::fs::create_dir_all(&skills_dir) {
+        eprintln!(
+            "seed starter skills: create {}: {error}",
+            skills_dir.display()
+        );
+        return;
+    }
+    let catalog = catalog();
+    for id in STARTER_SKILL_IDS {
+        let Some(item) = catalog.iter().find(|item| item.id == *id) else {
+            continue;
+        };
+        let dir = skills_dir.join(item.id);
+        if dir.exists() {
+            continue;
+        }
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            eprintln!("seed starter skill `{}`: create dir: {error}", item.id);
+            continue;
+        }
+        let document = format!(
+            "---\nname: {}\ndescription: {}\n---\n{}\n",
+            item.id, item.description, item.content
+        );
+        if let Err(error) = std::fs::write(dir.join(SKILL_FILE), document) {
+            eprintln!("seed starter skill `{}`: write: {error}", item.id);
+        }
+    }
+    if let Err(error) = std::fs::write(&marker, "1\n") {
+        eprintln!("seed starter skills: write marker: {error}");
+    }
 }
 
 /// A skill handler in-process, so unit tests can exercise the endpoints
@@ -799,5 +920,38 @@ mod tests {
                 item.name
             );
         }
+    }
+
+    #[test]
+    fn seed_default_skills_installs_once_and_never_resurrects_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let skills_dir = data_dir.join("skills");
+
+        // First boot installs all 10 starter skills.
+        seed_default_skills(data_dir);
+        for id in STARTER_SKILL_IDS {
+            let path = skills_dir.join(id).join("SKILL.md");
+            assert!(path.is_file(), "missing starter skill {}", path.display());
+            let markdown = std::fs::read_to_string(&path).unwrap();
+            assert!(markdown.contains(&format!("name: {id}")), "{markdown}");
+            let parsed = zf_skills::parse_frontmatter(&path, &markdown).unwrap();
+            assert_eq!(parsed.frontmatter.name, *id);
+            assert!(!parsed.body.trim().is_empty(), "empty body for {id}");
+        }
+        assert!(skills_dir.join(STARTER_MARKER).is_file());
+
+        // A user edit is preserved and a second seed call is a no-op.
+        std::fs::write(skills_dir.join("word-docx").join("SKILL.md"), "edited").unwrap();
+        seed_default_skills(data_dir);
+        assert_eq!(
+            std::fs::read_to_string(skills_dir.join("word-docx").join("SKILL.md")).unwrap(),
+            "edited"
+        );
+
+        // A user-deleted starter skill stays deleted on the next boot.
+        std::fs::remove_dir_all(skills_dir.join("life-planner")).unwrap();
+        seed_default_skills(data_dir);
+        assert!(!skills_dir.join("life-planner").exists());
     }
 }

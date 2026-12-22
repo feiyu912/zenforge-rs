@@ -601,6 +601,10 @@ async fn build_state(
     let model_config =
         ModelConfigManager::from_stored(Arc::clone(&swappable), startup_config, &args.data_dir);
 
+    // Seed the 10 everyday/Office/visualization/writing/research/engineering
+    // starter skills on first boot so new and existing users have them ready.
+    zf_server::skills_api::seed_default_skills(&args.data_dir);
+
     let event_log = Arc::new(JsonlEventLog::new(args.data_dir.join("sessions")));
     let checkpoints: Arc<SqliteStore> = Arc::new(
         SqliteStore::open(args.data_dir.join("zenforge.db"))
