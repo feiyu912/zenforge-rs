@@ -1168,14 +1168,17 @@ a:hover {
   gap: 8px;
 }
 
-/* ---------- Extensions 2-col Discover grid ---------- */
+/* ---------- Extensions page ---------- */
 .zf-page {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: clip;
   padding: 20px 24px;
 }
 .zf-page-inner {
   max-width: 960px;
+  min-width: 0;
   margin: 0 auto;
 }
 .zf-page-title {
@@ -1189,21 +1192,183 @@ a:hover {
 }
 .zf-grid-2 {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 12px;
 }
+.zf-grid-2 > * {
+  min-width: 0;
+}
+
+/* Toolbar: segmented tabs · search · primary action, fully wrappable */
+.zf-ext-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-bottom: 18px;
+}
+.zf-ext-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-bg);
+  border: 1px solid var(--border-color);
+  min-width: 0;
+}
+.zf-ext-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+.zf-ext-seg button:hover {
+  color: var(--text-primary);
+}
+.zf-ext-seg button.active {
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-soft);
+}
+.zf-ext-seg-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.zf-ext-seg button.active .zf-ext-seg-count {
+  color: var(--accent);
+}
+.zf-ext-search {
+  position: relative;
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.zf-ext-search svg {
+  position: absolute;
+  left: 10px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.zf-ext-search input {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px 0 31px;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.zf-ext-search input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.zf-ext-new {
+  margin-left: auto;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* Sections inside a tab */
+.zf-ext-section {
+  min-width: 0;
+  margin-bottom: 22px;
+}
+.zf-ext-section:last-child {
+  margin-bottom: 0;
+}
+.zf-ext-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 10px;
+}
+.zf-ext-section-title {
+  font-size: 13px;
+  font-weight: 650;
+  margin: 0;
+  white-space: nowrap;
+}
+.zf-ext-section-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.zf-ext-section-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.zf-ext-section-head > .zf-ext-linkbtn {
+  margin-left: auto;
+}
+
+/* Category pills */
+.zf-ext-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-bottom: 12px;
+}
+.zf-ext-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.zf-ext-pill:hover {
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+.zf-ext-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* Uniform extension card */
 .zf-ext-card {
   border: 1px solid var(--border-color);
   background: var(--surface-bg);
   border-radius: 12px;
-  padding: 14px;
+  padding: 14px 16px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
   transition: background 120ms ease, border-color 120ms ease;
 }
 .zf-ext-card:hover {
-  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+.zf-ext-card.is-open {
   border-color: var(--accent);
 }
 .zf-ext-name {
@@ -1211,6 +1376,29 @@ a:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.zf-ext-icon {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+}
+.zf-ext-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.zf-ext-star {
+  color: var(--accent);
+  font-size: 11px;
+  flex: 0 0 auto;
 }
 .zf-ext-tag {
   font-size: 10.5px;
@@ -1218,16 +1406,259 @@ a:hover {
   border-radius: 999px;
   background: var(--surface-active);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.zf-ext-tag.accent {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 .zf-ext-desc {
   font-size: 12.5px;
   color: var(--text-secondary);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.zf-ext-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.zf-ext-meta .zf-ext-host {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.zf-ext-cmd {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: "SF Mono", ui-monospace, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .zf-ext-actions {
   margin-top: auto;
   padding-top: 6px;
   display: flex;
+  align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.zf-ext-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 10px;
+  border-radius: 9px;
+  background: var(--surface-active);
+  border: 1px solid var(--border-color);
+  min-width: 0;
+}
+.zf-ext-drawer-note {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+.zf-ext-drawer label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-family: "SF Mono", ui-monospace, monospace;
+  min-width: 0;
+}
+.zf-ext-drawer input {
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  color: var(--text-primary);
+  font-family: "SF Mono", ui-monospace, monospace;
+  font-size: 12px;
+  outline: none;
+  min-width: 0;
+}
+.zf-ext-drawer input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.zf-ext-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Compact cards: install/edit buttons */
+.zf-ext-btn {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+.zf-ext-btn:hover {
+  border-color: var(--accent);
+}
+.zf-ext-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.zf-ext-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+.zf-ext-btn.primary:hover {
+  opacity: 0.92;
+}
+.zf-ext-btn.is-installed {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+}
+.zf-ext-btn.is-installed:hover {
+  border-color: var(--accent);
+}
+.zf-ext-btn.danger:hover {
+  border-color: var(--diff-del-text);
+  color: var(--diff-del-text);
+  background: var(--diff-del-bg);
+}
+.zf-ext-linkbtn {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 0;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+.zf-ext-linkbtn:hover {
+  color: var(--accent);
+}
+.zf-ext-empty {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 18px;
+  border: 1px dashed var(--border-color);
+  border-radius: 12px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+/* Installed rows */
+.zf-ext-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.zf-ext-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-bg);
+  transition: border-color 120ms ease;
+}
+.zf-ext-row:hover {
+  border-color: var(--accent);
+}
+.zf-ext-row-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.zf-ext-row-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.zf-ext-row-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 0;
+}
+.zf-ext-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+/* Inline create form */
+.zf-ext-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  background: var(--surface-bg);
+  min-width: 0;
+}
+.zf-ext-form .zf-field {
+  margin-bottom: 0;
+}
+.zf-ext-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+.zf-ext-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  margin-bottom: 14px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+}
+.zf-ext-notice.error {
+  border-color: var(--diff-del-text);
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
 }
 .zf-btn {
   display: inline-flex;

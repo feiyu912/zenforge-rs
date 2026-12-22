@@ -961,6 +961,8 @@ export const api = {
     args?: string[];
     env?: Record<string, string>;
   }) => post<McpServerInfo>('/mcp/servers', payload),
+  deleteMcpServer: (id: string) =>
+    request<{ ok: boolean }>('DELETE', `/mcp/servers/${encodeURIComponent(id)}`),
   importMcp: (raw: string) =>
     post<ImportMcpResponse>('/mcp/import', { raw }),
   mcpRegistry: (query?: string, limit?: number) => {

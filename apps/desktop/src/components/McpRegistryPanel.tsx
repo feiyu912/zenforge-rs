@@ -27,8 +27,8 @@ function FeedbackBanner({ feedback }: { feedback: Feedback }) {
   return (
     <div
       style={{
-        padding: '8px 10px',
-        borderRadius: 8,
+        padding: '8px 12px',
+        borderRadius: 10,
         fontSize: 12,
         marginBottom: 12,
         border: `1px solid ${ok ? 'var(--accent)' : 'var(--diff-del-text)'}`,
@@ -66,32 +66,35 @@ function QuickImportCard({ onImported }: { onImported: () => void | Promise<void
   };
 
   return (
-    <div className="zf-ext-card" style={{ padding: 0, gap: 0 }}>
+    <div className={`zf-ext-card${open ? ' is-open' : ''}`} style={{ padding: '12px 16px', gap: 0 }}>
       <button
         onClick={() => setOpen((v) => !v)}
+        className="zf-ext-name"
         style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
           width: '100%',
-          padding: '12px 14px',
-          background: 'transparent',
-          border: 'none',
-          cursor: 'pointer',
-          color: 'var(--text-primary)',
-          fontWeight: 600,
-          fontSize: 13,
           textAlign: 'left',
+          background: 'transparent',
+          minWidth: 0,
         }}
       >
-        <span style={{ transform: open ? 'rotate(90deg)' : 'none', transition: 'transform 120ms ease' }}>▸</span>
-        <span>Quick Import</span>
-        <span className="zf-ext-tag" style={{ marginLeft: 'auto', fontWeight: 400 }}>
+        <span
+          style={{
+            display: 'inline-flex',
+            transform: open ? 'rotate(90deg)' : 'none',
+            transition: 'transform 120ms ease',
+            color: 'var(--text-muted)',
+            flex: '0 0 auto',
+          }}
+        >
+          ▸
+        </span>
+        <span className="zf-ext-title">Quick Import</span>
+        <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
           Paste JSON / npx / uvx
         </span>
       </button>
       {open && (
-        <div style={{ padding: '0 14px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div className="zf-field" style={{ marginBottom: 0 }}>
             <label>MCP config JSON (Claude / Cursor style) or a shell command</label>
             <textarea
@@ -104,11 +107,11 @@ function QuickImportCard({ onImported }: { onImported: () => void | Promise<void
             />
           </div>
           <div className="zf-ext-actions" style={{ paddingTop: 0 }}>
-            <button className="zf-btn primary" disabled={!raw.trim() || importing} onClick={() => void runImport()}>
+            <button className="zf-ext-btn primary" style={{ marginLeft: 0 }} disabled={!raw.trim() || importing} onClick={() => void runImport()}>
               {importing ? 'Importing…' : 'Import'}
             </button>
             {raw && (
-              <button className="zf-btn" disabled={importing} onClick={() => { setRaw(''); setFeedback(null); }}>
+              <button className="zf-ext-btn" style={{ marginLeft: 0 }} disabled={importing} onClick={() => { setRaw(''); setFeedback(null); }}>
                 Clear
               </button>
             )}
@@ -142,61 +145,86 @@ function RegistryCard({
   const key = itemKey(item);
   const missingEnv = item.required_env.some((name) => !(envDrafts[`${key}:${name}`] ?? '').trim());
   return (
-    <div className="zf-ext-card">
+    <div className={`zf-ext-card${expanded ? ' is-open' : ''}`}>
       <div className="zf-ext-name">
-        <span>{item.title || item.name}</span>
-        <span className="zf-ext-tag" style={{ marginLeft: 'auto', color: 'var(--accent)', background: 'var(--accent-soft)', whiteSpace: 'nowrap' }}>
+        <span className="zf-ext-title">{item.title || item.name}</span>
+        <span className="zf-ext-tag" style={{ marginLeft: 'auto' }}>
           {item.registry_type}
+          {item.version ? ` · v${item.version}` : ''}
         </span>
-        {item.version && <span className="zf-ext-tag" style={{ whiteSpace: 'nowrap' }}>v{item.version}</span>}
-      </div>
-      {item.title && item.title !== item.name && (
-        <div style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: '"SF Mono", ui-monospace, monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {item.name}
-        </div>
-      )}
-      {item.description && <div className="zf-ext-desc">{item.description}</div>}
-      {item.repository_url && (
-        <a href={item.repository_url} target="_blank" rel="noreferrer noopener" style={{ fontSize: 11.5, color: 'var(--accent)', textDecoration: 'none' }}>
-          {repoHost(item.repository_url)} ↗
-        </a>
-      )}
-      {item.required_env.length > 0 && (
-        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Needs env: {item.required_env.join(', ')}</div>
-      )}
-      {expanded && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 8, borderRadius: 8, background: 'var(--surface-active)' }}>
-          {item.required_env.map((name) => (
-            <input
-              key={name}
-              type="password"
-              autoComplete="off"
-              value={envDrafts[`${key}:${name}`] ?? ''}
-              onChange={(e) => onEnvChange(name, e.target.value)}
-              placeholder={`${name} (required)`}
-              style={{ padding: '6px 9px', borderRadius: 7, border: '1px solid var(--border-color)', background: 'var(--surface-bg)', fontFamily: '"SF Mono", ui-monospace, monospace', fontSize: 12, outline: 'none' }}
-            />
-          ))}
-        </div>
-      )}
-      <div className="zf-ext-actions" style={{ alignItems: 'center' }}>
         {installed ? (
-          <span className="zf-ext-tag" style={{ color: 'var(--accent)', background: 'var(--accent-soft)', whiteSpace: 'nowrap' }}>✓ Installed</span>
+          <span className="zf-ext-tag accent">Installed</span>
         ) : !canInstall(item) ? (
-          <span className="zf-ext-tag" style={{ whiteSpace: 'nowrap' }}>Remote only</span>
+          <span className="zf-ext-tag">Remote only</span>
         ) : expanded ? (
-          <>
-            <button className="zf-btn primary" disabled={installing || missingEnv} onClick={onInstall}>
-              {installing ? 'Installing…' : 'Confirm Install'}
-            </button>
-            <button className="zf-btn" disabled={installing} onClick={onToggleEnv}>Cancel</button>
-          </>
+          <button className="zf-ext-btn" disabled={installing} onClick={onToggleEnv}>
+            Cancel
+          </button>
         ) : (
-          <button className="zf-btn primary" disabled={installing} onClick={onToggleEnv}>
-            {installing ? 'Installing…' : '+ Install'}
+          <button className="zf-ext-btn primary" disabled={installing} onClick={onToggleEnv}>
+            {installing ? 'Installing…' : 'Install'}
           </button>
         )}
       </div>
+      {item.title && item.title !== item.name && (
+        <div className="zf-ext-cmd">{item.name}</div>
+      )}
+      {item.description && <div className="zf-ext-desc">{item.description}</div>}
+      {(item.repository_url || item.required_env.length > 0) && (
+        <div className="zf-ext-meta">
+          {item.required_env.length > 0 ? (
+            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              Needs {item.required_env.join(', ')}
+            </span>
+          ) : null}
+          {item.repository_url && (
+            <a
+              className="zf-ext-host"
+              href={item.repository_url}
+              target="_blank"
+              rel="noreferrer noopener"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {repoHost(item.repository_url)} ↗
+            </a>
+          )}
+        </div>
+      )}
+      {expanded && (
+        <div className="zf-ext-drawer">
+          <div className="zf-ext-drawer-note">Enter the required environment variable{missingEnv ? '' : 's'} — stored locally on this device.</div>
+          {item.required_env.map((name) => (
+            <label key={name}>
+              <span>{name}</span>
+              <input
+                type="password"
+                autoComplete="off"
+                value={envDrafts[`${key}:${name}`] ?? ''}
+                onChange={(e) => onEnvChange(name, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !installing && !missingEnv) {
+                    e.preventDefault();
+                    onInstall();
+                  }
+                  if (e.key === 'Escape' && !installing) {
+                    e.preventDefault();
+                    onToggleEnv();
+                  }
+                }}
+                placeholder={`Paste ${name}`}
+              />
+            </label>
+          ))}
+          <div className="zf-ext-drawer-actions">
+            <button className="zf-ext-btn primary" style={{ marginLeft: 0 }} disabled={installing || missingEnv} onClick={onInstall}>
+              {installing ? 'Installing…' : 'Save & Install'}
+            </button>
+            <button className="zf-ext-btn" style={{ marginLeft: 0 }} disabled={installing} onClick={onToggleEnv}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -304,76 +332,94 @@ export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPane
   const showHint = !hasSearched;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 24 }}>
-      <div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
-          <h2 style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>Official MCP Registry</h2>
-          <form onSubmit={(e) => { e.preventDefault(); void search(query); }} style={{ display: 'flex', gap: 6, flex: '1 1 260px', maxWidth: 460 }}>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search 1,000+ community servers…"
-              style={{ flex: 1, minWidth: 0, padding: '7px 11px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--surface-bg)', outline: 'none' }}
-            />
-            <button className="zf-btn primary" type="submit" disabled={loading}>
-              {loading ? '…' : 'Search'}
-            </button>
-            {!showHint && (
-              <button className="zf-btn" type="button" onClick={clearResults}>
-                Clear
-              </button>
-            )}
-          </form>
-        </div>
-
-        {offline && (
-          <FeedbackBanner
-            feedback={{
-              kind: 'error',
-              message: `Public MCP registry is unreachable right now. You can still paste a config or command below and click Import${offlineError ? ` (${offlineError})` : '.'}`,
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      <div className="zf-ext-section-head">
+        <h2 className="zf-ext-section-title">Official MCP Registry</h2>
+        <span className="zf-ext-section-hint">
+          Search 1,000+ community servers
+        </span>
+        <form
+          onSubmit={(e) => { e.preventDefault(); void search(query); }}
+          style={{ display: 'flex', gap: 6, flex: '1 1 240px', minWidth: 0, maxWidth: 460, marginLeft: 'auto' }}
+        >
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search registry servers…"
+            aria-label="Search official MCP Registry"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 32,
+              padding: '0 10px',
+              borderRadius: 8,
+              border: '1px solid var(--border-color)',
+              background: 'var(--surface-bg)',
+              fontSize: 12.5,
+              outline: 'none',
             }}
           />
-        )}
-        <FeedbackBanner feedback={feedback} />
-
-        {showHint ? (
-          <div
-            className="zf-ext-card"
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ minWidth: 0, flex: '1 1 280px' }}>
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                Search 1,000+ servers in the official MCP Registry, or pick a
-                curated server above.
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                Try “github”, “postgres”, “browser”, “slack”… or browse what&apos;s newest.
-              </div>
-            </div>
-            <button
-              className="zf-btn"
-              type="button"
-              disabled={loading}
-              onClick={() => void search('')}
-            >
-              {loading ? 'Loading…' : 'Browse latest'}
+          <button className="zf-ext-btn primary" style={{ marginLeft: 0 }} type="submit" disabled={loading}>
+            {loading ? '…' : 'Search'}
+          </button>
+          {!showHint && (
+            <button className="zf-ext-btn" style={{ marginLeft: 0 }} type="button" onClick={clearResults}>
+              Clear
             </button>
+          )}
+        </form>
+      </div>
+
+      {offline && (
+        <FeedbackBanner
+          feedback={{
+            kind: 'error',
+            message: `Public MCP registry is unreachable right now. You can still paste a config or command below and click Import${offlineError ? ` (${offlineError})` : '.'}`,
+          }}
+        />
+      )}
+      <FeedbackBanner feedback={feedback} />
+
+      {showHint ? (
+        <div
+          className="zf-ext-card"
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ minWidth: 0, flex: '1 1 260px' }}>
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Search 1,000+ servers in the official MCP Registry, or pick a
+              curated server above.
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+              Try “github”, “postgres”, “browser”, “slack”… or browse what&apos;s newest.
+            </div>
           </div>
-        ) : loading && items.length === 0 ? (
-          <p style={{ color: 'var(--text-secondary)' }}>Loading registry servers…</p>
-        ) : (
-          <>
-            {submitted === '' && !loading && items.length > 0 && (
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
-                Latest additions to the registry
-              </div>
-            )}
+          <button
+            className="zf-ext-btn"
+            style={{ marginLeft: 0 }}
+            type="button"
+            disabled={loading}
+            onClick={() => void search('')}
+          >
+            {loading ? 'Loading…' : 'Browse latest'}
+          </button>
+        </div>
+      ) : loading && items.length === 0 ? (
+        <p style={{ color: 'var(--text-secondary)' }}>Loading registry servers…</p>
+      ) : (
+        <>
+          {submitted === '' && !loading && items.length > 0 && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              Latest additions to the registry
+            </div>
+          )}
+          {items.length > 0 && (
             <div className="zf-grid-2">
               {items.map((item) => {
                 const key = itemKey(item);
@@ -392,15 +438,15 @@ export function McpRegistryPanel({ onImported, installedNames }: McpRegistryPane
                   />
                 );
               })}
-              {!loading && items.length === 0 && !offline && (
-                <p style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>
-                  {submitted ? `No registry servers match “${submitted}”.` : 'No servers returned by the public MCP registry.'}
-                </p>
-              )}
             </div>
-          </>
-        )}
-      </div>
+          )}
+          {!loading && items.length === 0 && !offline && (
+            <p className="zf-ext-empty">
+              {submitted ? `No registry servers match “${submitted}”.` : 'No servers returned by the public MCP registry.'}
+            </p>
+          )}
+        </>
+      )}
       <QuickImportCard onImported={onImported} />
     </div>
   );
