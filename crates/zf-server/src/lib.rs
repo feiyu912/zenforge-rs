@@ -60,6 +60,7 @@ pub mod memory_tools;
 pub mod model_config;
 pub mod prompt_builder;
 mod qr;
+pub mod relay;
 pub mod runtime_config;
 pub mod sessions;
 pub mod skills_api;
@@ -272,6 +273,9 @@ pub struct AppState {
     /// Web retrieval configuration backing `/config/web`; `None` answers
     /// `404`.
     pub web_config: Option<web_config::WebConfigManager>,
+    /// Outbound relay configuration backing `/config/relay`; `None` answers
+    /// `404`.
+    pub relay: Option<Arc<relay::RelayManager>>,
     /// Local artifact store backing `/artifacts`; `None` answers `404`.
     pub artifacts: Option<Arc<LocalArtifactStore>>,
     /// Bot/personal-agent supervisor backing `/bots`; `None` answers `404`.
@@ -350,6 +354,7 @@ impl AppState {
             checkpoints: Arc::new(MemoryCheckpointStore::default()),
             runtime_config: None,
             web_config: None,
+            relay: None,
             artifacts: None,
             bots: None,
             watchers: None,
@@ -423,6 +428,17 @@ impl AppState {
     pub fn with_web_config(mut self, web_config: web_config::WebConfigManager) -> Self {
         self.web_config = Some(web_config);
         self
+    }
+
+    /// Wires the outbound relay manager behind `/config/relay`.
+    pub fn with_relay(mut self, relay: Arc<relay::RelayManager>) -> Self {
+        self.relay = Some(relay);
+        self
+    }
+
+    /// Returns the relay manager when one is wired in.
+    pub fn relay(&self) -> Option<&Arc<relay::RelayManager>> {
+        self.relay.as_ref()
     }
 
     /// Wires the local artifact store behind `/artifacts`.
@@ -616,6 +632,10 @@ pub fn build_router(state: AppState) -> Router {
             get(web_config::get_web_config).post(web_config::set_web_config),
         )
         .route("/config/web/test", post(web_config::test_web_config))
+        .route(
+            "/config/relay",
+            get(relay::get_relay_config).post(relay::update_relay_config),
+        )
         .route(
             "/artifacts",
             post(artifacts::upload_artifact)

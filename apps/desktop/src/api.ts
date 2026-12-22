@@ -730,6 +730,15 @@ export interface PairingCompleteResponse {
   token: string;
 }
 
+export interface RelayConfig {
+  enabled: boolean;
+  relay_url: string;
+  host_id: string;
+  public_url: string | null;
+  state: 'disabled' | 'connecting' | 'connected' | 'error';
+  last_error?: string | null;
+}
+
 /** Error thrown by `request` that preserves the HTTP status (e.g. 401). */
 export class ApiError extends Error {
   status: number;
@@ -1044,6 +1053,9 @@ export const api = {
       code,
       device_name: deviceName ?? '',
     }),
+  relayConfig: () => get<RelayConfig>('/config/relay'),
+  updateRelayConfig: (patch: { enabled?: boolean; relay_url?: string }) =>
+    post<RelayConfig>('/config/relay', patch),
   infraStatus: () => get<InfraStatus>('/infra/status'),
   infraModels: () => get<{ models: ModelDescriptor[] }>('/infra/models'),
   upsertInfraModel: (model: ModelDescriptor) => post<ModelDescriptor>('/infra/models', model),

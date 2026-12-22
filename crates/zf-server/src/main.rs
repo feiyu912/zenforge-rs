@@ -304,7 +304,7 @@ async fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     };
-    let addr = args.addr.parse().map_err(|error| {
+    let addr: std::net::SocketAddr = args.addr.parse().map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid --addr `{}`: {error}", args.addr),
@@ -349,6 +349,9 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagent
             let _watcher_loop =
                 zf_server::bots_watch::spawn_watcher_loop(bots, watchers, state.clone());
         }
+    }
+    if let Some(relay) = state.relay().cloned() {
+        relay.spawn_loop(addr.port());
     }
     let outcome = serve(state, addr).await;
     // No managed Python worker may outlive the server that spawned it.
@@ -851,6 +854,8 @@ async fn build_state(
     );
     let mcp_servers = zf_server::mcp_api::McpServerStore::open(&args.data_dir)
         .map_err(|error| std::io::Error::other(format!("open mcp server store: {error}")))?;
+    let relay = zf_server::relay::RelayManager::open(&args.data_dir)
+        .map_err(|error| std::io::Error::other(format!("open relay config: {error}")))?;
     let state = AppState::with_services(
         Arc::new(runner),
         event_log,
@@ -863,6 +868,7 @@ async fn build_state(
     .with_model_config(model_config)
     .with_runtime_config(runtime_config_manager)
     .with_web_config(web_config)
+    .with_relay(relay)
     .with_artifacts(artifacts)
     .with_bots(bots)
     .with_watchers(watchers)

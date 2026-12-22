@@ -16,6 +16,7 @@ import {
   type ModelProfile,
   type ModelProfileInput,
   type PairingInfo,
+  type RelayConfig,
   type ThemeId,
   type WebTestResponse,
   type WebSearchConfig,
@@ -334,6 +335,10 @@ export function SettingsModal({
   const [tokenInput, setTokenInput] = useState(() => deviceToken ?? getToken());
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
   const [pairingLoading, setPairingLoading] = useState(false);
+  const [relay, setRelay] = useState<RelayConfig | null>(null);
+  const [relayUrl, setRelayUrl] = useState('');
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [memoryPolicy, setMemoryPolicyState] = useState<MemoryPolicy>('explicit_only');
   const [memoryPolicySaving, setMemoryPolicySaving] = useState(false);
@@ -444,6 +449,38 @@ export function SettingsModal({
     }, 250);
     return () => window.clearTimeout(timer);
   }, [open, section, memoryScope, memoryQuery]);
+
+  useEffect(() => {
+    if (!open || section !== 'devices') return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const cfg = await api.relayConfig();
+        if (cancelled) return;
+        setRelay(cfg);
+        setRelayUrl(cfg.relay_url ?? '');
+      } catch {
+        // Older servers may not expose the relay endpoint; leave as-is.
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, section]);
+
+  useEffect(() => {
+    if (!open || section !== 'devices' || !relay?.enabled || relay.state !== 'connecting') return;
+    const timer = window.setInterval(() => {
+      api
+        .relayConfig()
+        .then((cfg) => setRelay(cfg))
+        .catch(() => {
+          // Ignore transient poll errors; next poll retries.
+        });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [open, section, relay?.enabled, relay?.state]);
 
   if (!open) return null;
 
@@ -768,6 +805,34 @@ export function SettingsModal({
     setNotice(tokenInput.trim() ? 'Device token saved.' : 'Device token cleared.');
   };
 
+  const toggleRelay = async (enabled: boolean) => {
+    setRelayBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const cfg = await api.updateRelayConfig({
+        enabled,
+        relay_url: relayUrl.trim(),
+      });
+      setRelay(cfg);
+      setRelayUrl(cfg.relay_url ?? relayUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1500);
+    } catch {
+      // Clipboard may be unavailable in some embedded contexts.
+    }
+  };
+
   const selectMemoryPolicy = async (policy: MemoryPolicy) => {
     const prev = memoryPolicy;
     setMemoryPolicyState(policy);
@@ -841,6 +906,29 @@ export function SettingsModal({
       ? [pairing.lan_url]
       : [];
   const pairUrl = typeof pairing?.pair_url === 'string' ? pairing.pair_url : '';
+
+  const relayState = relay?.state ?? 'disabled';
+  const relayStatusLabel =
+    relayState === 'connected'
+      ? 'Connected'
+      : relayState === 'connecting'
+        ? 'Connecting…'
+        : relayState === 'error'
+          ? 'Error'
+          : 'Off';
+  const relayStatusDot =
+    relayState === 'connected'
+      ? '#22C55E'
+      : relayState === 'connecting'
+        ? '#F59E0B'
+        : relayState === 'error'
+          ? '#EF4444'
+          : 'var(--text-muted)';
+  const relayPublicUrl = relay?.public_url ?? '';
+  const relayPairLink =
+    relayPublicUrl && pairing?.code
+      ? `${relayPublicUrl.replace(/\/+$/, '')}?pair=${encodeURIComponent(String(pairing.code))}`
+      : '';
 
   return (
     <div
@@ -2407,6 +2495,216 @@ export function SettingsModal({
               >
                 Pair mobile or remote clients with this desktop runtime.
               </p>
+
+              {/* Remote Access (Cloudflare Relay) */}
+              <div
+                style={{
+                  padding: 14,
+                  border: '1px solid var(--border-color)',
+                  borderRadius: 12,
+                  background: 'var(--surface-bg)',
+                  marginBottom: 16,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    marginBottom: 6,
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      letterSpacing: '0.06em',
+                      textTransform: 'uppercase',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    Remote Access (Cloudflare Relay)
+                  </div>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: '2px 9px',
+                      borderRadius: 999,
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--surface-bg)',
+                      color: 'var(--text-secondary)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: '50%',
+                        background: relayStatusDot,
+                        display: 'inline-block',
+                      }}
+                    />
+                    {relayStatusLabel}
+                  </span>
+                </div>
+                <p
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    margin: '0 0 12px',
+                  }}
+                >
+                  Expose this runtime over HTTPS through an outbound Cloudflare Relay so mobile
+                  browsers and native iOS/Android clients can connect from anywhere.
+                </p>
+
+                {relay?.host_id && (
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
+                    Host ID:{' '}
+                    <span
+                      style={{
+                        fontFamily: '"SF Mono", ui-monospace, monospace',
+                        color: 'var(--text-secondary)',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      {relay.host_id}
+                    </span>
+                  </div>
+                )}
+
+                <div className="zf-field">
+                  <label>Relay URL</label>
+                  <input
+                    value={relayUrl}
+                    onChange={(e) => setRelayUrl(e.target.value)}
+                    placeholder="https://zenforge-relay.<you>.workers.dev"
+                    disabled={relay?.enabled && relayState !== 'error'}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, marginBottom: relayPublicUrl ? 12 : 0 }}>
+                  {relay?.enabled ? (
+                    <button
+                      type="button"
+                      className="zf-btn"
+                      disabled={relayBusy}
+                      onClick={() => void toggleRelay(false)}
+                    >
+                      {relayBusy ? 'Working…' : 'Disconnect'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="zf-btn primary"
+                      disabled={relayBusy}
+                      onClick={() => void toggleRelay(true)}
+                    >
+                      {relayBusy ? 'Connecting…' : 'Enable & Connect'}
+                    </button>
+                  )}
+                </div>
+
+                {relayState === 'error' && relay?.last_error && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--diff-del-text)',
+                      background: 'var(--diff-del-bg)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 8,
+                      padding: '8px 10px',
+                      marginTop: 10,
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {relay.last_error}
+                  </div>
+                )}
+
+                {relayPublicUrl && (
+                  <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--text-muted)',
+                          marginBottom: 4,
+                        }}
+                      >
+                        Remote HTTPS URL
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <span
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            fontSize: 12,
+                            fontFamily: '"SF Mono", ui-monospace, monospace',
+                            color: 'var(--text-secondary)',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          {relayPublicUrl}
+                        </span>
+                        <button
+                          type="button"
+                          className="zf-btn"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => void copyText('url', relayPublicUrl)}
+                        >
+                          {copiedKey === 'url' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {relayPairLink && (
+                      <div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: 'var(--text-muted)',
+                            marginBottom: 4,
+                          }}
+                        >
+                          Remote Pairing Link
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <a
+                            href={relayPairLink}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              fontSize: 12,
+                              fontFamily: '"SF Mono", ui-monospace, monospace',
+                              color: 'var(--accent)',
+                              wordBreak: 'break-all',
+                            }}
+                          >
+                            {relayPairLink}
+                          </a>
+                          <button
+                            type="button"
+                            className="zf-btn"
+                            style={{ flexShrink: 0 }}
+                            onClick={() => void copyText('pair', relayPairLink)}
+                          >
+                            {copiedKey === 'pair' ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
                 <button
