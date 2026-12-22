@@ -350,6 +350,9 @@ approvals: {}, streaming: {}, skills: {}, mcp servers: {}, browser: {}, subagent
                 zf_server::bots_watch::spawn_watcher_loop(bots, watchers, state.clone());
         }
     }
+    if let Some(mp) = state.memory_profile().cloned() {
+        mp.spawn_background_loop();
+    }
     if let Some(relay) = state.relay().cloned() {
         relay.spawn_loop(addr.port());
     }
@@ -807,6 +810,15 @@ async fn build_state(
         },
         None => None,
     };
+    // Autonomous owner-profile memory: a bounded summary rebuilt from completed
+    // runs and explicit memories, injected ahead of the memory digest.
+    let memory_profile = Arc::new(zf_server::memory_profile::MemoryProfileManager::open(
+        &args.data_dir,
+        Arc::clone(&event_log),
+        Arc::clone(&memories),
+        Some(model_config.clone()),
+        Some(runtime_config_manager.clone()),
+    ));
     // The system prompt is rebuilt at the start of every new run so newly
     // saved memories, edited AGENTS.md / CLAUDE.md files and policy changes
     // take effect without restarting the server.
@@ -815,7 +827,8 @@ async fn build_state(
         workspace,
         Arc::clone(&memories),
     )
-    .with_runtime_config(runtime_config_manager.clone());
+    .with_runtime_config(runtime_config_manager.clone())
+    .with_memory_profile(Arc::clone(&memory_profile));
     let provider = zf_server::prompt_builder::provider(prompt_sources);
     let provider: zf_runtime::SystemPromptProvider = match skills_prompt {
         Some(skills) => {
@@ -865,6 +878,7 @@ async fn build_state(
     )
     .with_schedules(schedules)
     .with_memories(memories)
+    .with_memory_profile(memory_profile)
     .with_model_config(model_config)
     .with_runtime_config(runtime_config_manager)
     .with_web_config(web_config)

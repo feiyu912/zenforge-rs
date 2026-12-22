@@ -617,6 +617,17 @@ export interface MemoryEntry {
   updated_at?: string;
 }
 
+export interface MemoryProfileView {
+  summary: string;
+  char_count: number;
+  max_chars: number;
+  auto_analyze: boolean;
+  analyzed_count: number;
+  updated_at?: string | null;
+  analyzing: boolean;
+  last_error?: string | null;
+}
+
 export interface RuntimeConfig {
   workspace_root?: string;
   sandbox_mode?: string;
@@ -1017,6 +1028,12 @@ export const api = {
     post<{ memory?: MemoryEntry; id?: string }>('/memories', payload),
   deleteMemory: (id: string) =>
     request<{ deleted: boolean; id: string }>('DELETE', `/memories/${encodeURIComponent(id)}`),
+  memoryProfile: () => get<MemoryProfileView>('/memories/profile'),
+  updateMemoryProfile: (patch: { summary?: string; max_chars?: number; auto_analyze?: boolean }) =>
+    post<MemoryProfileView>('/memories/profile', patch),
+  analyzeMemoryProfile: (forceAll = false) =>
+    post<MemoryProfileView>('/memories/profile/analyze', { force_all: forceAll }),
+  clearMemoryProfile: () => del<MemoryProfileView>('/memories/profile'),
   teams: () => get<{ teams: TeamInfo[] }>('/teams'),
   runTeam: (payload: {
     team_id?: string;

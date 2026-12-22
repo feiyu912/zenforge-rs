@@ -56,6 +56,7 @@ pub mod cycling_model;
 pub mod images;
 pub mod infra_api;
 pub mod mcp_api;
+pub mod memory_profile;
 pub mod memory_tools;
 pub mod model_config;
 pub mod prompt_builder;
@@ -261,6 +262,9 @@ pub struct AppState {
     pub schedules: Option<Arc<Mutex<ScheduleFile>>>,
     /// Durable memories backing `/memories`; `None` answers `404`.
     pub memories: Option<Arc<MemoryFileStore>>,
+    /// Autonomous owner-profile memory manager backing `/memories/profile`;
+    /// `None` answers `404`.
+    pub memory_profile: Option<Arc<memory_profile::MemoryProfileManager>>,
     /// Runtime model-configuration manager backing `/config/model`; `None`
     /// answers `404` and the model stays fixed at startup.
     pub model_config: Option<ModelConfigManager>,
@@ -350,6 +354,7 @@ impl AppState {
             goals,
             schedules: None,
             memories: None,
+            memory_profile: None,
             model_config: None,
             checkpoints: Arc::new(MemoryCheckpointStore::default()),
             runtime_config: None,
@@ -416,6 +421,21 @@ impl AppState {
     pub fn with_memories(mut self, memories: Arc<MemoryFileStore>) -> Self {
         self.memories = Some(memories);
         self
+    }
+
+    /// Wires the autonomous owner-profile memory manager behind
+    /// `/memories/profile`.
+    pub fn with_memory_profile(
+        mut self,
+        memory_profile: Arc<memory_profile::MemoryProfileManager>,
+    ) -> Self {
+        self.memory_profile = Some(memory_profile);
+        self
+    }
+
+    /// Returns the owner-profile memory manager when one is wired in.
+    pub fn memory_profile(&self) -> Option<&Arc<memory_profile::MemoryProfileManager>> {
+        self.memory_profile.as_ref()
     }
 
     /// Wires the runtime model-configuration manager behind `/config/model`.
@@ -612,6 +632,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/goals/{goal_id}", get(get_goal))
         .route("/schedules", get(list_schedules).post(create_schedule))
         .route("/memories", get(list_memories).post(create_memory))
+        .route(
+            "/memories/profile",
+            get(memory_profile::get_profile)
+                .post(memory_profile::update_profile)
+                .delete(memory_profile::delete_profile),
+        )
+        .route(
+            "/memories/profile/analyze",
+            post(memory_profile::analyze_profile),
+        )
         .route(
             "/memories/{memory_id}",
             axum::routing::delete(delete_memory),

@@ -10,6 +10,7 @@ import {
   setToken,
   type MemoryEntry,
   type MemoryPolicy,
+  type MemoryProfileView,
   type ModelConfig,
   type ModelConfigDocument,
   type ModelConfigUpdate,
@@ -94,6 +95,15 @@ const MEMORY_SCOPES: Array<{ id: string; label: string }> = [
   { id: 'user', label: 'User' },
   { id: 'project', label: 'Project' },
 ];
+
+const PROFILE_BUDGETS: number[] = [400, 600, 900, 1200];
+
+function formatProfileTimestamp(value?: string | null): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString();
+}
 
 const EFFORT_ORDER: Array<{ value: string; label: string }> = [
   { value: 'off', label: 'Off' },
@@ -357,9 +367,20 @@ export function SettingsModal({
   const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
   const memoryLoadedRef = useRef(false);
 
+  const [memoryProfile, setMemoryProfile] = useState<MemoryProfileView | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileDraft, setProfileDraft] = useState('');
+  const [profileMaxChars, setProfileMaxChars] = useState(600);
+  const [profileAutoAnalyze, setProfileAutoAnalyze] = useState(false);
+  const [profileBusy, setProfileBusy] = useState<
+    'save' | 'analyze' | 'reanalyze' | 'clear' | null
+  >(null);
+  const profileLoadedRef = useRef(false);
+
   useEffect(() => {
     if (!open) return;
     memoryLoadedRef.current = false;
+    profileLoadedRef.current = false;
     setError(null);
     setNotice(null);
     setEditorOpen(false);
@@ -444,6 +465,22 @@ export function SettingsModal({
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
     void fetchMemories('all', '');
+  }, [open, section]);
+
+  useEffect(() => {
+    if (!open || section !== 'memory' || profileLoadedRef.current) return;
+    profileLoadedRef.current = true;
+    setProfileLoading(true);
+    api
+      .memoryProfile()
+      .then((profile) => {
+        setMemoryProfile(profile);
+        setProfileDraft(profile.summary ?? '');
+        setProfileMaxChars(profile.max_chars || 600);
+        setProfileAutoAnalyze(!!profile.auto_analyze);
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setProfileLoading(false));
   }, [open, section]);
 
   useEffect(() => {
@@ -933,6 +970,64 @@ export function SettingsModal({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setDeletingMemoryId(null);
+    }
+  };
+
+  const saveMemoryProfile = async () => {
+    setProfileBusy('save');
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await api.updateMemoryProfile({
+        summary: profileDraft,
+        max_chars: profileMaxChars,
+        auto_analyze: profileAutoAnalyze,
+      });
+      setMemoryProfile(next);
+      setProfileDraft(next.summary ?? '');
+      setProfileMaxChars(next.max_chars || profileMaxChars);
+      setProfileAutoAnalyze(!!next.auto_analyze);
+      setNotice('Owner profile saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(null);
+    }
+  };
+
+  const analyzeMemoryProfile = async (forceAll: boolean) => {
+    setProfileBusy(forceAll ? 'reanalyze' : 'analyze');
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await api.analyzeMemoryProfile(forceAll);
+      setMemoryProfile(next);
+      setProfileDraft(next.summary ?? '');
+      setProfileMaxChars(next.max_chars || profileMaxChars);
+      setProfileAutoAnalyze(!!next.auto_analyze);
+      setNotice(forceAll ? 'Re-analyzed all chats.' : 'Owner profile updated.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(null);
+    }
+  };
+
+  const clearMemoryProfile = async () => {
+    setProfileBusy('clear');
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await api.clearMemoryProfile();
+      setMemoryProfile(next);
+      setProfileDraft(next.summary ?? '');
+      setProfileMaxChars(next.max_chars || profileMaxChars);
+      setProfileAutoAnalyze(!!next.auto_analyze);
+      setNotice('Owner profile cleared.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(null);
     }
   };
 
@@ -1731,6 +1826,267 @@ export function SettingsModal({
                 Control how ZenForge stores memory across conversations, and review
                 or prune what it has saved.
               </p>
+
+              {(() => {
+                const charCount = memoryProfile?.char_count ?? profileDraft.length;
+                const liveDraftChars = profileDraft.length;
+                const nearCap = profileMaxChars > 0 && liveDraftChars >= profileMaxChars * 0.9;
+                const updatedLabel = formatProfileTimestamp(memoryProfile?.updated_at);
+                const analyzing =
+                  !!memoryProfile?.analyzing ||
+                  profileBusy === 'analyze' ||
+                  profileBusy === 'reanalyze';
+                const anyBusy = profileBusy !== null;
+                return (
+                  <div
+                    style={{
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 12,
+                      background: 'var(--surface-bg)',
+                      padding: 14,
+                      marginBottom: 20,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 10,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 650 }}>
+                          Owner Profile
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            lineHeight: 1.45,
+                            color: 'var(--text-secondary)',
+                            marginTop: 2,
+                          }}
+                        >
+                          Autonomously distilled from past chats into a compact portrait
+                          so prompts stay lean without bloating context.
+                        </div>
+                      </div>
+                      <span
+                        title="Owner profile character budget"
+                        style={{
+                          flexShrink: 0,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          fontVariantNumeric: 'tabular-nums',
+                          padding: '3px 9px',
+                          borderRadius: 999,
+                          whiteSpace: 'nowrap',
+                          border: `1px solid ${nearCap ? 'var(--diff-del-text)' : 'var(--border-color)'}`,
+                          background: nearCap ? 'var(--diff-del-bg)' : 'var(--canvas-bg)',
+                          color: nearCap ? 'var(--diff-del-text)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {charCount} / {profileMaxChars} chars
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 10,
+                        marginBottom: 10,
+                        fontSize: 11.5,
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <span>
+                        Analyzed {memoryProfile?.analyzed_count ?? 0} chats
+                      </span>
+                      {updatedLabel && (
+                        <span>· Updated {updatedLabel}</span>
+                      )}
+                    </div>
+
+                    {memoryProfile?.last_error && (
+                      <div
+                        style={{
+                          padding: '7px 10px',
+                          borderRadius: 8,
+                          marginBottom: 10,
+                          fontSize: 12,
+                          border: '1px solid var(--diff-del-text)',
+                          background: 'var(--diff-del-bg)',
+                          color: 'var(--diff-del-text)',
+                        }}
+                      >
+                        {memoryProfile.last_error}
+                      </div>
+                    )}
+
+                    {profileLoading ? (
+                      <p style={{ color: 'var(--text-secondary)', fontSize: 12.5, margin: '0 0 10px' }}>
+                        Loading owner profile…
+                      </p>
+                    ) : (
+                      <>
+                        <textarea
+                          value={profileDraft}
+                          onChange={(e) => setProfileDraft(e.target.value)}
+                          maxLength={profileMaxChars}
+                          placeholder="ZenForge will distill your owner profile here from past chats…"
+                          rows={5}
+                          style={{
+                            width: '100%',
+                            boxSizing: 'border-box',
+                            resize: 'vertical',
+                            minHeight: 96,
+                            padding: '9px 11px',
+                            borderRadius: 8,
+                            border: '1px solid var(--border-color)',
+                            background: 'var(--canvas-bg)',
+                            color: 'var(--text-primary)',
+                            fontSize: 12.5,
+                            lineHeight: 1.5,
+                            fontFamily: 'inherit',
+                            outline: 'none',
+                          }}
+                        />
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'flex-end',
+                            fontSize: 11,
+                            fontVariantNumeric: 'tabular-nums',
+                            margin: '4px 0 10px',
+                            color: nearCap ? 'var(--diff-del-text)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {liveDraftChars} / {profileMaxChars} chars
+                        </div>
+                      </>
+                    )}
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 10,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 600,
+                          letterSpacing: '0.05em',
+                          textTransform: 'uppercase',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        Character Budget
+                      </span>
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        {PROFILE_BUDGETS.map((budget) => {
+                          const active = profileMaxChars === budget;
+                          return (
+                            <button
+                              key={budget}
+                              type="button"
+                              onClick={() => setProfileMaxChars(budget)}
+                              disabled={anyBusy}
+                              style={{
+                                padding: '4px 10px',
+                                borderRadius: 999,
+                                fontSize: 12,
+                                fontWeight: 500,
+                                border: `1px solid ${active ? 'var(--accent)' : 'var(--border-color)'}`,
+                                background: active ? 'var(--accent-soft)' : 'var(--canvas-bg)',
+                                color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {budget}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          marginLeft: 'auto',
+                          fontSize: 12,
+                          color: 'var(--text-secondary)',
+                          cursor: 'pointer',
+                          userSelect: 'none',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={profileAutoAnalyze}
+                          onChange={(e) => setProfileAutoAnalyze(e.target.checked)}
+                          disabled={anyBusy}
+                          style={{ accentColor: 'var(--accent)' }}
+                        />
+                        Auto-analyze past chats
+                      </label>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="zf-btn primary"
+                        disabled={analyzing || anyBusy}
+                        onClick={() => void analyzeMemoryProfile(false)}
+                      >
+                        {analyzing ? 'Analyzing…' : 'Analyze Past Chats'}
+                      </button>
+                      <button
+                        type="button"
+                        className="zf-btn"
+                        disabled={analyzing || anyBusy}
+                        onClick={() => void analyzeMemoryProfile(true)}
+                        style={{ fontSize: 12 }}
+                      >
+                        Re-analyze All
+                      </button>
+                      <button
+                        type="button"
+                        className="zf-btn"
+                        disabled={anyBusy}
+                        onClick={() => void saveMemoryProfile()}
+                        style={{ marginLeft: 'auto' }}
+                      >
+                        {profileBusy === 'save' ? 'Saving…' : 'Save Profile'}
+                      </button>
+                      <button
+                        type="button"
+                        className="zf-btn"
+                        disabled={anyBusy}
+                        onClick={() => void clearMemoryProfile()}
+                        style={{
+                          color: 'var(--diff-del-text)',
+                          borderColor: 'var(--border-color)',
+                        }}
+                      >
+                        {profileBusy === 'clear' ? 'Clearing…' : 'Clear'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div
                 style={{

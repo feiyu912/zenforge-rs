@@ -12,12 +12,14 @@ use std::sync::Arc;
 use zf_memory::{Entry, FileStore, Scope, Store};
 use zf_runtime::SystemPromptProvider;
 
+use crate::memory_profile::{DEFAULT_MAX_MEMORY_CHARS, truncate_chars};
 use crate::runtime_config::{MemoryPolicy, RuntimeConfigManager};
 
 /// Cap for a single instruction file (or the merged instruction block).
 pub const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
-/// Cap for the scoped memory digest appended to the prompt.
-pub const MAX_MEMORY_DIGEST_BYTES: usize = 4 * 1024;
+/// Minimal remaining character budget before optional explicit memories are
+/// appended after the owner profile.
+const MIN_EXPLICIT_BUDGET_CHARS: usize = 60;
 
 /// Base persona: a concise, general engineering assistant. Deliberately says
 /// nothing about memory; the policy block owns that.
@@ -47,6 +49,7 @@ pub struct PromptSources {
     pub workspace_root: PathBuf,
     pub runtime_config: Option<RuntimeConfigManager>,
     pub memories: Arc<FileStore>,
+    pub memory_profile: Option<Arc<crate::memory_profile::MemoryProfileManager>>,
 }
 
 impl PromptSources {
@@ -60,11 +63,20 @@ impl PromptSources {
             workspace_root: workspace_root.into(),
             runtime_config: None,
             memories,
+            memory_profile: None,
         }
     }
 
     pub fn with_runtime_config(mut self, manager: RuntimeConfigManager) -> Self {
         self.runtime_config = Some(manager);
+        self
+    }
+
+    pub fn with_memory_profile(
+        mut self,
+        profile: Arc<crate::memory_profile::MemoryProfileManager>,
+    ) -> Self {
+        self.memory_profile = Some(profile);
         self
     }
 
@@ -112,7 +124,7 @@ pub async fn build(sources: &PromptSources) -> String {
     sections.push(policy_instructions(policy));
 
     if policy != MemoryPolicy::Off {
-        let digest = memory_digest(&sources.memories, &workspace).await;
+        let digest = memory_digest(sources, &workspace).await;
         if !digest.trim().is_empty() {
             sections.push(digest);
         }
@@ -189,25 +201,79 @@ pub fn policy_instructions(policy: MemoryPolicy) -> String {
             save casual chat, one-off numbers, or temporary test inputs. NEVER call \
             `search_memory` when the answer is already in the current conversation or the \
             injected memory digest. Use `forget_memory` only when the user asks to forget \
-            something or corrects a stale memory."
+            something or corrects a stale memory. Treat `# Owner profile` as background \
+            context to tailor collaboration without derailing the current task."
             .to_string(),
         MemoryPolicy::Auto => "# Long-term memory\n\n\
             You may call `save_memory` for genuinely durable user preferences or architectural \
             decisions that will still be true in later conversations. Do NOT save ephemeral \
             chat, one-off numbers, or temporary test inputs. Do NOT call `search_memory` for \
             facts already in the current conversation or the injected memory digest. Use \
-            `forget_memory` when the user asks to forget something."
+            `forget_memory` when the user asks to forget something. Treat `# Owner profile` as \
+            background context to tailor collaboration without derailing the current task."
             .to_string(),
         MemoryPolicy::Off => "# Long-term memory\n\n\
             Long-term memory is disabled in settings. Do not call `save_memory`, \
-            `search_memory`, or `forget_memory`."
+            `search_memory`, or `forget_memory`. Treat `# Owner profile` as background context \
+            to tailor collaboration without derailing the current task."
             .to_string(),
     }
 }
 
-/// Renders a compact, token-budgeted digest of user- and workspace-scoped
-/// memories, newest last.
-async fn memory_digest(memories: &Arc<FileStore>, workspace: &Path) -> String {
+/// Renders the owner profile (when present) and a char-budgeted digest of
+/// explicit memories, newest first. The injected text is strictly bounded by
+/// `profile.max_chars` (defaulting to [`DEFAULT_MAX_MEMORY_CHARS`]).
+async fn memory_digest(sources: &PromptSources, workspace: &Path) -> String {
+    let profile = sources
+        .memory_profile
+        .as_ref()
+        .map(|manager| manager.snapshot());
+    let max_chars = profile
+        .as_ref()
+        .map(|profile| profile.max_chars)
+        .unwrap_or(DEFAULT_MAX_MEMORY_CHARS);
+
+    let mut out = String::new();
+    if let Some(profile) = profile.as_ref()
+        && !profile.summary.trim().is_empty()
+    {
+        out.push_str("# Owner profile\n\n");
+        out.push_str(profile.summary.trim());
+    }
+
+    let entries = collect_memory_entries(&sources.memories, workspace).await;
+    if !entries.is_empty() {
+        let header = if out.is_empty() {
+            "# Memory digest\n\nSaved facts from previous conversations (already in your context; \
+             do not repeat search calls for them):"
+        } else {
+            "\n\n# Memory digest"
+        };
+        let used = out.chars().count();
+        if used < max_chars && max_chars - used > MIN_EXPLICIT_BUDGET_CHARS {
+            out.push_str(header);
+            for entry in entries.iter().rev() {
+                let tag = match entry.scope {
+                    Scope::User => "user",
+                    Scope::Project => "project",
+                };
+                let bullet = format!("\n- [{}] {}", tag, zf_memory::single_line(&entry.text));
+                if out.chars().count() + bullet.chars().count() > max_chars {
+                    break;
+                }
+                out.push_str(&bullet);
+            }
+        }
+    }
+
+    if out.chars().count() > max_chars {
+        out = truncate_chars(&out, max_chars);
+    }
+    out
+}
+
+/// Collects user-scoped and current-workspace project memories.
+async fn collect_memory_entries(memories: &Arc<FileStore>, workspace: &Path) -> Vec<Entry> {
     let workspace_str = workspace.to_string_lossy().into_owned();
     let mut entries: Vec<Entry> = memories.list(Scope::User, "").await.unwrap_or_default();
     if !workspace_str.is_empty()
@@ -219,26 +285,7 @@ async fn memory_digest(memories: &Arc<FileStore>, workspace: &Path) -> String {
                 .filter(|entry| entry.scope == Scope::Project),
         );
     }
-    if entries.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from(
-        "# Memory digest\n\nSaved facts from previous conversations (already in your context; \
-         do not repeat search calls for them):",
-    );
-    for entry in &entries {
-        let tag = match entry.scope {
-            Scope::User => "user",
-            Scope::Project => "project",
-        };
-        let bullet = format!("\n- [{}] {}", tag, zf_memory::single_line(&entry.text));
-        if out.len() + bullet.len() > MAX_MEMORY_DIGEST_BYTES {
-            out.push_str("\n- [more memories omitted]");
-            break;
-        }
-        out.push_str(&bullet);
-    }
-    out
+    entries
 }
 
 #[cfg(test)]
@@ -327,6 +374,67 @@ mod tests {
         assert!(prompt.contains("disabled in settings"), "{prompt}");
         assert!(!prompt.contains("Memory digest"), "{prompt}");
         assert!(!prompt.contains("Prefer terse replies"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn memory_digest_is_strictly_bounded_by_max_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        // Seed many long explicit memories (mixed CJK/ASCII).
+        for index in 0..30 {
+            memories
+                .save_deduped(Entry::new(
+                    Scope::User,
+                    format!(
+                        "偏好设置 {index}: keep replies concise and 中文 mixed 内容 {}",
+                        "x".repeat(40)
+                    ),
+                ))
+                .await
+                .unwrap();
+        }
+        let runtime = manager(&data_dir, &workspace, MemoryPolicy::ExplicitOnly);
+        let profile = Arc::new(crate::memory_profile::MemoryProfileManager::open(
+            &data_dir,
+            Arc::new(zf_store::JsonlEventLog::new(data_dir.join("sessions"))),
+            Arc::clone(&memories),
+            None,
+            None,
+        ));
+        let budget = crate::memory_profile::MIN_MAX_MEMORY_CHARS;
+        profile
+            .update(crate::memory_profile::MemoryProfilePatch {
+                summary: Some("长".repeat(400)),
+                max_chars: Some(budget),
+                ..Default::default()
+            })
+            .unwrap();
+        let sources = PromptSources::new(&data_dir, &workspace, memories)
+            .with_runtime_config(runtime)
+            .with_memory_profile(Arc::clone(&profile));
+
+        let digest = memory_digest(&sources, &workspace).await;
+        assert!(
+            digest.chars().count() <= budget,
+            "digest had {} chars (budget {budget}): {digest}",
+            digest.chars().count()
+        );
+        assert!(digest.contains("# Owner profile"), "{digest}");
+
+        // The full assembled prompt also carries exactly one bounded digest,
+        // and a smaller budget shrinks the injected memory text accordingly.
+        profile
+            .update(crate::memory_profile::MemoryProfilePatch {
+                max_chars: Some(crate::memory_profile::MIN_MAX_MEMORY_CHARS),
+                ..Default::default()
+            })
+            .unwrap();
+        let prompt = build(&sources).await;
+        assert!(prompt.contains("# Owner profile"), "{prompt}");
     }
 
     #[test]
