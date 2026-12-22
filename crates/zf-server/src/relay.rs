@@ -501,8 +501,13 @@ impl RelayManager {
                     if self.generation() == generation {
                         let tx = tx.clone();
                         let sessions = Arc::clone(&self.ws_sessions);
+                        let (command_tx, command_rx) = mpsc::unbounded_channel::<WsCommand>();
+                        sessions
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(open.cid.clone(), command_tx);
                         tokio::spawn(async move {
-                            bridge_ws(tx, sessions, local_port, open).await;
+                            bridge_ws(tx, sessions, local_port, open, command_rx).await;
                         });
                     } else {
                         let cid = open.cid;
@@ -814,6 +819,7 @@ async fn bridge_ws(
     sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<WsCommand>>>>,
     local_port: u16,
     open: WsOpen,
+    mut command_rx: mpsc::UnboundedReceiver<WsCommand>,
 ) {
     let path = if open.path.starts_with('/') {
         open.path.clone()
@@ -827,6 +833,10 @@ async fn bridge_ws(
         ) {
             Ok(request) => request,
             Err(error) => {
+                sessions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&open.cid);
                 send_ws_open_error(&tx, &open.cid, &error.to_string());
                 return;
             }
@@ -844,16 +854,14 @@ async fn bridge_ws(
     let (mut local, _) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
         Err(error) => {
+            sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&open.cid);
             send_ws_open_error(&tx, &open.cid, &error.to_string());
             return;
         }
     };
-
-    let (command_tx, mut command_rx) = mpsc::unbounded_channel::<WsCommand>();
-    sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(open.cid.clone(), command_tx);
 
     let cid = open.cid.clone();
     loop {

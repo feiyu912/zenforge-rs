@@ -1162,6 +1162,7 @@ export class WebSocketMux {
   private runId: string | null = null;
   private backoff = 500;
   private reconnectTimer: number | undefined;
+  private pingTimer: number | undefined;
   private closed = false;
   private pendingRunSub: string | null = null;
 
@@ -1179,6 +1180,12 @@ export class WebSocketMux {
 
     ws.onopen = () => {
       this.backoff = 500;
+      if (this.pingTimer) window.clearInterval(this.pingTimer);
+      this.pingTimer = window.setInterval(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send('ping');
+        }
+      }, 25_000);
       this.onOpen?.();
       for (const stream of this.subscribedSnapshots) {
         this.sendFrame({ op: 'subscribe', id: `sub-${stream}`, stream });
@@ -1202,6 +1209,10 @@ export class WebSocketMux {
     };
 
     ws.onclose = () => {
+      if (this.pingTimer) {
+        window.clearInterval(this.pingTimer);
+        this.pingTimer = undefined;
+      }
       this.ws = null;
       if (this.closed) return;
       const delay = this.backoff;
