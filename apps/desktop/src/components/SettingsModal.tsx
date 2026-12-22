@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brain, ChevronDown, ChevronRight, Cpu, X } from 'lucide-react';
+import {
+  Brain,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Globe,
+  Palette,
+  Smartphone,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import QRCode from 'qrcode';
 import { InfraPanel } from './InfraPanel';
 import {
@@ -57,13 +67,13 @@ const THEMES: Array<{
 
 const DEFAULT_RELAY_URL = 'https://zenforge-relay.woixuexi1314.workers.dev';
 
-const NAV: Array<{ id: SectionId; label: string; icon?: typeof Brain }> = [
-  { id: 'appearance', label: 'Appearance' },
-  { id: 'models', label: 'Models' },
+const NAV: Array<{ id: SectionId; label: string; icon: typeof Brain }> = [
+  { id: 'appearance', label: 'Appearance', icon: Palette },
+  { id: 'models', label: 'Models', icon: Sparkles },
   { id: 'memory', label: 'Memory', icon: Brain },
-  { id: 'web-search', label: 'Web Search' },
+  { id: 'web-search', label: 'Web Search', icon: Globe },
   { id: 'infra', label: 'Infra', icon: Cpu },
-  { id: 'devices', label: 'Devices' },
+  { id: 'devices', label: 'Devices', icon: Smartphone },
 ];
 
 const MEMORY_POLICIES: Array<{
