@@ -827,7 +827,8 @@ async fn build_state(
     ));
     // The system prompt is rebuilt at the start of every new run so newly
     // saved memories, edited AGENTS.md / CLAUDE.md files and policy changes
-    // take effect without restarting the server.
+    // take effect without restarting the server. The layered provider also
+    // carries the static prefix metadata used for prompt caching.
     let prompt_sources = zf_server::prompt_builder::PromptSources::new(
         &args.data_dir,
         workspace,
@@ -835,26 +836,46 @@ async fn build_state(
     )
     .with_runtime_config(runtime_config_manager.clone())
     .with_memory_profile(Arc::clone(&memory_profile));
-    let provider = zf_server::prompt_builder::provider(prompt_sources);
-    let provider: zf_runtime::SystemPromptProvider = match skills_prompt {
+    let layered = zf_server::prompt_builder::layered_provider(prompt_sources);
+    let layered: zf_runtime::LayeredSystemPromptProvider = match skills_prompt {
         Some(skills) => {
-            let dynamic = Arc::clone(&provider);
+            let dynamic = Arc::clone(&layered);
             Arc::new(move || {
                 let dynamic = Arc::clone(&dynamic);
                 let skills = skills.clone();
                 Box::pin(async move {
-                    let mut prompt = dynamic().await;
-                    if !prompt.is_empty() {
-                        prompt.push_str("\n\n");
+                    let mut assembly = dynamic().await;
+                    if !assembly.prompt.is_empty() {
+                        assembly.prompt.push_str("\n\n");
                     }
-                    prompt.push_str(&skills);
-                    prompt
+                    assembly.prompt.push_str(&skills);
+                    assembly
                 })
             })
         }
-        None => provider,
+        None => layered,
     };
-    runner = runner.with_system_prompt_provider(provider);
+    runner = runner.with_layered_system_prompt_provider(layered);
+
+    // Live auto-compaction: read the 3-strategy config and current model
+    // context window on every step boundary so settings changes apply
+    // immediately. The context window falls back to 128k when unset.
+    let compaction_runtime = runtime_config_manager.clone();
+    let compaction_model = model_config.clone();
+    let auto_compaction: zf_runtime::AutoCompactionProvider = Arc::new(move || {
+        let snapshot = compaction_runtime.snapshot();
+        let context_window = {
+            let window = compaction_model.snapshot().context_window;
+            if window > 0 { window as usize } else { 128_000 }
+        };
+        let cfg = zf_compaction::AutoCompactionConfig {
+            trigger_ratio: snapshot.auto_compaction_threshold,
+            strategy: snapshot.compaction_strategy,
+            ..zf_compaction::AutoCompactionConfig::default()
+        };
+        (cfg, context_window)
+    });
+    runner = runner.with_auto_compaction_provider(auto_compaction);
 
     let goals: Arc<dyn zf_goals::GoalStore> = Arc::new(
         zf_goals::JsonlGoalStore::open(args.data_dir.join("goals.jsonl"))

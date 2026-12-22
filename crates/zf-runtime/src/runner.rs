@@ -7,7 +7,10 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
-use zf_compaction::{CompactRequest, Compactor, Reason, is_overflow_error};
+use zf_compaction::{
+    AutoCompactionConfig, AutoCompactionController, CompactRequest, Compactor, Estimator,
+    HeuristicEstimator, Reason, is_overflow_error,
+};
 use zf_core::{
     Config, Event, EventRecord, ImageAttachment, Message, Result, Role, RunBudget, RunId,
     TokenUsage, ToolCall, ToolSpec, ZfError,
@@ -45,6 +48,36 @@ pub type SystemPromptProvider = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> + Send + Sync,
 >;
 
+/// A layered system prompt assembled for a new run: the full prompt text plus
+/// the cache metadata derived from its byte-stable static prefix.
+#[derive(Debug, Clone)]
+pub struct PromptAssembly {
+    pub prompt: String,
+    pub static_prefix_bytes: usize,
+    pub prefix_hash: String,
+}
+
+/// Computes a layered system prompt for a new run, carrying the static prefix
+/// metadata needed to reuse the provider's prompt cache across turns.
+pub type LayeredSystemPromptProvider = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = PromptAssembly> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Supplies the live auto-compaction configuration and the model context
+/// window at each step boundary, so threshold tweaks and strategy changes
+/// take effect without restarting the runner.
+pub type AutoCompactionProvider = Arc<dyn Fn() -> (AutoCompactionConfig, usize) + Send + Sync>;
+
+/// Prompt-cache metadata carried from prompt assembly into every model call
+/// of a drive, so providers can attach cache breakpoints / keys.
+#[derive(Debug, Clone, Default)]
+struct PromptCacheMetadata {
+    prefix_bytes: Option<usize>,
+    cache_key: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct RunOutcome {
     pub run_id: RunId,
@@ -81,9 +114,17 @@ pub struct Runner {
     /// overrides `system_prompt` with fresh content (memory, workspace
     /// instructions, policy).
     system_prompt_provider: Option<SystemPromptProvider>,
+    /// Layered provider evaluated at the start of every new run. When set, it
+    /// wins over `system_prompt_provider` / `system_prompt` and additionally
+    /// supplies the static prefix byte count and prefix hash used as prompt
+    /// cache metadata on every model call.
+    layered_prompt_provider: Option<LayeredSystemPromptProvider>,
     /// Automatic context compaction: pressure checks at each step boundary
     /// and recovery from provider context-overflow failures.
     compactor: Option<Arc<Compactor>>,
+    /// Live source of the 3-strategy auto-compaction configuration and the
+    /// model context window, consulted at every step boundary.
+    auto_compaction_provider: Option<AutoCompactionProvider>,
     /// Upper bound on how many consecutive read-only tool calls run
     /// concurrently within one model turn. Always at least one.
     max_tool_concurrency: usize,
@@ -119,7 +160,9 @@ impl Runner {
             streaming: false,
             system_prompt: None,
             system_prompt_provider: None,
+            layered_prompt_provider: None,
             compactor: None,
+            auto_compaction_provider: None,
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
             hooks: None,
             redactor: None,
@@ -234,6 +277,23 @@ impl Runner {
         self
     }
 
+    /// Registers a layered system-prompt provider evaluated at the start of
+    /// every new run.
+    ///
+    /// Its assembled prompt becomes the run's system message, and the static
+    /// prefix metadata it carries (`static_prefix_bytes`, `prefix_hash`) is
+    /// attached to every [`CompletionRequest`] so providers can reuse the
+    /// cached prefix across turns. When set, this wins over
+    /// [`Runner::with_system_prompt_provider`] and
+    /// [`Runner::with_system_prompt`].
+    pub fn with_layered_system_prompt_provider(
+        mut self,
+        provider: LayeredSystemPromptProvider,
+    ) -> Self {
+        self.layered_prompt_provider = Some(provider);
+        self
+    }
+
     /// Installs automatic context compaction.
     ///
     /// At every step boundary the runner measures the prospective request
@@ -243,6 +303,18 @@ impl Runner {
     /// [`zf_compaction::Policy::max_overflow_retries`].
     pub fn with_compaction(mut self, compactor: Arc<Compactor>) -> Self {
         self.compactor = Some(compactor);
+        self
+    }
+
+    /// Installs the 3-strategy auto-compaction framework.
+    ///
+    /// At every step boundary the runner asks `provider` for the current
+    /// [`AutoCompactionConfig`] and model context window. When estimated
+    /// usage crosses the configured trigger ratio, the matching
+    /// [`AutoCompactionController`] strategy compacts the conversation and
+    /// the rewritten history is checkpointed before the next model call.
+    pub fn with_auto_compaction_provider(mut self, provider: AutoCompactionProvider) -> Self {
+        self.auto_compaction_provider = Some(provider);
         self
     }
 
@@ -412,15 +484,26 @@ impl Runner {
         images: Vec<ImageAttachment>,
     ) -> Result<RunOutcome> {
         let mut seq = 0u64;
-        let extra = match &self.system_prompt_provider {
-            Some(provider) => Some(provider().await),
-            None => self.system_prompt.clone(),
-        }
-        .map(|extra| extra.trim().to_string())
-        .filter(|extra| !extra.is_empty());
-        let system = match extra {
-            Some(extra) => format!("{BASE_SYSTEM_PROMPT}\n\n{extra}"),
-            None => BASE_SYSTEM_PROMPT.to_string(),
+        let (system, cache_meta) = if let Some(provider) = &self.layered_prompt_provider {
+            let assembly = provider().await;
+            let meta = PromptCacheMetadata {
+                prefix_bytes: (assembly.static_prefix_bytes > 0)
+                    .then_some(assembly.static_prefix_bytes),
+                cache_key: (!assembly.prefix_hash.is_empty()).then_some(assembly.prefix_hash),
+            };
+            (assembly.prompt, meta)
+        } else {
+            let extra = match &self.system_prompt_provider {
+                Some(provider) => Some(provider().await),
+                None => self.system_prompt.clone(),
+            }
+            .map(|extra| extra.trim().to_string())
+            .filter(|extra| !extra.is_empty());
+            let system = match extra {
+                Some(extra) => format!("{BASE_SYSTEM_PROMPT}\n\n{extra}"),
+                None => BASE_SYSTEM_PROMPT.to_string(),
+            };
+            (system, PromptCacheMetadata::default())
         };
         let mut messages = vec![
             Message::system(system),
@@ -443,7 +526,14 @@ impl Runner {
         let cancel = self.pre_register(&run_id);
         let budget = budget.unwrap_or_else(|| self.budget.clone());
         let result = self
-            .drive(&run_id, &mut seq, &mut messages, cancel.token(), &budget)
+            .drive(
+                &run_id,
+                &mut seq,
+                &mut messages,
+                cancel.token(),
+                &budget,
+                &cache_meta,
+            )
             .await;
         self.trace_run_end(&run_id, &result);
         let (content, usage) = result?;
@@ -516,6 +606,7 @@ impl Runner {
                 &mut messages,
                 cancel.token(),
                 &self.budget,
+                &PromptCacheMetadata::default(),
             )
             .await;
         self.trace_run_end(run_id, &result);
@@ -597,7 +688,14 @@ impl Runner {
 
         let cancel = self.pre_register(run_id);
         let result = self
-            .drive(run_id, &mut seq, &mut messages, cancel.token(), &budget)
+            .drive(
+                run_id,
+                &mut seq,
+                &mut messages,
+                cancel.token(),
+                &budget,
+                &PromptCacheMetadata::default(),
+            )
             .await;
         self.trace_run_end(run_id, &result);
         let (content, usage) = result?;
@@ -659,6 +757,7 @@ impl Runner {
                 &mut messages,
                 cancel.token(),
                 &self.budget,
+                &PromptCacheMetadata::default(),
             )
             .await;
         self.trace_run_end(&run_id, &result);
@@ -689,6 +788,7 @@ impl Runner {
         messages: &mut Vec<Message>,
         cancel: &CancellationToken,
         budget: &RunBudget,
+        cache_meta: &PromptCacheMetadata,
     ) -> Result<(String, TokenUsage)> {
         let tool_specs = self.tool_specs();
         let run_input = messages
@@ -742,6 +842,46 @@ impl Runner {
                 }
             }
 
+            // The 3-strategy auto-compaction framework runs at this step
+            // boundary too. The provider supplies live config and the model
+            // context window, so threshold/strategy changes apply immediately.
+            if let Some(provider) = &self.auto_compaction_provider {
+                let (cfg, context_window) = provider();
+                let estimator = HeuristicEstimator::default();
+                let used_tokens = (estimator.estimate_messages(messages)
+                    + estimator.estimate_tools(&tool_specs))
+                    as usize;
+                let controller = AutoCompactionController::new(cfg);
+                if controller.should_compact(used_tokens, context_window) {
+                    let (compacted, report) = controller.compact(messages, context_window);
+                    if report.saved_tokens > 0 {
+                        *messages = compacted;
+                        let compacted_seq = self
+                            .emit(
+                                seq,
+                                run_id,
+                                Event::ContextCompacted {
+                                    id: format!("auto-{run_id}-{step}"),
+                                    reason: format!("{:?}", report.strategy_used),
+                                    step,
+                                    tokens_before: report.before_tokens as u64,
+                                    tokens_after: report.after_tokens as u64,
+                                    shadowed_messages: report.dropped_messages,
+                                    pruned_results: report.pruned_tool_outputs,
+                                },
+                            )
+                            .await?;
+                        self.checkpoint(
+                            run_id,
+                            compacted_seq,
+                            CheckpointState::ModelTurn,
+                            messages,
+                        )
+                        .await?;
+                    }
+                }
+            }
+
             let mut overflow_retries = 0u32;
             let response = loop {
                 self.emit(
@@ -753,8 +893,14 @@ impl Runner {
                 )
                 .await?;
 
-                let request =
+                let mut request =
                     CompletionRequest::new(messages.clone()).with_tools(tool_specs.clone());
+                if let Some(prefix_bytes) = cache_meta.prefix_bytes {
+                    request = request.with_cache_prefix_bytes(prefix_bytes);
+                }
+                if let Some(cache_key) = &cache_meta.cache_key {
+                    request = request.with_prompt_cache_key(cache_key.clone());
+                }
                 let completed = if self.streaming {
                     // Drive the streamed call and the delta forwarding together so
                     // cancellation still interrupts the model future, while each
@@ -3195,5 +3341,176 @@ mod tests {
 
         let outcome = runner.run("go").await.unwrap();
         assert_eq!(outcome.content, "uncapped");
+    }
+
+    /// A model client that records every `CompletionRequest` it receives and
+    /// replies from a scripted list, so tests can assert on request metadata
+    /// and on the message payload across turns.
+    struct RecordingModel {
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        scripted: Mutex<std::collections::VecDeque<CompletionResponse>>,
+    }
+
+    impl RecordingModel {
+        fn new(
+            requests: Arc<Mutex<Vec<CompletionRequest>>>,
+            responses: Vec<CompletionResponse>,
+        ) -> Self {
+            Self {
+                requests,
+                scripted: Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for RecordingModel {
+        async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+            self.requests.lock().unwrap().push(request);
+            self.scripted
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ZfError::Model("recording model script exhausted".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_forwards_layered_prompt_cache_metadata_to_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let model = Arc::new(RecordingModel::new(
+            Arc::clone(&requests),
+            vec![CompletionResponse::text("ok")],
+        ));
+        let runner = Runner::new(
+            model,
+            ToolRegistry::new(),
+            Arc::new(JsonlEventLog::new(dir.path().join("sessions"))),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        )
+        .with_layered_system_prompt_provider(Arc::new(|| {
+            Box::pin(async {
+                PromptAssembly {
+                    prompt: "You are a cached agent.".to_string(),
+                    static_prefix_bytes: 23,
+                    prefix_hash: "deadbeefcafef00d".to_string(),
+                }
+            })
+        }));
+
+        runner.run("hello").await.unwrap();
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "one model call expected");
+        assert_eq!(recorded[0].cache_prefix_bytes, Some(23));
+        assert_eq!(
+            recorded[0].prompt_cache_key.as_deref(),
+            Some("deadbeefcafef00d")
+        );
+        // The layered prompt becomes the run's system message.
+        assert_eq!(recorded[0].messages[0].role, Role::System);
+        assert_eq!(recorded[0].messages[0].content, "You are a cached agent.");
+    }
+
+    /// A tool that returns a very large payload, so auto-compaction has
+    /// something to prune once its output enters the conversation.
+    struct BulkyTool;
+
+    #[async_trait::async_trait]
+    impl Tool for BulkyTool {
+        fn name(&self) -> &str {
+            "bulky"
+        }
+        fn description(&self) -> &str {
+            "returns a large payload"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String> {
+            Ok("B".repeat(4000))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_auto_compacts_when_threshold_crossed() {
+        use zf_compaction::CompactionStrategyKind;
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let model = Arc::new(RecordingModel::new(
+            Arc::clone(&requests),
+            vec![
+                CompletionResponse::with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        call_id: "c1".into(),
+                        name: "bulky".into(),
+                        args: serde_json::json!({}),
+                    }],
+                ),
+                CompletionResponse::text("done"),
+            ],
+        ));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(BulkyTool));
+
+        // A tiny window with a strict threshold ensures the ~1000-token bulky
+        // tool output crosses the trigger and compaction fires before the next
+        // model call. The full-overview strategy collapses the history to the
+        // system message, a structured overview and the latest user turn, so
+        // the bulky payload is guaranteed to shrink regardless of turn layout.
+        let provider: AutoCompactionProvider = Arc::new(|| {
+            (
+                AutoCompactionConfig {
+                    enabled: true,
+                    trigger_ratio: 0.5,
+                    target_ratio: 0.2,
+                    strategy: CompactionStrategyKind::FullOverviewSummary,
+                    keep_recent_turns: 1,
+                    max_tool_output_chars: 100,
+                },
+                1000,
+            )
+        });
+        let runner = Runner::new(
+            model,
+            tools,
+            Arc::new(JsonlEventLog::new(dir.path().join("sessions"))),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        )
+        .with_auto_compaction_provider(provider);
+
+        let outcome = runner.run("run the bulky tool").await.unwrap();
+        assert_eq!(outcome.content, "done");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "tool turn + completion");
+
+        // The bulky tool result (4000 chars) is present in the second request
+        // only if compaction did not fire; after compaction the history is
+        // collapsed and the full payload is gone.
+        let has_full_bulky = |req: &CompletionRequest| {
+            req.messages
+                .iter()
+                .any(|m| m.role == Role::Tool && m.content.len() >= 4000)
+        };
+        assert!(
+            !has_full_bulky(&recorded[1]),
+            "auto-compaction must shrink the bulky tool output before the next turn"
+        );
+        let second_payload: usize = recorded[1].messages.iter().map(|m| m.content.len()).sum();
+        assert!(
+            second_payload < 3000,
+            "compacted payload should be far smaller than the 4000-char tool output ({second_payload})"
+        );
     }
 }

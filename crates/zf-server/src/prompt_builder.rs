@@ -114,6 +114,25 @@ pub fn provider(sources: PromptSources) -> SystemPromptProvider {
     })
 }
 
+/// Builds a [`zf_runtime::LayeredSystemPromptProvider`] that assembles a fresh
+/// layered prompt for every new run from `sources`, carrying the static prefix
+/// metadata (byte length and prefix hash) so the runner can attach prompt-cache
+/// hints to each model call.
+pub fn layered_provider(sources: PromptSources) -> zf_runtime::LayeredSystemPromptProvider {
+    let sources = Arc::new(sources);
+    Arc::new(move || {
+        let sources = Arc::clone(&sources);
+        Box::pin(async move {
+            let layered = build_layered(&sources).await;
+            zf_runtime::PromptAssembly {
+                prompt: layered.combined(),
+                static_prefix_bytes: layered.static_prefix_bytes(),
+                prefix_hash: layered.prefix_hash,
+            }
+        })
+    })
+}
+
 /// Assembles one system prompt from the live sources.
 pub async fn build(sources: &PromptSources) -> String {
     build_layered(sources).await.combined()
@@ -581,5 +600,32 @@ mod tests {
         let prompt = build(&sources).await;
         assert!(prompt.contains("### team-style"), "{prompt}");
         assert!(prompt.contains("Follow the team style."), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn layered_provider_carries_prefix_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        let runtime = manager(&data_dir, &workspace, MemoryPolicy::ExplicitOnly);
+        let sources = PromptSources::new(&data_dir, &workspace, Arc::clone(&memories))
+            .with_runtime_config(runtime);
+
+        let provider = layered_provider(sources);
+        let assembly = provider().await;
+
+        let expected = build_layered(
+            &PromptSources::new(&data_dir, &workspace, Arc::clone(&memories))
+                .with_runtime_config(manager(&data_dir, &workspace, MemoryPolicy::ExplicitOnly)),
+        )
+        .await;
+        assert_eq!(assembly.prompt, expected.combined());
+        assert_eq!(assembly.static_prefix_bytes, expected.static_prefix_bytes());
+        assert_eq!(assembly.prefix_hash, expected.prefix_hash);
+        assert_eq!(assembly.prefix_hash.len(), 16);
+        assert!(assembly.static_prefix_bytes > 0);
     }
 }
