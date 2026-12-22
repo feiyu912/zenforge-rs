@@ -474,17 +474,22 @@ export function SettingsModal({
   }, [open, section]);
 
   useEffect(() => {
-    if (!open || section !== 'devices' || !relay?.enabled || relay.state !== 'connecting') return;
-    const timer = window.setInterval(() => {
+    if (!open || section !== 'devices' || !relay?.enabled) return;
+    const poll = () => {
       api
         .relayConfig()
         .then((cfg) => setRelay(cfg))
         .catch(() => {
           // Ignore transient poll errors; next poll retries.
         });
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [open, section, relay?.enabled, relay?.state]);
+    };
+    const initial = window.setTimeout(poll, 450);
+    const timer = window.setInterval(poll, 2500);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
+  }, [open, section, relay?.enabled]);
 
   // URL encoded into the "Scan on Phone" QR; embeds the one-time pairing code
   // when available so scanning auto-pairs the phone.
