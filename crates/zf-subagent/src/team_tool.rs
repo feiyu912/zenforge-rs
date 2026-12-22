@@ -210,6 +210,7 @@ async fn run_task(
             spec: TeamRunTool::spec_for(&spec.role),
             task: prompt,
             kind: Some("team".to_string()),
+            spawn_depth: 0,
         })
         .await;
     let lease = lease;

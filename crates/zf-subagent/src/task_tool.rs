@@ -128,6 +128,7 @@ impl Tool for TaskTool {
                         spec,
                         task: task.to_string(),
                         kind: Some("subagent".to_string()),
+                        spawn_depth: self.orchestrator.current_depth(),
                     },
                 )
                 .await
@@ -140,6 +141,7 @@ impl Tool for TaskTool {
                     spec,
                     task: task.to_string(),
                     kind: Some("subagent".to_string()),
+                    spawn_depth: self.orchestrator.current_depth(),
                 })
                 .await
                 .map_err(|error| ZfError::Tool(format!("subagent run failed: {error}")))?,

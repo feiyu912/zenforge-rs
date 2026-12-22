@@ -2727,6 +2727,7 @@ dependencies = [
  "zf-compaction",
  "zf-core",
  "zf-hooks",
+ "zf-memory",
  "zf-model",
  "zf-policy",
  "zf-redact",

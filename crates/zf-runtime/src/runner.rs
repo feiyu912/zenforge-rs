@@ -16,6 +16,7 @@ use zf_core::{
     TokenUsage, ToolCall, ToolSpec, ZfError,
 };
 use zf_hooks::{Engine, HookDecision, ToolHook, run_tool_hook};
+use zf_memory::SessionMemory;
 use zf_model::{CompletionRequest, ModelClient, StreamDelta};
 use zf_policy::Decision as PolicyDecision;
 use zf_redact::{Redactor, redact_json};
@@ -40,6 +41,17 @@ const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 8;
 
 /// The system message every new run starts with.
 const BASE_SYSTEM_PROMPT: &str = "You are a helpful agent. Use tools when needed.";
+
+/// Longest goal, in characters, copied from the opening user prompt into the
+/// session memory scratchpad.
+const SESSION_GOAL_MAX_CHARS: usize = 240;
+
+/// Character budget of the rendered session memory block inserted after
+/// compaction.
+const SESSION_MEMORY_RENDER_BUDGET: usize = 400;
+
+/// File name of the per-run session memory scratchpad.
+const SESSION_MEMORY_FILE: &str = "session-memory.json";
 
 /// Computes the extra system-prompt text for a new run at the moment it
 /// starts, so the prompt always reflects current memory, workspace
@@ -385,6 +397,7 @@ impl Runner {
         run_id: &RunId,
         seq: &mut u64,
         messages: &mut Vec<Message>,
+        memory: &mut SessionMemory,
     ) -> Result<bool> {
         let pending = {
             let mut map = self.lock_steers();
@@ -393,8 +406,14 @@ impl Runner {
         if pending.is_empty() {
             return Ok(false);
         }
+        let mut recorded = false;
         for message in pending {
             messages.push(Message::user(format!("[User mid-run steering] {message}")));
+            let fact = format!("User steering: {}", clip_single_line(&message, 160));
+            if !fact_is_present(memory, &fact) {
+                memory.add_fact(fact);
+                recorded = true;
+            }
             self.emit(
                 seq,
                 run_id,
@@ -404,6 +423,9 @@ impl Runner {
                 },
             )
             .await?;
+        }
+        if recorded {
+            self.save_session_memory(run_id, memory);
         }
         Ok(true)
     }
@@ -803,6 +825,11 @@ impl Runner {
             Some(redactor) => redactor.redact_str(&run_input),
             None => run_input.clone(),
         };
+        let mut session_memory = self.load_session_memory(run_id);
+        if session_memory.goal.trim().is_empty() && !run_input.trim().is_empty() {
+            session_memory.goal = clip_single_line(&run_input, SESSION_GOAL_MAX_CHARS);
+            self.save_session_memory(run_id, &session_memory);
+        }
         self.trace(
             "run.started",
             run_id,
@@ -819,7 +846,8 @@ impl Runner {
             if let Some(error) = wall_time_exceeded(budget, started_at) {
                 return self.fail(run_id, seq, messages, error).await;
             }
-            self.apply_pending_steers(run_id, seq, messages).await?;
+            self.apply_pending_steers(run_id, seq, messages, &mut session_memory)
+                .await?;
 
             // Automatic pressure compaction runs at this step boundary.
             if let Some(compactor) = &self.compactor {
@@ -831,7 +859,17 @@ impl Runner {
                 let pressure = compactor.evaluate(system_tokens, &tool_specs, messages);
                 if pressure.should_compact {
                     match self
-                        .compact(run_id, seq, messages, &run_input, step, Reason::Pressure)
+                        .compact(
+                            run_id,
+                            seq,
+                            messages,
+                            CompactArgs {
+                                run_input: &run_input,
+                                step,
+                                reason: Reason::Pressure,
+                            },
+                            &mut session_memory,
+                        )
                         .await
                     {
                         Ok(()) => {}
@@ -856,6 +894,7 @@ impl Runner {
                     let (compacted, report) = controller.compact(messages, context_window);
                     if report.saved_tokens > 0 {
                         *messages = compacted;
+                        inject_session_memory(messages, &session_memory);
                         let compacted_seq = self
                             .emit(
                                 seq,
@@ -878,6 +917,7 @@ impl Runner {
                             messages,
                         )
                         .await?;
+                        self.save_session_memory(run_id, &session_memory);
                     }
                 }
             }
@@ -962,7 +1002,17 @@ impl Runner {
                         }
                         overflow_retries += 1;
                         if let Err(error) = self
-                            .compact(run_id, seq, messages, &run_input, step, Reason::Overflow)
+                            .compact(
+                                run_id,
+                                seq,
+                                messages,
+                                CompactArgs {
+                                    run_input: &run_input,
+                                    step,
+                                    reason: Reason::Overflow,
+                                },
+                                &mut session_memory,
+                            )
                             .await
                         {
                             return self.fail(run_id, seq, messages, error).await;
@@ -992,7 +1042,10 @@ impl Runner {
 
             if response.tool_calls.is_empty() {
                 messages.push(Message::assistant(response.content.clone()));
-                if self.apply_pending_steers(run_id, seq, messages).await? {
+                if self
+                    .apply_pending_steers(run_id, seq, messages, &mut session_memory)
+                    .await?
+                {
                     continue;
                 }
                 let completed_seq = self
@@ -1019,8 +1072,11 @@ impl Runner {
                     seq,
                     messages,
                     response.tool_calls,
-                    cancel,
-                    &mut progress,
+                    &mut TurnContext {
+                        cancel,
+                        progress: &mut progress,
+                        session_memory: &mut session_memory,
+                    },
                 )
                 .await?
             {
@@ -1056,9 +1112,8 @@ impl Runner {
         run_id: &RunId,
         seq: &mut u64,
         messages: &mut Vec<Message>,
-        run_input: &str,
-        step: u32,
-        reason: Reason,
+        args: CompactArgs<'_>,
+        session_memory: &mut SessionMemory,
     ) -> Result<()> {
         let Some(compactor) = self.compactor.as_ref() else {
             return Ok(());
@@ -1067,14 +1122,15 @@ impl Runner {
             .compact(CompactRequest {
                 id: None,
                 run_id: run_id.0.clone(),
-                run_input: run_input.to_string(),
-                step,
-                reason,
+                run_input: args.run_input.to_string(),
+                step: args.step,
+                reason: args.reason,
                 messages: messages.clone(),
             })
             .await
             .map_err(|error| ZfError::Run(format!("compaction failed: {error}")))?;
         *messages = result.messages;
+        inject_session_memory(messages, session_memory);
         let compacted_seq = self
             .emit(
                 seq,
@@ -1090,8 +1146,35 @@ impl Runner {
                 },
             )
             .await?;
+        self.save_session_memory(run_id, session_memory);
         self.checkpoint(run_id, compacted_seq, CheckpointState::ModelTurn, messages)
             .await
+    }
+
+    /// Path of the per-run session memory scratchpad alongside the run's
+    /// event log.
+    fn session_memory_path(&self, run_id: &RunId) -> Option<std::path::PathBuf> {
+        self.event_log
+            .sessions_root()
+            .map(|root| root.join(&run_id.0).join(SESSION_MEMORY_FILE))
+    }
+
+    /// Loads the run's scratchpad from disk when it exists, falling back to an
+    /// empty default so a missing, unreadable or corrupt file never fails a
+    /// drive.
+    fn load_session_memory(&self, run_id: &RunId) -> SessionMemory {
+        self.session_memory_path(run_id)
+            .and_then(|path| SessionMemory::load_from_file(&path).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists the run's scratchpad; best-effort, since a failed write must
+    /// never fail the run itself.
+    fn save_session_memory(&self, run_id: &RunId, memory: &SessionMemory) {
+        let Some(path) = self.session_memory_path(run_id) else {
+            return;
+        };
+        let _ = memory.save_to_file(&path);
     }
 
     /// Emits the failure terminal event, checkpoints the run as failed and
@@ -1157,9 +1240,11 @@ impl Runner {
         seq: &mut u64,
         messages: &mut Vec<Message>,
         calls: Vec<ToolCall>,
-        cancel: &CancellationToken,
-        progress: &mut RunProgress,
+        turn: &mut TurnContext<'_>,
     ) -> Result<Option<(String, TokenUsage)>> {
+        let cancel = turn.cancel;
+        let progress = &mut *turn.progress;
+        let session_memory = &mut *turn.session_memory;
         let started_at = progress.started_at;
         let budget = &progress.budget;
         if let Some(max) = budget.max_tool_calls {
@@ -1180,6 +1265,7 @@ impl Runner {
         // recorded as an error result and takes no further part.
         let mut call_flags: Vec<bool> = Vec::with_capacity(calls.len());
         let mut auth: Vec<Option<String>> = Vec::with_capacity(calls.len());
+        let mut memory_dirty = false;
         for call in &calls {
             call_flags.push(self.is_read_only_call(call));
             self.emit(
@@ -1238,8 +1324,10 @@ impl Runner {
                             self.run_authorized(run_id, call).await
                         }
                     };
+                    let ok = !result.is_error;
                     self.finish_call(seq, run_id, messages, call, result, hooks)
                         .await?;
+                    record_tool_file(call, ok, session_memory, &mut memory_dirty);
                 }
             } else {
                 let index = range.start;
@@ -1259,9 +1347,14 @@ impl Runner {
                         }
                     },
                 };
+                let ok = !result.is_error;
                 self.finish_call(seq, run_id, messages, call, result, hooks)
                     .await?;
+                record_tool_file(call, ok, session_memory, &mut memory_dirty);
             }
+        }
+        if memory_dirty {
+            self.save_session_memory(run_id, session_memory);
         }
         Ok(None)
     }
@@ -1698,6 +1791,20 @@ struct ToolResult {
     is_error: bool,
 }
 
+/// The inputs a legacy compaction pass needs beyond the conversation itself.
+struct CompactArgs<'a> {
+    run_input: &'a str,
+    step: u32,
+    reason: Reason,
+}
+
+/// Per-turn loop state threaded through [`Runner::execute_turn`].
+struct TurnContext<'a> {
+    cancel: &'a CancellationToken,
+    progress: &'a mut RunProgress,
+    session_memory: &'a mut SessionMemory,
+}
+
 /// Running counters of the budget dimensions tracked across one drive.
 #[derive(Debug)]
 struct RunProgress {
@@ -1783,6 +1890,109 @@ fn hook_block_reason(decision: &HookDecision) -> Option<String> {
 /// arguments become empty.
 fn json_object(value: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     value.as_object().cloned().unwrap_or_default()
+}
+
+/// Marker that makes a rendered session memory block recognisable.
+#[cfg(test)]
+const SESSION_MEMORY_HEADER: &str = "# Session memory";
+
+/// Flattens `text` to one line and clips it to at most `max` characters,
+/// marking a cut with an ellipsis. The output never exceeds `max` characters.
+fn clip_single_line(text: &str, max: usize) -> String {
+    let collapsed = zf_memory::single_line(text);
+    let count = collapsed.chars().count();
+    if count <= max {
+        return collapsed;
+    }
+    if max == 0 {
+        return String::new();
+    }
+    if max == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = collapsed.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Whether `fact` is already one of the memory's confirmed facts
+/// (case-insensitive, like the memory's own deduplication).
+fn fact_is_present(memory: &SessionMemory, fact: &str) -> bool {
+    let needle = fact.to_lowercase();
+    memory
+        .confirmed_facts
+        .iter()
+        .any(|existing| existing.to_lowercase() == needle)
+}
+
+/// The file path a file-inspecting or file-editing tool call named, when its
+/// arguments carry a non-empty `"path"` string.
+fn file_tool_path(call: &ToolCall) -> Option<&str> {
+    let reads_or_edits = matches!(
+        call.name.as_str(),
+        "read_file" | "write_file" | "apply_patch"
+    );
+    if !reads_or_edits {
+        return None;
+    }
+    call.args
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+}
+
+/// Folds a completed tool result into the session memory: a successful
+/// file-tool call records its path as an active file. Sets the dirty flag
+/// when the memory changed.
+fn record_tool_file(
+    call: &ToolCall,
+    succeeded: bool,
+    memory: &mut SessionMemory,
+    dirty: &mut bool,
+) {
+    if !succeeded {
+        return;
+    }
+    if let Some(path) = file_tool_path(call) {
+        let before = memory.active_files.len();
+        memory.add_file(path);
+        if memory.active_files.len() != before {
+            *dirty = true;
+        }
+    }
+}
+
+/// Inserts the rendered session memory block and skips the insert when there
+/// is nothing to say or the same block is already present.
+///
+/// The block is placed right after the leading system message so the
+/// byte-stable static system prompt prefix is never invalidated. When the
+/// history has no system message (the legacy compactor replaces the whole
+/// history with a leading `SUMMARY_PREFIX` summary user message), the block
+/// goes right after that leading summary message instead.
+fn inject_session_memory(messages: &mut Vec<Message>, memory: &SessionMemory) {
+    let scratchpad = memory.render_compact(SESSION_MEMORY_RENDER_BUDGET);
+    if scratchpad.is_empty() || messages.iter().any(|message| message.content == scratchpad) {
+        return;
+    }
+    let insert_at = if messages
+        .first()
+        .is_some_and(|message| message.role == Role::System)
+    {
+        messages
+            .iter()
+            .take_while(|message| message.role == Role::System)
+            .count()
+    } else if messages
+        .first()
+        .is_some_and(|message| message.role == Role::User)
+    {
+        1
+    } else {
+        0
+    };
+    messages.insert(insert_at, Message::user(scratchpad));
 }
 
 /// A short, single-line excerpt of a prompt for a trace event.
@@ -3512,5 +3722,113 @@ mod tests {
             second_payload < 3000,
             "compacted payload should be far smaller than the 4000-char tool output ({second_payload})"
         );
+    }
+
+    #[tokio::test]
+    async fn runner_preserves_session_memory_across_compaction() {
+        use zf_compaction::CompactionStrategyKind;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/auth.rs"),
+            "pub fn verify_token(token: &str) -> bool {\n    !token.is_empty()\n}\n".repeat(120),
+        )
+        .unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        // A static, multi-line system prompt so the test can prove the
+        // byte-stable prefix (the whole leading system message) survives the
+        // compaction boundary untouched.
+        let static_system = "You are a careful coding agent. Keep the cached prefix byte-stable.";
+        let model = Arc::new(RecordingModel::new(
+            Arc::clone(&requests),
+            vec![
+                CompletionResponse::with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        call_id: "read-1".into(),
+                        name: "read_file".into(),
+                        args: serde_json::json!({ "path": "src/auth.rs" }),
+                    }],
+                ),
+                CompletionResponse::text("done"),
+            ],
+        ));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(ReadFileTool::new(dir.path()).unwrap()));
+
+        // Tiny window + strict threshold so the compaction fires right after
+        // the tool turn, before the second model call.
+        let provider: AutoCompactionProvider = Arc::new(|| {
+            (
+                AutoCompactionConfig {
+                    enabled: true,
+                    trigger_ratio: 0.3,
+                    target_ratio: 0.2,
+                    strategy: CompactionStrategyKind::FullOverviewSummary,
+                    keep_recent_turns: 1,
+                    max_tool_output_chars: 100,
+                },
+                1000,
+            )
+        });
+        let event_log = Arc::new(JsonlEventLog::new(dir.path().join("sessions")));
+        let runner = Runner::new(
+            model,
+            tools,
+            event_log.clone(),
+            Arc::new(MemoryCheckpointStore::default()),
+            Config {
+                max_steps: 4,
+                workspace_root: dir.path().to_path_buf(),
+            },
+        )
+        .with_system_prompt(static_system.to_string())
+        .with_auto_compaction_provider(provider);
+
+        let outcome = runner.run("Fix the auth bug in src/auth.rs").await.unwrap();
+        assert_eq!(outcome.content, "done");
+
+        // 1. session-memory.json was written under the run directory and
+        //    carries both the goal and the inspected file path.
+        let memory_path = event_log
+            .sessions_root()
+            .join(&outcome.run_id.0)
+            .join("session-memory.json");
+        let raw = std::fs::read_to_string(&memory_path).unwrap();
+        assert!(raw.contains("src/auth.rs"), "{raw}");
+        assert!(raw.contains("Fix the auth bug in src/auth.rs"), "{raw}");
+        let persisted: zf_memory::SessionMemory =
+            serde_json::from_str(&raw).expect("session-memory.json parses");
+        assert_eq!(persisted.goal, "Fix the auth bug in src/auth.rs");
+        assert!(persisted.active_files.contains(&"src/auth.rs".to_string()));
+
+        // 2. The compacted message list sent to the model on the next turn
+        //    carries the session memory block.
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "tool turn + completion");
+        let second = &recorded[1];
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.contains(SESSION_MEMORY_HEADER)),
+            "session memory block must be injected after compaction"
+        );
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.contains("src/auth.rs")),
+            "session memory block must retain the active file path"
+        );
+
+        // 3. The static system prompt prefix is unchanged: the leading system
+        //    message is byte-identical to the run's original, and the session
+        //    memory block sits after it rather than mutating it.
+        assert_eq!(second.messages[0].role, Role::System);
+        let expected_system = format!("{BASE_SYSTEM_PROMPT}\n\n{static_system}");
+        assert_eq!(second.messages[0].content, expected_system);
+        assert_eq!(recorded[0].messages[0].content, expected_system);
     }
 }

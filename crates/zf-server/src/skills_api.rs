@@ -22,6 +22,16 @@ use crate::AppState;
 const SKILL_FILE: &str = "SKILL.md";
 /// Longest skill name accepted by creation.
 const MAX_NAME_LEN: usize = 128;
+/// Hidden directory holding distilled-but-unpromoted skill candidates under
+/// `<data_dir>/skills`. Dotted so the skill scanner and `SkillCatalog::load`
+/// (which skips non-directories and directories without a `SKILL.md`) leave
+/// it alone until a candidate is explicitly promoted.
+const CANDIDATES_DIR: &str = ".candidates";
+/// Minimum tool calls for a completed run to be considered a non-trivial,
+/// replayable workflow rather than a one-shot answer.
+const MIN_CANDIDATE_TOOL_CALLS: usize = 3;
+/// Minimum replay token-overlap score for an implicit skill hint.
+const REPLAY_HINT_MIN_SCORE: f64 = 0.35;
 
 /// One skill surfaced by `GET /skills`.
 #[derive(Clone, Debug, Serialize)]
@@ -834,6 +844,257 @@ pub async fn replay_skill(
     replay_skill_with(state.skill_roots(), params.q.as_deref().unwrap_or_default()).await
 }
 
+/// `<data_dir>/skills/.candidates`, where distilled candidates await promotion.
+fn candidates_dir(skills_dir: &Path) -> PathBuf {
+    skills_dir.join(CANDIDATES_DIR)
+}
+
+/// Atomically writes a candidate JSON document to `<candidates>/<slug>.json`
+/// (temp file + rename) so a crash never leaves a half-written candidate.
+fn write_candidate_file(
+    skills_dir: &Path,
+    candidate: &zf_skills::SkillCandidate,
+) -> std::io::Result<PathBuf> {
+    let dir = candidates_dir(skills_dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.json", candidate.slug));
+    let tmp = dir.join(format!("{}.json.tmp", candidate.slug));
+    let bytes = serde_json::to_vec_pretty(candidate)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Distills a freshly completed multi-step run into a qualified skill
+/// candidate and persists it under `<data_dir>/skills/.candidates/<slug>.json`.
+///
+/// This is the implicit half of the self-optimization loop. It reads the run's
+/// `<sessions_root>/<run_id>/events.jsonl`, extracts the initial prompt and
+/// ordered tool-call names, and only proceeds for non-trivial runs that
+/// actually completed (`run_completed`) with at least [`MIN_CANDIDATE_TOOL_CALLS`]
+/// tool calls. The `<data_dir>/skills/` store stays clean until the candidate is
+/// promoted via [`promote_skill_candidate`].
+///
+/// Best-effort: a missing log, an incomplete run, or a failed qualification
+/// simply returns `None`.
+pub fn record_completed_run_candidate(
+    data_dir: &Path,
+    event_log: &zf_store::JsonlEventLog,
+    run_id: &str,
+) -> Option<zf_skills::SkillCandidate> {
+    let events_path = event_log.events_path(&zf_core::RunId(run_id.to_string()));
+    let text = std::fs::read_to_string(&events_path).ok()?;
+
+    let mut prompt = String::new();
+    let mut tool_calls: Vec<String> = Vec::new();
+    let mut completed = false;
+    let mut outcome = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("run_started") => {
+                if prompt.is_empty()
+                    && let Some(p) = value.get("prompt").and_then(serde_json::Value::as_str)
+                {
+                    prompt = p.to_string();
+                }
+            }
+            // The runtime emits `tool_call`; accept the `tool_call_started`
+            // spelling too so alternate writers are captured.
+            Some("tool_call") | Some("tool_call_started") => {
+                if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+                    tool_calls.push(name.to_string());
+                }
+            }
+            Some("run_completed") => {
+                completed = true;
+                if let Some(content) = value.get("content").and_then(serde_json::Value::as_str) {
+                    outcome = content.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    if !completed {
+        return None;
+    }
+    let prompt = prompt.trim();
+    if prompt.is_empty() || prompt.starts_with("Predecessor results:") {
+        return None;
+    }
+    if tool_calls.len() < MIN_CANDIDATE_TOOL_CALLS {
+        return None;
+    }
+
+    let steps = build_candidate_steps(prompt, &outcome, &tool_calls);
+    let attempt = zf_skills::AttemptRecord {
+        task_summary: prompt.to_string(),
+        steps,
+        succeeded: true,
+        tool_calls: tool_calls.len(),
+        tags: derive_tags(),
+    };
+    let reflection = zf_skills::SkillOptimizer::reflect(&attempt);
+    let mut candidate = zf_skills::SkillOptimizer::build_candidate(&reflection)?;
+    let qualification = zf_skills::SkillOptimizer::qualify_candidate(
+        &mut candidate,
+        &zf_skills::DefaultSkillQualifier,
+    );
+    if !qualification.passed || candidate.stage != zf_skills::SkillStage::Replay {
+        return None;
+    }
+    write_candidate_file(&data_dir.join("skills"), &candidate).ok()?;
+    Some(candidate)
+}
+
+/// Distills a completed run into ordered steps a reader can replay: the user's
+/// request, then the ordered tool calls, then the final content excerpt when
+/// present. Turns produced no tool calls are skipped.
+fn build_candidate_steps(prompt: &str, outcome: &str, tool_calls: &[String]) -> Vec<String> {
+    let mut steps = Vec::new();
+    steps.push(format!("User request: {}", collapse_whitespace(prompt)));
+    for name in tool_calls {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        steps.push(format!("Call tool `{name}`"));
+    }
+    let outcome = collapse_whitespace(outcome);
+    if !outcome.is_empty() {
+        steps.push(format!("Provide result: {}", clip_chars(&outcome, 160)));
+    }
+    steps
+}
+
+/// Coarse workflow tags describing a distilled run.
+fn derive_tags() -> Vec<String> {
+    vec!["distilled-run".to_string()]
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        text.chars().take(max).collect::<String>()
+    }
+}
+
+/// Reads every `<data_dir>/skills/.candidates/*.json` candidate, sorted by
+/// slug so callers see a stable order. Malformed files are skipped.
+pub fn list_candidates(data_dir: &Path) -> Vec<zf_skills::SkillCandidate> {
+    let dir = candidates_dir(&data_dir.join("skills"));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Ok(candidate) = serde_json::from_slice::<zf_skills::SkillCandidate>(&bytes) {
+            candidates.push(candidate);
+        }
+    }
+    candidates.sort_by(|a, b| a.slug.cmp(&b.slug));
+    candidates
+}
+
+/// Promotes one stored candidate: loads
+/// `<data_dir>/skills/.candidates/<slug>.json`, calls
+/// `SkillOptimizer::promote_to_dir` to write `<data_dir>/skills/<slug>/SKILL.md`,
+/// and removes the candidate file on success.
+pub fn promote_candidate(data_dir: &Path, slug: &str) -> Result<PathBuf, PromoteError> {
+    let slug = validate_skill_name(slug).map_err(PromoteError::BadRequest)?;
+    let skills_dir = data_dir.join("skills");
+    let candidate_path = candidates_dir(&skills_dir).join(format!("{slug}.json"));
+    let bytes = std::fs::read(&candidate_path).map_err(|_| PromoteError::NotFound(slug.clone()))?;
+    let candidate: zf_skills::SkillCandidate = serde_json::from_slice(&bytes)
+        .map_err(|error| PromoteError::Internal(format!("parse candidate: {error}")))?;
+    if candidate.slug != slug {
+        return Err(PromoteError::BadRequest(format!(
+            "candidate file `{slug}.json` declares slug `{}`",
+            candidate.slug
+        )));
+    }
+    let path = zf_skills::SkillOptimizer::promote_to_dir(&candidate, &skills_dir)
+        .map_err(|error| PromoteError::Internal(format!("promote skill candidate: {error}")))?;
+    // Only discard the candidate once the promoted SKILL.md is on disk.
+    let _ = std::fs::remove_file(&candidate_path);
+    Ok(path)
+}
+
+/// Failure modes of [`promote_candidate`], mapped to HTTP status by the handler.
+pub enum PromoteError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+
+/// `GET /skills/candidates`: lists the distilled candidates awaiting promotion.
+pub async fn get_skill_candidates(State(state): State<AppState>) -> Response {
+    list_candidates_with(state.skill_roots())
+}
+
+/// Lists distilled candidates for the `GET /skills/candidates` route.
+pub fn list_candidates_with(roots: SkillRoots) -> Response {
+    let candidates = list_candidates(&roots.data_dir);
+    Json(json!({ "candidates": candidates })).into_response()
+}
+
+/// `POST /skills/candidates/{slug}/promote`: installs a candidate into the
+/// user store and deletes its JSON file.
+pub async fn promote_skill_candidate(
+    State(state): State<AppState>,
+    UrlPath(slug): UrlPath<String>,
+) -> Response {
+    promote_candidate_with(state.skill_roots(), &slug)
+}
+
+/// Promotes one candidate for the given roots, mapping failures to responses.
+pub fn promote_candidate_with(roots: SkillRoots, slug: &str) -> Response {
+    match promote_candidate(&roots.data_dir, slug) {
+        Ok(path) => Json(json!({
+            "promoted": true,
+            "slug": slug,
+            "path": path.to_string_lossy().into_owned(),
+        }))
+        .into_response(),
+        Err(PromoteError::BadRequest(error)) => bad_request(error),
+        Err(PromoteError::NotFound(slug)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown skill candidate `{slug}`") })),
+        )
+            .into_response(),
+        Err(PromoteError::Internal(error)) => server_error(error),
+    }
+}
+
+/// Implicit replay hint for an incoming prompt: loads the installed skills from
+/// `<data_dir>/skills` and returns the best match at a `0.35` score threshold.
+///
+/// Returns `None` when no skills are installed, the directory is unreadable, or
+/// nothing scores high enough, so callers can treat it as purely advisory.
+pub fn replay_hint_for_prompt(data_dir: &Path, prompt: &str) -> Option<zf_skills::ReplayMatch> {
+    let skills_dir = data_dir.join("skills");
+    let catalog = zf_skills::SkillCatalog::load(&skills_dir).ok()?;
+    zf_skills::find_replay_match(prompt, &catalog, REPLAY_HINT_MIN_SCORE)
+}
+
 fn bad_request(error: impl Into<String>) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -1178,5 +1439,106 @@ mod tests {
         std::fs::remove_dir_all(skills_dir.join("life-planner")).unwrap();
         seed_default_skills(data_dir);
         assert!(!skills_dir.join("life-planner").exists());
+    }
+
+    #[tokio::test]
+    async fn record_completed_run_candidate_distills_and_promotes_to_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let event_log = zf_store::JsonlEventLog::new(dir.path().join("sessions"));
+        let run_id = zf_core::RunId::new();
+        let run_id_str = run_id.0.clone();
+
+        // A synthetic multi-step successful run: run_started, 3 tool calls,
+        // run_completed. Written straight to the JSONL file the function reads.
+        let events_path = event_log.events_path(&run_id);
+        std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+        let lines = [
+            json!({
+                "seq": 0,
+                "ts": "2026-01-01T00:00:00Z",
+                "type": "run_started",
+                "run_id": run_id_str,
+                "prompt": "Deploy the analytics service to staging",
+            }),
+            json!({
+                "seq": 1,
+                "ts": "2026-01-01T00:00:01Z",
+                "type": "tool_call",
+                "call_id": "c1",
+                "name": "read_file",
+                "args": {"path": "Dockerfile"},
+            }),
+            json!({
+                "seq": 2,
+                "ts": "2026-01-01T00:00:02Z",
+                "type": "tool_call",
+                "call_id": "c2",
+                "name": "shell",
+                "args": {"command": "cargo test"},
+            }),
+            json!({
+                "seq": 3,
+                "ts": "2026-01-01T00:00:03Z",
+                "type": "tool_call",
+                "call_id": "c3",
+                "name": "shell",
+                "args": {"command": "docker push analytics:staging"},
+            }),
+            json!({
+                "seq": 4,
+                "ts": "2026-01-01T00:00:04Z",
+                "type": "run_completed",
+                "content": "Deployed analytics service to staging successfully.",
+            }),
+        ];
+        let body: String = lines.iter().map(|line| line.to_string() + "\n").collect();
+        std::fs::write(&events_path, body).unwrap();
+
+        // Distillation persists the candidate under .candidates/<slug>.json and
+        // leaves the installed skills directory clean.
+        let candidate =
+            record_completed_run_candidate(&data_dir, &event_log, &run_id_str).expect("candidate");
+        let slug = candidate.slug.clone();
+        assert!(
+            slug.contains("deploy") && slug.contains("analytics"),
+            "unexpected slug: {slug}"
+        );
+        let candidate_path = data_dir
+            .join("skills")
+            .join(".candidates")
+            .join(format!("{slug}.json"));
+        assert!(
+            candidate_path.is_file(),
+            "missing {}",
+            candidate_path.display()
+        );
+        assert_eq!(candidate.stage, zf_skills::SkillStage::Replay);
+
+        // The candidates listing surfaces it and the installed store stays clean.
+        let listed = list_candidates(&data_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slug, slug);
+        assert!(!data_dir.join("skills").join(&slug).exists());
+
+        // Promoting installs <data_dir>/skills/<slug>/SKILL.md and removes the
+        // candidate file.
+        let root = SkillRoots::new(&data_dir, None);
+        let response = promote_candidate_with(root.clone(), &slug);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["promoted"], true);
+        assert_eq!(body["slug"], slug);
+        let skill_md = data_dir.join("skills").join(&slug).join("SKILL.md");
+        assert!(skill_md.is_file(), "missing {}", skill_md.display());
+        assert!(!candidate_path.exists(), "candidate file should be removed");
+        assert!(list_candidates(&data_dir).is_empty());
+
+        // A follow-up prompt with similar intent resolves a replay hint.
+        let hint = replay_hint_for_prompt(&data_dir, "deploy the analytics service to staging")
+            .expect("expected a replay match after promotion");
+        assert_eq!(hint.slug, slug);
+        assert!(hint.score >= 0.35, "score was {}", hint.score);
     }
 }

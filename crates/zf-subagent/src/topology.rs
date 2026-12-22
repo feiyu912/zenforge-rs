@@ -553,6 +553,25 @@ impl SharedTaskBoard {
             .detect_deadlocked_tasks()
     }
 
+    /// Returns the current lifecycle status of `task_id`, or `None` when the
+    /// id is not registered.
+    pub fn task_status(&self, task_id: &str) -> Option<BoardTaskStatus> {
+        self.board
+            .lock()
+            .expect("task board mutex poisoned")
+            .get(task_id)
+            .map(|task| task.status)
+    }
+
+    /// Returns the recorded result text of `task_id`, if any.
+    pub fn get_result(&self, task_id: &str) -> Option<String> {
+        self.board
+            .lock()
+            .expect("task board mutex poisoned")
+            .get(task_id)
+            .and_then(|task| task.result.clone())
+    }
+
     /// Returns a snapshot of every task.
     pub fn tasks(&self) -> Vec<BoardTask> {
         self.board

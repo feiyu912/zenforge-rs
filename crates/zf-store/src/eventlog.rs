@@ -10,6 +10,12 @@ use zf_core::{EventRecord, Result, RunId, ZfError};
 pub trait EventLog: Send + Sync {
     async fn append(&self, run_id: &RunId, record: &EventRecord) -> Result<()>;
     async fn read_all(&self, run_id: &RunId) -> Result<Vec<EventRecord>>;
+
+    /// Directory holding one subdirectory per run, when this log is backed by
+    /// a filesystem root. Logs without one return `None`.
+    fn sessions_root(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 pub struct JsonlEventLog {
@@ -90,6 +96,10 @@ impl EventLog for JsonlEventLog {
             records.push(record);
         }
         Ok(records)
+    }
+
+    fn sessions_root(&self) -> Option<&std::path::Path> {
+        Some(&self.root)
     }
 }
 

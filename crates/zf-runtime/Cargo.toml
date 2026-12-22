@@ -10,6 +10,7 @@ zf-store.workspace = true
 zf-model.workspace = true
 zf-tools.workspace = true
 zf-compaction.workspace = true
+zf-memory = { path = "../zf-memory" }
 zf-policy = { path = "../zf-policy" }
 zf-approval = { path = "../zf-approval" }
 zf-sandbox = { path = "../zf-sandbox" }

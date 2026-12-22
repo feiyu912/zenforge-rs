@@ -6,6 +6,8 @@ use zf_runtime::Runner;
 use zf_store::{CheckpointStore, EventLog};
 use zf_tools::ToolRegistry;
 
+use crate::task_tool::TaskTool;
+use crate::topology::RecursiveDepthGuard;
 use crate::types::{SubagentResult, SubagentTask};
 
 /// Builds a registry containing only the tools named in `allowed`.
@@ -54,6 +56,13 @@ pub struct SubagentOrchestrator {
     on_child_spawned: Option<ChildSpawnedHook>,
     on_child_finished: Option<ChildFinishedHook>,
     child_kind: Option<String>,
+    /// Depth a task dispatched through this orchestrator sits at. The root
+    /// orchestrator is depth 0; each nested `task` tool dispatches one level
+    /// deeper, and `spawn_depth + 1 <= max_recursive_depth` decides whether a
+    /// child receives its own `task` tool.
+    current_depth: usize,
+    /// How many nested `task` delegation levels are allowed below the root.
+    max_recursive_depth: usize,
 }
 
 impl SubagentOrchestrator {
@@ -73,7 +82,32 @@ impl SubagentOrchestrator {
             on_child_spawned: None,
             on_child_finished: None,
             child_kind: None,
+            current_depth: 0,
+            max_recursive_depth: 0,
         }
+    }
+
+    /// Enables recursive subagent delegation up to `max_depth` levels below
+    /// the orchestrator.
+    ///
+    /// With `max_depth = 0` (the default) a child's registry never contains a
+    /// `task` tool, preserving single-level delegation. With `max_depth = 1` a
+    /// level-0 child may spawn a level-1 subagent; that level-1 subagent
+    /// receives no further `task` tool. In general the task at `spawn_depth`
+    /// gets a `task` tool iff `spawn_depth < max_depth`.
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_recursive_depth = max_depth;
+        self
+    }
+
+    /// The configured recursion depth limit.
+    pub fn max_depth(&self) -> usize {
+        self.max_recursive_depth
+    }
+
+    /// `spawn_depth` recorded for tasks dispatched through this orchestrator.
+    pub fn current_depth(&self) -> usize {
+        self.current_depth
     }
 
     /// Installs a callback fired for every child run the orchestrator starts,
@@ -116,8 +150,14 @@ impl SubagentOrchestrator {
         }
     }
 
+    /// Builds the runner for one child task. The child's registry is the
+    /// allowed subset of the base tools, plus a nested `task` tool when the
+    /// child has recursion budget left.
     fn runner_for(&self, task: &SubagentTask) -> Runner {
-        let tools = filter_tools(&self.base_tools, &task.spec.allowed_tools);
+        let mut tools = filter_tools(&self.base_tools, &task.spec.allowed_tools);
+        if let Some(child_tool) = self.child_task_tool(task) {
+            tools.register(child_tool);
+        }
         Runner::new(
             Arc::clone(&self.model),
             tools,
@@ -125,6 +165,41 @@ impl SubagentOrchestrator {
             Arc::clone(&self.checkpoints),
             self.config.clone(),
         )
+    }
+
+    /// Builds the nested `task` tool a child at `task.spawn_depth` may call,
+    /// or `None` once the recursion limit has been reached.
+    ///
+    /// The tool dispatches into a clone of this orchestrator operating one
+    /// level deeper, so every task it spawns is tagged `spawn_depth + 1`. A
+    /// child only receives this tool while `guard.descend()` yields a child
+    /// guard, which stops recursion cleanly at `max_recursive_depth`.
+    fn child_task_tool(&self, task: &SubagentTask) -> Option<Arc<TaskTool>> {
+        let guard = RecursiveDepthGuard {
+            current_depth: task.spawn_depth,
+            max_depth: self.max_recursive_depth,
+        };
+        let child_guard = guard.descend()?;
+        let child_orchestrator = Arc::new(self.clone_at_depth(child_guard.current_depth));
+        Some(
+            TaskTool::new(child_orchestrator, crate::builtin::builtin_specs())
+                .expect("built-in specs have unique names"),
+        )
+    }
+
+    fn clone_at_depth(&self, current_depth: usize) -> Self {
+        Self {
+            model: Arc::clone(&self.model),
+            event_log: Arc::clone(&self.event_log),
+            checkpoints: Arc::clone(&self.checkpoints),
+            base_tools: Arc::clone(&self.base_tools),
+            config: self.config.clone(),
+            on_child_spawned: self.on_child_spawned.clone(),
+            on_child_finished: self.on_child_finished.clone(),
+            child_kind: self.child_kind.clone(),
+            current_depth,
+            max_recursive_depth: self.max_recursive_depth,
+        }
     }
 
     /// The workspace root child runs are configured with.
@@ -181,16 +256,7 @@ impl SubagentOrchestrator {
     pub async fn run_many(&self, tasks: Vec<SubagentTask>) -> Vec<Result<SubagentResult>> {
         let mut handles = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let orchestrator = Self {
-                model: Arc::clone(&self.model),
-                event_log: Arc::clone(&self.event_log),
-                checkpoints: Arc::clone(&self.checkpoints),
-                base_tools: Arc::clone(&self.base_tools),
-                config: self.config.clone(),
-                on_child_spawned: self.on_child_spawned.clone(),
-                on_child_finished: self.on_child_finished.clone(),
-                child_kind: self.child_kind.clone(),
-            };
+            let orchestrator = self.clone_at_depth(self.current_depth);
             handles.push(tokio::spawn(
                 async move { orchestrator.run_one(task).await },
             ));
@@ -342,6 +408,7 @@ mod tests {
             },
             task: task.into(),
             kind: None,
+            spawn_depth: 0,
         }
     }
 
@@ -514,6 +581,7 @@ mod tests {
                 },
                 task: "read hello.txt".into(),
                 kind: None,
+                spawn_depth: 0,
             })
             .await
             .unwrap();

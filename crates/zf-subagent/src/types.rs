@@ -29,6 +29,11 @@ pub struct SubagentTask {
     /// the UI can tell a standalone subagent from a team member.
     #[serde(default)]
     pub kind: Option<String>,
+    /// How many `task` delegation edges deep this task is. The root task is `0`;
+    /// a child spawned by a level-`n` subagent is `n + 1`. Used with the
+    /// orchestrator's recursion limit to stop nested delegation.
+    #[serde(default)]
+    pub spawn_depth: usize,
 }
 
 impl SubagentTask {

@@ -719,6 +719,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/skills/optimize", post(skills_api::optimize_skill))
         .route("/skills/replay", get(skills_api::replay_skill))
+        .route("/skills/candidates", get(skills_api::get_skill_candidates))
+        .route(
+            "/skills/candidates/{slug}/promote",
+            post(skills_api::promote_skill_candidate),
+        )
         .route(
             "/skills/{name}",
             axum::routing::delete(skills_api::delete_skill),
@@ -960,6 +965,7 @@ async fn create_run(
                         content: outcome.content.clone(),
                     },
                 );
+                spawn_skill_candidate_distill(&state, &outcome.run_id.0);
                 Json(CreateRunResponse {
                     run_id: outcome.run_id.0,
                     content: outcome.content,
@@ -1041,6 +1047,7 @@ async fn continue_run_endpoint(
                         content: outcome.content.clone(),
                     },
                 );
+                spawn_skill_candidate_distill(&state, &outcome.run_id.0);
                 Json(CreateRunResponse {
                     run_id: outcome.run_id.0,
                     content: outcome.content,
@@ -1070,11 +1077,12 @@ async fn continue_run_endpoint(
             {
                 Ok(outcome) => {
                     spawning_state.set_run_status(
-                        spawned_id.0,
+                        spawned_id.0.clone(),
                         RunStatus::Completed {
                             content: outcome.content.clone(),
                         },
                     );
+                    spawn_skill_candidate_distill(&spawning_state, &spawned_id.0);
                     Ok(outcome.content)
                 }
                 Err(error) => {
@@ -1114,6 +1122,23 @@ async fn continue_run_endpoint(
 ///
 /// Returns the final content on success and the error message on failure, so
 /// a job manager can mirror the same outcome into its own record.
+/// Spawns a best-effort background distillation of a successfully completed
+/// run into a reusable skill candidate under `<data_dir>/skills/.candidates`.
+///
+/// Runs on its own task and ignores failures so it never blocks or alters the
+/// user-visible outcome of the request that just finished.
+fn spawn_skill_candidate_distill(state: &AppState, run_id: &str) {
+    let data_dir = state.data_dir.clone();
+    let event_log = Arc::clone(&state.event_log);
+    let run_id = run_id.to_string();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            skills_api::record_completed_run_candidate(&data_dir, &event_log, &run_id);
+        })
+        .await;
+    });
+}
+
 async fn drive_run(
     state: AppState,
     run_id: RunId,
@@ -1127,11 +1152,12 @@ async fn drive_run(
     {
         Ok(outcome) => {
             state.set_run_status(
-                run_id.0,
+                run_id.0.clone(),
                 RunStatus::Completed {
                     content: outcome.content.clone(),
                 },
             );
+            spawn_skill_candidate_distill(&state, &run_id.0);
             Ok(outcome.content)
         }
         Err(error) => {

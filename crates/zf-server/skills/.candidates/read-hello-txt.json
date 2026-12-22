@@ -1,0 +1,11 @@
+{
+  "slug": "read-hello-txt",
+  "name": "read hello txt",
+  "description": "Use when the task resembles: read hello.txt",
+  "markdown": "---\nname: read hello txt\ndescription: \"Use when the task resembles: read hello.txt\"\n---\n# read hello txt\n\nSteps:\n1. User request: read hello.txt\n2. Call tool `read_file`\n3. Provide result: task complete\n",
+  "stage": "replay",
+  "qualification_notes": [
+    "candidate passed default qualification"
+  ],
+  "replay_count": 0
+}

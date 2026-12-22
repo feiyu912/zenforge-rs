@@ -35,7 +35,7 @@ pub use orchestrator::{ChildFinishedHook, ChildSpawnedHook, SubagentOrchestrator
 pub use task_tool::{TASK_TOOL_NAME, TaskTool};
 pub use team::{
     TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec, TaskStatus, TeamOrchestrator,
-    TeamOutcome,
+    TeamOutcome, TeamSpec,
 };
 pub use team_tool::{TEAM_RUN_TOOL_NAME, TeamRunTool};
 pub use topology::{

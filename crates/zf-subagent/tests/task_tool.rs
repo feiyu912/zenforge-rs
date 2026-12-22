@@ -366,3 +366,124 @@ async fn task_call_passes_through_the_prompt_gate() {
     assert_eq!(results.len(), 1);
     assert!(results[0].0.contains("child done"), "{}", results[0].0);
 }
+
+/// Scripted model that reacts to the tools each run was offered: a run given
+/// a `task` tool delegates one level deeper, and every run remembers which
+/// tool names it saw so the test can assert where recursion stopped.
+struct RecursiveModel {
+    /// Tool names offered on the opening turn of every run, in call order.
+    opening_tools: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl RecursiveModel {
+    fn new() -> Self {
+        Self {
+            opening_tools: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn opening_tools(&self) -> Vec<Vec<String>> {
+        self.opening_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelClient for RecursiveModel {
+    async fn complete(
+        &self,
+        request: zf_model::CompletionRequest,
+    ) -> zf_core::Result<CompletionResponse> {
+        let names: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
+        let followup = request
+            .messages
+            .iter()
+            .any(|message| message.role == zf_core::Role::Tool);
+        if !followup {
+            self.opening_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(names.clone());
+        }
+
+        if !followup && names.iter().any(|name| name == TASK_TOOL_NAME) {
+            return Ok(CompletionResponse::with_tool_calls(
+                "",
+                vec![ToolCall {
+                    call_id: "call-delegate".into(),
+                    name: TASK_TOOL_NAME.into(),
+                    args: json!({ "spec": "helper", "task": "go one level deeper" }),
+                }],
+            ));
+        }
+        // Surface the delegated child's report so the leaf output propagates
+        // back up the chain.
+        let child_report = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == zf_core::Role::Tool)
+            .map(|message| message.content.clone());
+        Ok(CompletionResponse::text(
+            child_report.unwrap_or_else(|| "leaf telemetry".to_string()),
+        ))
+    }
+}
+
+fn recursive_helper_spec() -> SubagentSpec {
+    SubagentSpec {
+        name: "helper".into(),
+        system_prompt: "You may delegate further.".into(),
+        allowed_tools: vec![TASK_TOOL_NAME.into()],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_subagent_spawns_child_and_stops_at_max_depth() {
+    let harness = Harness::new();
+    let model = Arc::new(RecursiveModel::new());
+    let orchestrator = Arc::new(
+        SubagentOrchestrator::new(
+            Arc::clone(&model) as Arc<dyn ModelClient>,
+            Arc::clone(&harness.event_log),
+            Arc::clone(&harness.checkpoints),
+            Arc::new(ToolRegistry::new()),
+            harness.config(),
+        )
+        .with_max_depth(2),
+    );
+    let tool = TaskTool::new(Arc::clone(&orchestrator), vec![recursive_helper_spec()]).unwrap();
+
+    let top_output = tool
+        .call(json!({ "spec": "helper", "task": "delegate down the chain" }))
+        .await
+        .unwrap();
+    assert!(
+        top_output.contains("leaf telemetry"),
+        "delegation must propagate the leaf output back up: {top_output}"
+    );
+
+    // Opening turn of every run, one per depth: level 0 (offered `task`),
+    // level 1 (offered `task`), level 2 (offered nothing, so recursion
+    // stopped rather than descending further).
+    let opening = model.opening_tools();
+    let has_task = |names: &Vec<String>| names.iter().any(|name| name == TASK_TOOL_NAME);
+    assert_eq!(opening.len(), 3, "one opening turn per depth: {opening:?}");
+    assert!(
+        has_task(&opening[0]),
+        "level 0 gets `task`: {:?}",
+        opening[0]
+    );
+    assert!(
+        has_task(&opening[1]),
+        "level 1 gets `task`: {:?}",
+        opening[1]
+    );
+    assert!(
+        opening[2].is_empty(),
+        "level 2 must not receive a `task` tool: {:?}",
+        opening[2]
+    );
+}

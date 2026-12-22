@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -10,6 +10,16 @@ use tokio::task::JoinSet;
 use zf_core::{Result, ZfError};
 
 use crate::board::{BoardMessage, MessageBoard, MessageKind};
+use crate::topology::{BoardTask, BoardTaskStatus, SharedTaskBoard, SwarmTopologyKind};
+
+/// Lease duration granted to a worker that claims a [`BoardTask`]. Workers
+/// renew their lease on every poll tick, so a dead worker is reclaimed shortly
+/// after it stops heart-beating.
+const TASK_BOARD_LEASE_TTL_MS: u64 = 5_000;
+/// How often a worker with no ready task checks the board again.
+const TASK_BOARD_POLL_MS: u64 = 20;
+/// Number of attempts a board task gets before it fails permanently.
+const TASK_BOARD_MAX_ATTEMPTS: u32 = 2;
 
 /// One unit of work in a team DAG.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +52,38 @@ impl TaskSpec {
             max_tokens: None,
             max_tool_calls: None,
         }
+    }
+}
+
+/// A complete team run request: the task declarations plus the coordination
+/// topology.
+///
+/// `topology` defaults to `None`, preserving the original DAG scheduler. When
+/// set to [`SwarmTopologyKind::TaskBoard`] the same tasks are moved onto a
+/// shared lease-based [`TaskBoard`] and pulled by `max_concurrency` worker
+/// loops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSpec {
+    /// Tasks to run, in declaration order.
+    pub tasks: Vec<TaskSpec>,
+    /// Coordination topology; `None` keeps the DAG scheduler.
+    #[serde(default)]
+    pub topology: Option<SwarmTopologyKind>,
+}
+
+impl TeamSpec {
+    /// Wraps a task list with the default (DAG) topology.
+    pub fn new(tasks: Vec<TaskSpec>) -> Self {
+        Self {
+            tasks,
+            topology: None,
+        }
+    }
+
+    /// Selects a coordination topology.
+    pub fn with_topology(mut self, topology: SwarmTopologyKind) -> Self {
+        self.topology = Some(topology);
+        self
     }
 }
 
@@ -215,6 +257,8 @@ impl TeamOrchestrator {
     /// - Tokens are accumulated into an atomic counter. Once the total
     ///   exceeds `team_max_tokens`, no further task is started and remaining
     ///   ones are marked [`TaskStatus::Cancelled`].
+    ///
+    /// See [`TeamOrchestrator::run_team`] for the topology-aware entry point.
     pub async fn run_dag<F, Fut>(
         team_id: &str,
         specs: Vec<TaskSpec>,
@@ -227,13 +271,82 @@ impl TeamOrchestrator {
         F: Fn(TaskRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<TaskExecution>> + Send + 'static,
     {
-        TaskGraph::validate(&specs)?;
+        Self::run_team(
+            team_id,
+            TeamSpec::new(specs),
+            max_concurrency,
+            team_max_tokens,
+            board,
+            executor,
+        )
+        .await
+    }
+
+    /// Runs `spec` according to its [`TeamSpec::topology`].
+    ///
+    /// `None` and [`SwarmTopologyKind::OrchestratorDag`] use the in-memory DAG
+    /// scheduler ([`TeamOrchestrator::run_dag_scheduler`]);
+    /// [`SwarmTopologyKind::TaskBoard`] and
+    /// [`SwarmTopologyKind::RecursiveSubagent`] run the tasks as a worker pool
+    /// pulling from a lease-based [`TaskBoard`]
+    /// ([`TeamOrchestrator::run_task_board`]). Both produce the same
+    /// [`TeamOutcome`] shape.
+    pub async fn run_team<F, Fut>(
+        team_id: &str,
+        spec: TeamSpec,
+        max_concurrency: usize,
+        team_max_tokens: Option<u64>,
+        board: Arc<MessageBoard>,
+        executor: F,
+    ) -> Result<TeamOutcome>
+    where
+        F: Fn(TaskRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<TaskExecution>> + Send + 'static,
+    {
+        TaskGraph::validate(&spec.tasks)?;
         if max_concurrency == 0 {
             return Err(ZfError::Run(
                 "max_concurrency must be at least 1".to_string(),
             ));
         }
+        match spec.topology {
+            Some(SwarmTopologyKind::TaskBoard | SwarmTopologyKind::RecursiveSubagent) => {
+                Self::run_task_board(
+                    team_id,
+                    spec.tasks,
+                    max_concurrency,
+                    team_max_tokens,
+                    board,
+                    executor,
+                )
+                .await
+            }
+            Some(SwarmTopologyKind::OrchestratorDag) | None => {
+                Self::run_dag_scheduler(
+                    team_id,
+                    spec.tasks,
+                    max_concurrency,
+                    team_max_tokens,
+                    board,
+                    executor,
+                )
+                .await
+            }
+        }
+    }
 
+    async fn run_dag_scheduler<F, Fut>(
+        team_id: &str,
+        specs: Vec<TaskSpec>,
+        max_concurrency: usize,
+        team_max_tokens: Option<u64>,
+        board: Arc<MessageBoard>,
+        executor: F,
+    ) -> Result<TeamOutcome>
+    where
+        F: Fn(TaskRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<TaskExecution>> + Send + 'static,
+    {
         let order: HashMap<String, usize> = specs
             .iter()
             .enumerate()
@@ -391,6 +504,287 @@ impl TeamOrchestrator {
             board_messages: board.list(team_id, 0),
         })
     }
+
+    /// Runs `specs` as `max_concurrency` worker loops pulling ready tasks from
+    /// a lease-based [`SharedTaskBoard`].
+    ///
+    /// Every task is registered with its `depends_on` edges and
+    /// [`TASK_BOARD_MAX_ATTEMPTS`] retry budget. A worker claims the next ready
+    /// [`BoardTask`], renews the lease on every poll tick while the task runs,
+    /// propagates its predecessors' result texts into the [`TaskRequest`], and
+    /// marks the task `Done` or `Failed` on the board. Leases abandoned by a
+    /// worker are reclaimed automatically by
+    /// [`SharedTaskBoard::claim_next`]; when no task is claimable while others
+    /// are still executing the worker sleeps briefly and polls again. A
+    /// permanent deadlock (detected via
+    /// [`SharedTaskBoard::detect_deadlocked_tasks`] once every worker has run
+    /// dry) ends the pool early and leaves the blocked tasks as
+    /// [`TaskStatus::Skipped`].
+    async fn run_task_board<F, Fut>(
+        team_id: &str,
+        specs: Vec<TaskSpec>,
+        max_concurrency: usize,
+        team_max_tokens: Option<u64>,
+        board: Arc<MessageBoard>,
+        executor: F,
+    ) -> Result<TeamOutcome>
+    where
+        F: Fn(TaskRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<TaskExecution>> + Send + 'static,
+    {
+        let order: HashMap<String, usize> = specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| (spec.id.clone(), index))
+            .collect();
+        let roles: HashMap<String, String> = specs
+            .iter()
+            .map(|spec| (spec.id.clone(), spec.role.clone()))
+            .collect();
+        let spec_by_id: HashMap<String, TaskSpec> = specs
+            .iter()
+            .map(|spec| (spec.id.clone(), spec.clone()))
+            .collect();
+
+        let task_board = SharedTaskBoard::new();
+        for spec in &specs {
+            let board_task = BoardTask::new(spec.id.clone(), spec.id.clone(), spec.prompt.clone())
+                .with_depends_on(spec.depends_on.iter().cloned())
+                .with_max_attempts(TASK_BOARD_MAX_ATTEMPTS);
+            task_board
+                .add_task(board_task)
+                .map_err(|error| ZfError::Run(format!("task board setup failed: {error}")))?;
+        }
+        let task_board = Arc::new(task_board);
+        let executor = Arc::new(executor);
+        let results: Arc<Mutex<HashMap<String, TaskResult>>> =
+            Arc::new(Mutex::new(HashMap::with_capacity(specs.len())));
+        let tokens = Arc::new(AtomicU64::new(0));
+        let active_workers = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut workers: JoinSet<()> = JoinSet::new();
+        for worker_index in 0..max_concurrency {
+            let worker_id = format!("worker-{worker_index}");
+            let task_board = Arc::clone(&task_board);
+            let executor = Arc::clone(&executor);
+            let results = Arc::clone(&results);
+            let tokens = Arc::clone(&tokens);
+            let active_workers = Arc::clone(&active_workers);
+            let finished = Arc::clone(&finished);
+            let board = Arc::clone(&board);
+            let team_id = team_id.to_string();
+            let spec_by_id = spec_by_id.clone();
+            let roles = roles.clone();
+
+            workers.spawn(async move {
+                loop {
+                    if finished.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let now = now_ms();
+                    let Some(claimed) =
+                        task_board.claim_next(&worker_id, now, TASK_BOARD_LEASE_TTL_MS)
+                    else {
+                        // Nothing claimable right now. If other workers are
+                        // still executing, poll again shortly; otherwise check
+                        // whether what remains is permanently deadlocked.
+                        if active_workers.load(Ordering::SeqCst) > 0 {
+                            tokio::time::sleep(Duration::from_millis(TASK_BOARD_POLL_MS)).await;
+                            continue;
+                        }
+                        if task_board.detect_deadlocked_tasks().is_empty() {
+                            break;
+                        }
+                        // Deadlock: mark the blocked tasks skipped and stop.
+                        // Leave `finished` unset so the other dry workers exit
+                        // on their own `detect_deadlocked_tasks` check.
+                        for task in task_board.tasks() {
+                            if task.status == BoardTaskStatus::Pending {
+                                let role = roles.get(&task.id).cloned().unwrap_or_default();
+                                let result = skipped_result(
+                                    &spec_by_id[&task.id],
+                                    format!("task `{}` is deadlocked", task.id),
+                                );
+                                results
+                                    .lock()
+                                    .expect("results mutex poisoned")
+                                    .insert(task.id.clone(), result);
+                                board.post(
+                                    &team_id,
+                                    &role,
+                                    None,
+                                    MessageKind::Status,
+                                    format!("`{}` deadlocked", task.id),
+                                );
+                            }
+                        }
+                        finished.store(true, Ordering::SeqCst);
+                        break;
+                    };
+
+                    let task_id = claimed.id.clone();
+                    let Some(spec) = spec_by_id.get(&task_id).cloned() else {
+                        break;
+                    };
+                    let role = spec.role.clone();
+                    let predecessors: Vec<(String, String)> = spec
+                        .depends_on
+                        .iter()
+                        .map(|dep| {
+                            let summary = task_board.get_result(dep).unwrap_or_default();
+                            (dep.clone(), summary)
+                        })
+                        .collect();
+                    board.post(
+                        &team_id,
+                        &role,
+                        None,
+                        MessageKind::Status,
+                        format!("started `{task_id}` (attempt {})", claimed.attempts),
+                    );
+
+                    let started = Instant::now();
+                    let request = TaskRequest {
+                        spec,
+                        predecessor_summaries: predecessors,
+                    };
+                    active_workers.fetch_add(1, Ordering::SeqCst);
+                    // Drive the executor while renewing the lease on every poll
+                    // tick so a long-running task cannot lose it to a
+                    // concurrent worker.
+                    let mut task_future = Box::pin(executor(request));
+                    let outcome = loop {
+                        tokio::select! {
+                            done = &mut task_future => break done,
+                            _ = tokio::time::sleep(Duration::from_millis(TASK_BOARD_POLL_MS)) => {
+                                task_board.heartbeat(
+                                    &task_id,
+                                    &worker_id,
+                                    now_ms(),
+                                    TASK_BOARD_LEASE_TTL_MS,
+                                );
+                            }
+                        }
+                    };
+                    active_workers.fetch_sub(1, Ordering::SeqCst);
+                    let duration_ms = started.elapsed().as_millis() as u64;
+
+                    match outcome {
+                        Ok(execution) => {
+                            tokens.fetch_add(execution.tokens_used, Ordering::SeqCst);
+                            task_board.complete(&task_id, &worker_id, execution.summary.clone());
+                            board.post(
+                                &team_id,
+                                &role,
+                                None,
+                                MessageKind::Result,
+                                format!("`{task_id}` finished: {}", execution.summary),
+                            );
+                            let result = TaskResult {
+                                task_id: task_id.clone(),
+                                role,
+                                status: TaskStatus::Succeeded,
+                                summary: execution.summary,
+                                error: None,
+                                tokens_used: execution.tokens_used,
+                                duration_ms,
+                            };
+                            results
+                                .lock()
+                                .expect("results mutex poisoned")
+                                .insert(task_id, result);
+                        }
+                        Err(error) => {
+                            let reason = error.to_string();
+                            let now_lease_failed =
+                                task_board.fail(&task_id, &worker_id, reason.clone());
+                            let permanent = task_board
+                                .task_status(&task_id)
+                                .is_some_and(|status| status == BoardTaskStatus::Failed);
+                            board.post(
+                                &team_id,
+                                &role,
+                                None,
+                                MessageKind::Status,
+                                format!("`{task_id}` failed: {reason}"),
+                            );
+                            if permanent || !now_lease_failed {
+                                let result = TaskResult {
+                                    task_id: task_id.clone(),
+                                    role,
+                                    status: TaskStatus::Failed,
+                                    summary: String::new(),
+                                    error: Some(reason),
+                                    tokens_used: 0,
+                                    duration_ms,
+                                };
+                                results
+                                    .lock()
+                                    .expect("results mutex poisoned")
+                                    .insert(task_id, result);
+                            }
+                            // Otherwise the task went back to Pending and the
+                            // next poll (by any worker) retries it.
+                        }
+                    }
+                    if over_budget(team_max_tokens, tokens.load(Ordering::SeqCst)) {
+                        finished.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+
+        while let Some(joined) = workers.join_next().await {
+            joined.map_err(|error| ZfError::Run(format!("team worker join failed: {error}")))?;
+        }
+
+        let mut final_results: Vec<TaskResult> = Vec::with_capacity(specs.len());
+        {
+            let mut stored = results.lock().expect("results mutex poisoned");
+            for spec in &specs {
+                if let Some(result) = stored.remove(&spec.id) {
+                    final_results.push(result);
+                } else {
+                    // A task that was never claimed is skipped when one of its
+                    // dependencies failed, and cancelled when the team budget
+                    // ran out; a deadlocked task is already recorded above.
+                    let dependency_failed = spec.depends_on.iter().any(|dependency| {
+                        stored
+                            .get(dependency)
+                            .is_some_and(|result| result.status == TaskStatus::Failed)
+                    });
+                    let result = if dependency_failed {
+                        skipped_result(spec, "a dependency did not succeed".to_string())
+                    } else {
+                        let reason = if over_budget(team_max_tokens, tokens.load(Ordering::SeqCst))
+                        {
+                            "team token budget exhausted"
+                        } else {
+                            "task never became ready"
+                        };
+                        cancelled_result(spec, reason)
+                    };
+                    final_results.push(result);
+                }
+            }
+        }
+        final_results
+            .sort_by_key(|result| order.get(&result.task_id).copied().unwrap_or(usize::MAX));
+
+        Ok(TeamOutcome {
+            results: final_results,
+            total_tokens: tokens.load(Ordering::SeqCst),
+            board_messages: board.list(team_id, 0),
+        })
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn over_budget(team_max_tokens: Option<u64>, used: u64) -> bool {
@@ -519,6 +913,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::topology::SwarmTopologyKind;
 
     #[test]
     fn validate_accepts_a_diamond_and_rejects_malformed_graphs() {
@@ -735,6 +1130,84 @@ mod tests {
             started.lock().unwrap().len(),
             1,
             "cancelled tasks never start"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn team_run_task_board_topology_executes_dependencies_in_parallel() {
+        // `a` and `b` have no dependencies so both should be claimed at once;
+        // the barrier proves they ran concurrently. `c` depends on both and
+        // must only start once they finished, receiving both result texts.
+        let board = Arc::new(MessageBoard::new());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let specs = vec![
+            spec("a", "researcher", &[]),
+            spec("b", "researcher", &[]),
+            spec("c", "writer", &["a", "b"]),
+        ];
+        let outcome = TeamOrchestrator::run_team(
+            "board-team",
+            TeamSpec::new(specs).with_topology(SwarmTopologyKind::TaskBoard),
+            2,
+            None,
+            Arc::clone(&board),
+            move |request: TaskRequest| {
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    if request.spec.id != "c" {
+                        barrier.wait().await;
+                    }
+                    let context: String = request
+                        .predecessor_summaries
+                        .iter()
+                        .map(|(id, summary)| format!("{id}={summary}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let summary = if context.is_empty() {
+                        format!("result of {}", request.spec.id)
+                    } else {
+                        format!("{} saw {context}", request.spec.id)
+                    };
+                    Ok(TaskExecution::new(summary, 4))
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.results.len(), 3);
+        for result in &outcome.results {
+            assert_eq!(
+                result.status,
+                TaskStatus::Succeeded,
+                "task {} failed: {:?}",
+                result.task_id,
+                result.error
+            );
+        }
+        assert_eq!(outcome.total_tokens, 12);
+
+        let result_of = |id: &str| {
+            outcome
+                .results
+                .iter()
+                .find(|result| result.task_id == id)
+                .unwrap()
+        };
+        let c = result_of("c");
+        assert!(
+            c.summary.contains("a=result of a") && c.summary.contains("b=result of b"),
+            "c must receive both predecessor results: {}",
+            c.summary
+        );
+        assert_eq!(c.role, "writer");
+        assert!(
+            outcome
+                .board_messages
+                .iter()
+                .any(|message| message.kind == MessageKind::Result
+                    && message.body.contains("`c` finished")),
+            "board must record completion"
         );
     }
 }
