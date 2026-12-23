@@ -618,8 +618,30 @@ impl RecursiveDepthGuard {
     }
 }
 
+/// Physical memory layout of the host's accelerator, which changes how a
+/// swarm's concurrency should be sized.
+///
+/// * [`AcceleratorProfile::AppleUnified`] — CPU and GPU share one unified
+///   memory pool, so every concurrent local worker competes with the OS and
+///   the model for that same pool.
+/// * [`AcceleratorProfile::NvidiaCuda`] — dedicated VRAM is decoupled from
+///   host system RAM, so host-RAM worktree concurrency and VRAM-resident GPU
+///   workers scale independently.
+/// * [`AcceleratorProfile::CpuOnly`] — no local accelerator; everything competes
+///   for host CPU and RAM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcceleratorProfile {
+    /// Apple Silicon unified memory shared by CPU and GPU.
+    AppleUnified { unified_memory_gb: f64 },
+    /// Discrete NVIDIA GPU: dedicated VRAM separate from host system RAM.
+    NvidiaCuda { vram_gb: f64, system_ram_gb: f64 },
+    /// No local accelerator.
+    CpuOnly { system_ram_gb: f64 },
+}
+
 /// Observed local infrastructure used to size a swarm.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HardwareHint {
     /// Logical CPU cores available.
     pub cpu_cores: usize,
@@ -629,10 +651,14 @@ pub struct HardwareHint {
     pub active_local_workers: usize,
     /// Hard cap on concurrent remote API calls.
     pub remote_api_concurrency_cap: usize,
+    /// Optional accelerator memory layout. `None` falls back to
+    /// [`AcceleratorProfile::CpuOnly`] using `available_memory_gb`.
+    #[serde(default)]
+    pub accelerator: Option<AcceleratorProfile>,
 }
 
 /// The concrete plan [`plan_swarm`] produces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwarmSchedulePlan {
     /// Coordination shape chosen for the swarm.
     pub topology: SwarmTopologyKind,
@@ -644,12 +670,43 @@ pub struct SwarmSchedulePlan {
     pub use_worktree_isolation: bool,
     /// Whether static prefix caching can be shared across workers.
     pub share_static_prefix: bool,
+    /// Label of the physical scheduling model applied:
+    /// `"apple_unified_metal"`, `"nvidia_cuda_discrete"`, or `"cpu_only"`.
+    pub optimization_profile: String,
+    /// Human-readable notes explaining the scheduling decisions and any
+    /// hardware-specific tradeoffs.
+    pub scheduling_notes: Vec<String>,
+}
+
+impl AcceleratorProfile {
+    /// Stable label describing the scheduling profile for this layout.
+    pub fn optimization_profile(&self) -> &'static str {
+        match self {
+            Self::AppleUnified { .. } => "apple_unified_metal",
+            Self::NvidiaCuda { .. } => "nvidia_cuda_discrete",
+            Self::CpuOnly { .. } => "cpu_only",
+        }
+    }
 }
 
 /// Plans a swarm schedule from the goal and observed hardware.
 ///
-/// The concurrency is sized from the CPU and memory budget, reduced by any
-/// already-active local workers, capped by `remote_api_concurrency_cap`, and
+/// Sizing is accelerator-aware:
+///
+/// * **Apple unified memory** — the CPU and GPU share one pool, so the plan
+///   reserves `active_local_workers * 2.5 GB + 4 GB` OS headroom from the
+///   unified pool, allows one concurrent swarm slot per ~3.5 GB remaining
+///   unified memory, and caps the result by free CPU cores and the remote API
+///   cap (floor 1).
+/// * **NVIDIA CUDA** — dedicated VRAM is decoupled from host RAM. Host-RAM
+///   worktree concurrency scales from `system_ram_gb / 3.0` capped by free
+///   CPU cores; the dedicated VRAM headroom is reported so local CUDA/vLLM
+///   Automatic Prefix Caching is noted when `vram_gb >= 12.0` without
+///   penalizing host-RAM concurrency.
+/// * **CPU only** — a conservative
+///   `min(free_cpus, system_ram_gb / 4.0)` budget.
+///
+/// In every case the result is capped by `remote_api_concurrency_cap` and
 /// floored at 1. Worktree isolation is enabled for
 /// [`ExecutionMode::LinearCodingWorktree`], and static prefix sharing is
 /// enabled whenever more than one worker runs concurrently.
@@ -664,11 +721,86 @@ pub fn plan_swarm(
         ExecutionMode::LinearCodingWorktree => SwarmTopologyKind::TaskBoard,
     });
 
-    let memory_budget = hw.available_memory_gb.max(0.0).floor() as usize;
+    let accelerator = hw
+        .accelerator
+        .clone()
+        .unwrap_or(AcceleratorProfile::CpuOnly {
+            system_ram_gb: hw.available_memory_gb,
+        });
     let free_cpus = hw.cpu_cores.saturating_sub(hw.active_local_workers);
-    let budget = free_cpus.min(memory_budget.max(1));
+    let mut notes: Vec<String> = Vec::new();
+
+    let budget: usize = match &accelerator {
+        AcceleratorProfile::AppleUnified { unified_memory_gb } => {
+            let unified = unified_memory_gb.max(0.0);
+            let reserved_local = (hw.active_local_workers as f64) * 2.5;
+            let os_headroom = 4.0;
+            let remaining = (unified - reserved_local - os_headroom).max(0.0);
+            let memory_slots = (remaining / 3.5).floor() as usize;
+            notes.push(format!(
+                "Apple unified memory: {unified:.1} GB shared by CPU+GPU; reserved \
+                 {reserved_local:.1} GB for {} active local worker(s) and {os_headroom:.1} GB OS \
+                 headroom leaves {remaining:.1} GB (~{memory_slots} slot(s) at 3.5 GB each)",
+                hw.active_local_workers
+            ));
+            notes.push(
+                "Unified-pool contention: local Metal/MLX workers draw from the same memory as \
+                 the OS and each other; Metal/MLX shares a prefix KV cache across co-resident \
+                 workers on the same Metal device"
+                    .to_string(),
+            );
+            free_cpus.min(memory_slots)
+        }
+        AcceleratorProfile::NvidiaCuda {
+            vram_gb,
+            system_ram_gb,
+        } => {
+            let vram = vram_gb.max(0.0);
+            let ram_slots = (system_ram_gb.max(0.0) / 3.0).floor() as usize;
+            let host_budget = free_cpus.min(ram_slots);
+            notes.push(format!(
+                "NVIDIA CUDA discrete: dedicated {vram:.1} GB VRAM decoupled from \
+                 {system_ram_gb:.1} GB host RAM; host-RAM worktree concurrency scales as \
+                 {system_ram_gb:.1}/3.0 (~{ram_slots} slot(s)) capped by {free_cpus} free CPU \
+                 core(s) -> {host_budget} slot(s)"
+            ));
+            if vram >= 12.0 {
+                notes.push(format!(
+                    "Dedicated VRAM headroom ({vram:.1} GB) available for local CUDA/vLLM \
+                     Automatic Prefix Caching without reducing host-RAM worktree concurrency"
+                ));
+            } else {
+                notes.push(format!(
+                    "Dedicated VRAM ({vram:.1} GB) is below the 12 GB APC threshold; local \
+                     CUDA/vLLM prefix caching stays off, cloud worktree concurrency unaffected"
+                ));
+            }
+            host_budget
+        }
+        AcceleratorProfile::CpuOnly { system_ram_gb } => {
+            let ram_slots = (system_ram_gb.max(0.0) / 4.0).floor() as usize;
+            let host_budget = free_cpus.min(ram_slots);
+            notes.push(format!(
+                "CPU-only: {free_cpus} free core(s) and {system_ram_gb:.1} GB RAM \
+                 ({system_ram_gb:.1}/4.0 ~{ram_slots} slot(s)) -> {host_budget} slot(s)"
+            ));
+            host_budget
+        }
+    };
+
     let capped = budget.min(hw.remote_api_concurrency_cap);
     let max_concurrency = capped.max(1);
+    if hw.remote_api_concurrency_cap < budget {
+        notes.push(format!(
+            "Remote API concurrency cap ({}) limits slots from {budget} to {max_concurrency}",
+            hw.remote_api_concurrency_cap
+        ));
+    }
+    if max_concurrency > 1 {
+        notes.push(format!(
+            "Static prefix sharing enabled across {max_concurrency} concurrent workers"
+        ));
+    }
 
     SwarmSchedulePlan {
         topology,
@@ -676,6 +808,8 @@ pub fn plan_swarm(
         max_concurrency,
         use_worktree_isolation: mode == ExecutionMode::LinearCodingWorktree,
         share_static_prefix: max_concurrency > 1,
+        optimization_profile: accelerator.optimization_profile().to_string(),
+        scheduling_notes: notes,
     }
 }
 
@@ -903,11 +1037,14 @@ mod tests {
             available_memory_gb: 16.0,
             active_local_workers: 1,
             remote_api_concurrency_cap: 10,
+            accelerator: None,
         };
         let plan = plan_swarm("Research the codebase", None, &hw);
         assert_eq!(plan.mode, ExecutionMode::ResearchSwarm);
-        // 8 cores - 1 active = 7, memory floor 16, cap 10 -> 7.
-        assert_eq!(plan.max_concurrency, 7);
+        // CpuOnly fallback: 8 cores - 1 active = 7 free, 16/4.0 = 4 slots,
+        // cap 10 -> 4.
+        assert_eq!(plan.max_concurrency, 4);
+        assert_eq!(plan.optimization_profile, "cpu_only");
         assert!(!plan.use_worktree_isolation);
         assert!(plan.share_static_prefix);
     }
@@ -919,19 +1056,31 @@ mod tests {
             available_memory_gb: 64.0,
             active_local_workers: 0,
             remote_api_concurrency_cap: 3,
+            accelerator: None,
         };
         let plan = plan_swarm("Research and audit", None, &capped);
         assert_eq!(plan.max_concurrency, 3);
+        assert!(
+            plan.scheduling_notes
+                .iter()
+                .any(|note| note.contains("Remote API concurrency cap"))
+        );
 
         let memory_bound = HardwareHint {
             cpu_cores: 32,
             available_memory_gb: 2.4,
             active_local_workers: 0,
             remote_api_concurrency_cap: 100,
+            accelerator: None,
         };
         let plan = plan_swarm("Research and audit", None, &memory_bound);
-        assert_eq!(plan.max_concurrency, 2);
-        assert!(plan.share_static_prefix);
+        // 2.4/4.0 = 0 memory slots, floored at 1.
+        assert_eq!(plan.max_concurrency, 1);
+        assert!(
+            plan.scheduling_notes
+                .iter()
+                .any(|note| note.contains("CPU-only"))
+        );
     }
 
     #[test]
@@ -941,6 +1090,7 @@ mod tests {
             available_memory_gb: 8.0,
             active_local_workers: 100,
             remote_api_concurrency_cap: 0,
+            accelerator: None,
         };
         let plan = plan_swarm(
             "Implement a feature",
@@ -961,13 +1111,165 @@ mod tests {
             available_memory_gb: 8.0,
             active_local_workers: 0,
             remote_api_concurrency_cap: 4,
+            accelerator: None,
         };
         let plan = plan_swarm("Implement the parser refactor", None, &hw);
         assert_eq!(plan.mode, ExecutionMode::LinearCodingWorktree);
         assert_eq!(plan.topology, SwarmTopologyKind::TaskBoard);
-        assert_eq!(plan.max_concurrency, 4);
+        // 8/4.0 = 2 memory slots, cap 4 -> 2.
+        assert_eq!(plan.max_concurrency, 2);
         assert!(plan.use_worktree_isolation);
         assert!(plan.share_static_prefix);
+    }
+
+    #[test]
+    fn plan_swarm_applies_distinct_apple_unified_vs_nvidia_discrete_rules() {
+        // Apple M5: 10 cores, 32 GB unified memory, 2 active local workers.
+        let apple = HardwareHint {
+            cpu_cores: 10,
+            available_memory_gb: 32.0,
+            active_local_workers: 2,
+            remote_api_concurrency_cap: 10,
+            accelerator: Some(AcceleratorProfile::AppleUnified {
+                unified_memory_gb: 32.0,
+            }),
+        };
+        // Windows RTX 5070 Ti: 16 cores, 16 GB dedicated VRAM + 64 GB system RAM.
+        let nvidia = HardwareHint {
+            cpu_cores: 16,
+            available_memory_gb: 64.0,
+            active_local_workers: 2,
+            remote_api_concurrency_cap: 10,
+            accelerator: Some(AcceleratorProfile::NvidiaCuda {
+                vram_gb: 16.0,
+                system_ram_gb: 64.0,
+            }),
+        };
+
+        let apple_plan = plan_swarm("Research the codebase", None, &apple);
+        let nvidia_plan = plan_swarm("Research the codebase", None, &nvidia);
+
+        assert_eq!(apple_plan.optimization_profile, "apple_unified_metal");
+        assert_eq!(nvidia_plan.optimization_profile, "nvidia_cuda_discrete");
+
+        // Apple: 32 - 2*2.5 - 4.0 = 23.0 GB remaining; 23.0/3.5 = 6 slots;
+        // free cpus = 10-2 = 8; cap 10 -> 6.
+        assert_eq!(apple_plan.max_concurrency, 6);
+        assert!(
+            apple_plan
+                .scheduling_notes
+                .iter()
+                .any(|note| note.contains("Unified-pool contention")),
+            "notes: {:?}",
+            apple_plan.scheduling_notes
+        );
+        assert!(
+            apple_plan
+                .scheduling_notes
+                .iter()
+                .any(|note| note.contains("Metal/MLX"))
+        );
+
+        // NVIDIA: host RAM 64/3.0 = 21 slots, free cpus = 16-2 = 14, cap 10 -> 10;
+        // dedicated 16 GB VRAM (>= 12 GB) enables local CUDA/vLLM APC without
+        // penalizing host-RAM worktree concurrency.
+        assert_eq!(nvidia_plan.max_concurrency, 10);
+        assert!(
+            nvidia_plan
+                .scheduling_notes
+                .iter()
+                .any(|note| note.contains("Automatic Prefix Caching"))
+        );
+        assert!(
+            nvidia_plan
+                .scheduling_notes
+                .iter()
+                .any(|note| note.contains("VRAM") && note.contains("host RAM"))
+        );
+
+        // The two schedules must be observably distinct.
+        assert_ne!(
+            apple_plan.optimization_profile,
+            nvidia_plan.optimization_profile
+        );
+        assert_ne!(apple_plan.max_concurrency, nvidia_plan.max_concurrency);
+        assert_ne!(apple_plan.scheduling_notes, nvidia_plan.scheduling_notes);
+    }
+
+    #[test]
+    fn plan_swarm_apple_unified_floors_when_memory_exhausted() {
+        let tight = HardwareHint {
+            cpu_cores: 10,
+            available_memory_gb: 16.0,
+            active_local_workers: 2,
+            remote_api_concurrency_cap: 8,
+            accelerator: Some(AcceleratorProfile::AppleUnified {
+                unified_memory_gb: 12.0,
+            }),
+        };
+        let plan = plan_swarm("Research the codebase", None, &tight);
+        assert_eq!(plan.optimization_profile, "apple_unified_metal");
+        // 12 - 5 - 4 = 3.0 GB remaining -> 0 slots -> floor 1.
+        assert_eq!(plan.max_concurrency, 1);
+        assert!(!plan.share_static_prefix);
+    }
+
+    #[test]
+    fn plan_swarm_nvidia_below_apc_threshold_notes_apc_off() {
+        let small = HardwareHint {
+            cpu_cores: 8,
+            available_memory_gb: 32.0,
+            active_local_workers: 0,
+            remote_api_concurrency_cap: 8,
+            accelerator: Some(AcceleratorProfile::NvidiaCuda {
+                vram_gb: 8.0,
+                system_ram_gb: 32.0,
+            }),
+        };
+        let plan = plan_swarm("Research the codebase", None, &small);
+        assert_eq!(plan.optimization_profile, "nvidia_cuda_discrete");
+        // 32/3.0 = 10 slots, free cpus 8, cap 8 -> 8.
+        assert_eq!(plan.max_concurrency, 8);
+        assert!(
+            plan.scheduling_notes
+                .iter()
+                .any(|note| note.contains("below the 12 GB APC threshold"))
+        );
+    }
+
+    #[test]
+    fn accelerator_profile_serde_is_tagged_snake_case() {
+        let apple = AcceleratorProfile::AppleUnified {
+            unified_memory_gb: 32.0,
+        };
+        let json = serde_json::to_string(&apple).unwrap();
+        assert_eq!(json, r#"{"kind":"apple_unified","unified_memory_gb":32.0}"#);
+        assert_eq!(
+            serde_json::from_str::<AcceleratorProfile>(&json).unwrap(),
+            apple
+        );
+
+        let nvidia = AcceleratorProfile::NvidiaCuda {
+            vram_gb: 16.0,
+            system_ram_gb: 64.0,
+        };
+        let json = serde_json::to_string(&nvidia).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"nvidia_cuda","vram_gb":16.0,"system_ram_gb":64.0}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AcceleratorProfile>(&json).unwrap(),
+            nvidia
+        );
+
+        let cpu = AcceleratorProfile::CpuOnly { system_ram_gb: 8.0 };
+        let json = serde_json::to_string(&cpu).unwrap();
+        assert_eq!(json, r#"{"kind":"cpu_only","system_ram_gb":8.0}"#);
+        assert_eq!(
+            serde_json::from_str::<AcceleratorProfile>(&json).unwrap(),
+            cpu
+        );
     }
 
     #[test]

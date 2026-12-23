@@ -17,11 +17,16 @@ import { api, type InfraStatus, type TeamInfo } from '../api';
 import {
   DEFAULT_BLUEPRINT_ID,
   TEAM_BLUEPRINTS,
+  boardMessageViews,
   buildBlueprintTasks,
+  cacheHitPercent,
   findBlueprint,
+  hardwareProfileLabel,
   interpolatePrompt,
   pipelineLevels,
+  topologyLabel,
   validateTeamTasks,
+  type BoardMessageView,
   type TeamBlueprint,
   type TeamTaskPayload,
 } from '../teamPresets';
@@ -785,10 +790,25 @@ export function TeamsView() {
 
 function RunCard({ team, index }: { team: TeamInfo; index: number }) {
   const [open, setOpen] = useState(true);
+  const [boardOpen, setBoardOpen] = useState(false);
   const tone = statusTone(team.status);
   const taskCount = team.results.length;
   const doneCount = team.results.filter((r) => statusTone(r.status) === 'ok').length;
   const activeCount = team.results.filter((r) => statusTone(r.status) === 'running').length;
+
+  const hwLabel = hardwareProfileLabel(team.optimization_profile);
+  const topoLabel = topologyLabel(team.topology);
+  const infraCap =
+    typeof team.infra_concurrency_cap === 'number' && Number.isFinite(team.infra_concurrency_cap)
+      ? team.infra_concurrency_cap
+      : null;
+  const cachePct = cacheHitPercent(
+    team.total_input_tokens,
+    team.total_cached_tokens,
+    team.cache_hit_rate,
+  );
+  const showTelemetry = Boolean(hwLabel || topoLabel || infraCap !== null);
+  const boardMessages: BoardMessageView[] = boardMessageViews(team.board_messages);
 
   return (
     <div className={`zf-tm-run ${tone}`}>
@@ -814,6 +834,34 @@ function RunCard({ team, index }: { team: TeamInfo; index: number }) {
           {formatTimestamp(team.created_at)}
         </span>
       </button>
+
+      {showTelemetry && (
+        <div className="zf-tm-telemetry">
+          {hwLabel && (
+            <span className="zf-tm-tel-pill hw" title="Hardware optimization profile">
+              <Cpu size={12} />
+              {hwLabel}
+            </span>
+          )}
+          {topoLabel && (
+            <span className="zf-tm-tel-pill topo" title="Coordination topology">
+              <Layers size={12} />
+              {topoLabel}
+            </span>
+          )}
+          {infraCap !== null && (
+            <span className="zf-tm-tel-pill cap" title="Infra concurrency cap">
+              <SlidersHorizontal size={12} />
+              Infra cap: {infraCap}
+            </span>
+          )}
+          {cachePct !== null && (
+            <span className="zf-tm-tel-pill cache" title="Prompt cache hit rate">
+              Cache {cachePct}%
+            </span>
+          )}
+        </div>
+      )}
 
       {team.error && (
         <div className="zf-tm-run-error" role="status">
@@ -844,6 +892,40 @@ function RunCard({ team, index }: { team: TeamInfo; index: number }) {
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {boardMessages.length > 0 && (
+        <div className="zf-tm-board">
+          <button
+            type="button"
+            className="zf-tm-board-toggle"
+            aria-expanded={boardOpen}
+            onClick={() => setBoardOpen((v) => !v)}
+          >
+            <span className="zf-tm-run-chevron">
+              {boardOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            </span>
+            Peer Collaboration Board ({boardMessages.length} messages)
+          </button>
+          {boardOpen && (
+            <div className="zf-tm-board-list">
+              {boardMessages.map((msg, i) => (
+                <div key={i} className="zf-tm-board-msg">
+                  <div className="zf-tm-board-msg-head">
+                    <span className="zf-tm-board-sender">{msg.sender}</span>
+                    <span className="zf-tm-board-topic">{msg.topic}</span>
+                    {msg.ts && (
+                      <span className="zf-tm-board-ts">{formatTimestamp(msg.ts)}</span>
+                    )}
+                  </div>
+                  {msg.content && (
+                    <div className="zf-tm-board-content">{msg.content}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

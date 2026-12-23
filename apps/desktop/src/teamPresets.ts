@@ -290,3 +290,76 @@ export function pipelineLevels(tasks: TeamTaskPayload[]): TeamTaskPayload[][] {
   }
   return levels;
 }
+
+/** Human-readable label for a swarm hardware optimization profile. */
+export function hardwareProfileLabel(profile?: string | null): string {
+  switch ((profile ?? '').trim().toLowerCase()) {
+    case 'apple_unified_metal':
+      return 'Apple Unified · Metal';
+    case 'nvidia_cuda_discrete':
+      return 'NVIDIA CUDA · Discrete';
+    case 'cpu_only':
+      return 'CPU';
+    default:
+      return profile?.trim() ?? '';
+  }
+}
+
+/** Human-readable label for a swarm coordination topology. */
+export function topologyLabel(topology?: string | null): string {
+  switch ((topology ?? '').trim().toLowerCase()) {
+    case 'task_board':
+      return 'TaskBoard';
+    case 'orchestrator_dag':
+    case 'dag':
+      return 'DAG';
+    case 'recursive_subagent':
+    case 'recursive':
+      return 'Recursive';
+    default:
+      return topology?.trim() ?? '';
+  }
+}
+
+/** Cache hit percentage (0–100), or null when there is no input to measure. */
+export function cacheHitPercent(
+  totalInputTokens?: number | null,
+  totalCachedTokens?: number | null,
+  cacheHitRate?: number | null,
+): number | null {
+  if (!totalInputTokens || !Number.isFinite(totalInputTokens) || totalInputTokens <= 0) return null;
+  const hasExplicitRate = typeof cacheHitRate === 'number' && Number.isFinite(cacheHitRate);
+  const raw = hasExplicitRate
+    ? (cacheHitRate as number)
+    : Math.min(1, Math.max(0, (totalCachedTokens ?? 0) / totalInputTokens));
+  // An explicit `cache_hit_rate` may be a 0–1 ratio or an already-scaled 0–100 percentage;
+  // a derived ratio is always 0–1.
+  const pct = hasExplicitRate && raw > 1 ? raw : raw * 100;
+  return Math.round(Math.min(100, Math.max(0, pct)));
+}
+
+/** One board entry normalized across the wire shapes the server may emit. */
+export interface BoardMessageView {
+  sender: string;
+  topic: string;
+  content: string;
+  ts?: string;
+}
+
+/** Normalizes `board_messages` entries, accepting either spec or Rust-native keys. */
+export function boardMessageViews(rawMessages: unknown): BoardMessageView[] {
+  if (!Array.isArray(rawMessages)) return [];
+  const out: BoardMessageView[] = [];
+  for (const raw of rawMessages) {
+    if (!raw || typeof raw !== 'object') continue;
+    const m = raw as Record<string, unknown>;
+    const sender = String(m.sender ?? m.from ?? '').trim() || 'agent';
+    const topic = String(m.topic ?? m.kind ?? m.to ?? '').trim() || 'message';
+    const content = String(m.content ?? m.body ?? m.text ?? '').trim();
+    const tsRaw = m.ts ?? m.created_at ?? m.timestamp;
+    const ts = typeof tsRaw === 'string' && tsRaw.trim() ? tsRaw : undefined;
+    if (!content && !sender) continue;
+    out.push({ sender, topic, content, ...(ts ? { ts } : {}) });
+  }
+  return out;
+}

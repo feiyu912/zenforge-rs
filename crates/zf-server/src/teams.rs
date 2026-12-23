@@ -1,11 +1,14 @@
 //! Team DAG execution endpoints: `GET /teams` and `POST /teams/run`.
 //!
 //! Each accepted DAG is validated with [`zf_subagent::TaskGraph::validate`]
-//! before any task starts, then driven through
-//! [`zf_subagent::TeamOrchestrator::run_dag`] with every task delegated to a
-//! fresh child run on the shared [`zf_runtime::Runner`]. Finished runs are
-//! kept in a [`TeamStore`] capped at the most recent [`MAX_TEAM_RUNS`] records
-//! and persisted to `<data-dir>/teams.json` when the store is file-backed.
+//! before any task starts, then planned with [`zf_subagent::plan_swarm`] from
+//! the live [`zf_infra::InfraManager`] hardware telemetry and driven through
+//! [`zf_subagent::TeamOrchestrator::run_team`] so the topology picked for the
+//! goal (in-memory DAG scheduler vs lease-based [`zf_subagent::TaskBoard`]
+//! worker pool) and the infrastructure-capped concurrency are real. Finished
+//! runs are kept in a [`TeamStore`] capped at the most recent
+//! [`MAX_TEAM_RUNS`] records and persisted to `<data-dir>/teams.json` when the
+//! store is file-backed.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,8 +22,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use zf_core::{Result, RunId, ZfError};
 use zf_subagent::{
-    BoardMessage, MessageBoard, TaskExecution, TaskGraph, TaskRequest, TaskResult, TaskSpec,
-    TeamOrchestrator, WorktreeLease, WorktreeManager, detect_repo_root, spec_for_role,
+    AcceleratorProfile, BoardMessage, HardwareHint, MessageBoard, SwarmTopologyKind, TaskExecution,
+    TaskGraph, TaskRequest, TaskResult, TaskSpec, TeamOrchestrator, TeamSpec, WorktreeLease,
+    WorktreeManager, detect_repo_root, spec_for_role,
 };
 
 use crate::AppState;
@@ -29,14 +33,12 @@ use crate::AppState;
 pub const MAX_TEAM_RUNS: usize = 50;
 /// Largest `max_concurrency` a run request may ask for.
 const MAX_CONCURRENCY_LIMIT: usize = 8;
-/// Concurrency used when the caller omits `max_concurrency`.
-const DEFAULT_MAX_CONCURRENCY: usize = 4;
 /// File name of the persisted team history inside the data dir.
 pub const TEAMS_FILE: &str = "teams.json";
 
 /// One finished (or failed) team DAG execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamRunRecord {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamRecord {
     pub team_id: String,
     pub created_at: DateTime<Utc>,
     /// One of `running`, `completed` or `failed`.
@@ -44,13 +46,38 @@ pub struct TeamRunRecord {
     pub total_tokens: u64,
     pub results: Vec<TaskResult>,
     pub board_messages: Vec<BoardMessage>,
+    /// Coordination topology the run actually used, as a wire label
+    /// (`task_board`, `orchestrator_dag` or `recursive_subagent`).
+    #[serde(default)]
+    pub topology: String,
+    /// Physical scheduling model applied, from [`zf_subagent::plan_swarm`]:
+    /// `apple_unified_metal`, `nvidia_cuda_discrete` or `cpu_only`.
+    #[serde(default)]
+    pub optimization_profile: String,
+    /// Effective concurrency cap the infrastructure-backed swarm plan allowed.
+    #[serde(default)]
+    pub infra_concurrency_cap: usize,
+    /// Human-readable notes explaining the scheduling decisions and any
+    /// hardware-specific tradeoffs.
+    #[serde(default)]
+    pub scheduling_notes: Vec<String>,
+    /// Prompt tokens reported across every task in the run.
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    /// Cached prompt tokens reported across every task in the run.
+    #[serde(default)]
+    pub total_cached_tokens: u64,
+    /// `total_cached_tokens / total_input_tokens`, or `0` when there was no
+    /// input usage.
+    #[serde(default)]
+    pub cache_hit_rate: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 /// In-memory history of team runs, optionally backed by `teams.json`.
 pub struct TeamStore {
-    runs: Mutex<Vec<TeamRunRecord>>,
+    runs: Mutex<Vec<TeamRecord>>,
     path: PathBuf,
 }
 
@@ -68,7 +95,7 @@ impl TeamStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
         let path = data_dir.as_ref().join(TEAMS_FILE);
         let runs = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<TeamRunRecord>>(&bytes).map_err(|error| {
+            Ok(bytes) => serde_json::from_slice::<Vec<TeamRecord>>(&bytes).map_err(|error| {
                 ZfError::Store(format!("corrupt team store {}: {error}", path.display()))
             })?,
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
@@ -81,7 +108,7 @@ impl TeamStore {
     }
 
     /// Records one finished run, keeping only the newest [`MAX_TEAM_RUNS`].
-    pub fn push(&self, record: TeamRunRecord) {
+    pub fn push(&self, record: TeamRecord) {
         {
             let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
             runs.push(record);
@@ -96,7 +123,7 @@ impl TeamStore {
     }
 
     /// Every stored run, newest first.
-    pub fn list(&self) -> Vec<TeamRunRecord> {
+    pub fn list(&self) -> Vec<TeamRecord> {
         self.runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -169,6 +196,10 @@ pub struct TeamRunRequest {
     max_concurrency: Option<usize>,
     #[serde(default)]
     team_max_tokens: Option<u64>,
+    /// Optional topology override; when omitted [`zf_subagent::plan_swarm`]
+    /// picks one from the combined goal text.
+    #[serde(default)]
+    topology: Option<SwarmTopologyKind>,
     tasks: Vec<TaskInput>,
 }
 
@@ -180,17 +211,25 @@ pub async fn list(State(state): State<AppState>) -> Json<serde_json::Value> {
 
 /// `POST /teams/run` — validates and executes one team task DAG.
 ///
-/// `200 OK` with the finished [`TeamRunRecord`]; `400` for an empty task
+/// The goal text (every task prompt joined together) plus live hardware
+/// telemetry feed [`zf_subagent::plan_swarm`], which selects the coordination
+/// topology, the accelerator-aware concurrency budget and the scheduling
+/// notes. The run is dispatched through [`TeamOrchestrator::run_team`] so a
+/// `task_board`/`recursive_subagent` plan actually executes on the
+/// [`MessageBoard`]-backed [`zf_subagent::TaskBoard`] worker pool.
+///
+/// `200 OK` with the finished [`TeamRecord`]; `400` for an empty task
 /// list, an out-of-range `max_concurrency` or an invalid DAG (duplicate ids,
 /// unknown dependencies, cycles); `500` when the scheduler itself fails.
 pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>) -> Response {
     if body.tasks.is_empty() {
         return bad_request("tasks must not be empty");
     }
-    let max_concurrency = body.max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY);
-    if max_concurrency == 0 || max_concurrency > MAX_CONCURRENCY_LIMIT {
+    if let Some(requested) = body.max_concurrency
+        && (requested == 0 || requested > MAX_CONCURRENCY_LIMIT)
+    {
         return bad_request(format!(
-            "max_concurrency must be between 1 and {MAX_CONCURRENCY_LIMIT}, got {max_concurrency}"
+            "max_concurrency must be between 1 and {MAX_CONCURRENCY_LIMIT}, got {requested}"
         ));
     }
     let team_id = body
@@ -204,6 +243,23 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
         return bad_request(error.to_string());
     }
 
+    // The combined goal text drives execution-mode selection and the
+    // hardware-aware swarm plan.
+    let combined_goal = specs
+        .iter()
+        .map(|spec| spec.prompt.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hint = hardware_hint(&state);
+    let schedule = zf_subagent::plan_swarm(&combined_goal, body.topology, &hint);
+    // `zf-infra`'s hardware plan caps a caller's concurrency request; a caller
+    // asking for less than the cap keeps its smaller number.
+    let effective_concurrency = body
+        .max_concurrency
+        .map(|requested| requested.min(schedule.max_concurrency).max(1))
+        .unwrap_or(schedule.max_concurrency);
+    let topology = body.topology.unwrap_or(schedule.topology);
+
     let workspace = state
         .current_workspace()
         .map(PathBuf::from)
@@ -212,18 +268,23 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
     let runner = Arc::clone(&state.runner);
     let session_meta = state.session_meta.clone();
     let runs = state.run_status_table();
-    let outcome = match TeamOrchestrator::run_dag(
+    let usage = Arc::new(Mutex::new(TaskUsageTotals::default()));
+    let usage_for_executor = Arc::clone(&usage);
+    let outcome = match TeamOrchestrator::run_team(
         &team_id,
-        specs,
-        max_concurrency,
+        TeamSpec::new(specs).with_topology(topology),
+        effective_concurrency,
         body.team_max_tokens,
-        board,
+        Arc::clone(&board),
         move |request: TaskRequest| {
             let runner = Arc::clone(&runner);
             let workspace = workspace.clone();
             let session_meta = session_meta.clone();
             let runs = Arc::clone(&runs);
-            async move { run_team_task(runner, workspace, session_meta, runs, request).await }
+            let usage = Arc::clone(&usage_for_executor);
+            async move {
+                run_team_task(runner, workspace, session_meta, runs, usage, request).await
+            }
         },
     )
     .await
@@ -243,17 +304,59 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
     } else {
         "completed"
     };
-    let record = TeamRunRecord {
+    let usage = *usage.lock().unwrap_or_else(PoisonError::into_inner);
+    let record = TeamRecord {
         team_id,
         created_at: Utc::now(),
         status: status.to_string(),
         total_tokens: outcome.total_tokens,
         results: outcome.results,
-        board_messages: outcome.board_messages,
+        board_messages: board.snapshot(),
+        topology: topology_label(topology).to_string(),
+        optimization_profile: schedule.optimization_profile,
+        infra_concurrency_cap: schedule.max_concurrency,
+        scheduling_notes: schedule.scheduling_notes,
+        total_input_tokens: usage.input_tokens,
+        total_cached_tokens: usage.cached_tokens,
+        cache_hit_rate: usage.cache_hit_rate(),
         error,
     };
     state.teams.push(record.clone());
     Json(record).into_response()
+}
+
+/// Stable wire label for a [`SwarmTopologyKind`]; matches its `serde`
+/// `snake_case` representation so the label round-trips through JSON.
+fn topology_label(kind: SwarmTopologyKind) -> &'static str {
+    match kind {
+        SwarmTopologyKind::TaskBoard => "task_board",
+        SwarmTopologyKind::OrchestratorDag => "orchestrator_dag",
+        SwarmTopologyKind::RecursiveSubagent => "recursive_subagent",
+    }
+}
+
+/// Token usage summed across every child run in a team run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TaskUsageTotals {
+    input_tokens: u64,
+    cached_tokens: u64,
+}
+
+impl TaskUsageTotals {
+    /// Folds one child run's usage into the running team total.
+    fn add(&mut self, usage: zf_core::TokenUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
+    }
+
+    /// `cached / input`, or `0.0` when there were no input tokens.
+    fn cache_hit_rate(&self) -> f64 {
+        if self.input_tokens == 0 {
+            0.0
+        } else {
+            self.cached_tokens as f64 / self.input_tokens as f64
+        }
+    }
 }
 
 /// The full `POST /teams/plan` request body.
@@ -265,9 +368,41 @@ pub struct TeamPlanRequest {
     pub topology: Option<zf_subagent::SwarmTopologyKind>,
 }
 
+/// Maps the live infra hardware probe onto a [`zf_subagent::AcceleratorProfile`]
+/// so [`zf_subagent::plan_swarm`] sizes the swarm for the real memory layout.
+///
+/// `Metal`/Apple Silicon shares one unified pool (`AppleUnified`); an NVIDIA
+/// `Cuda` GPU has dedicated VRAM separate from system RAM (`NvidiaCuda`); any
+/// other host is `CpuOnly`.
+fn accelerator_profile(hardware: &zf_infra::HardwareProfile) -> AcceleratorProfile {
+    let system_ram_gb = hardware.ram_total_mb as f64 / 1024.0;
+    if let Some(metal) = hardware.accelerators.iter().find(|accelerator| {
+        accelerator.backend == zf_infra::ComputeBackend::Metal
+            || (accelerator.unified_memory && accelerator.backend != zf_infra::ComputeBackend::Cuda)
+    }) {
+        let unified_memory_gb = if metal.vram_total_mb > 0 {
+            metal.vram_total_mb as f64 / 1024.0
+        } else {
+            system_ram_gb
+        };
+        return AcceleratorProfile::AppleUnified { unified_memory_gb };
+    }
+    if let Some(cuda) = hardware
+        .accelerators
+        .iter()
+        .find(|accelerator| accelerator.backend == zf_infra::ComputeBackend::Cuda)
+    {
+        return AcceleratorProfile::NvidiaCuda {
+            vram_gb: cuda.vram_total_mb as f64 / 1024.0,
+            system_ram_gb,
+        };
+    }
+    AcceleratorProfile::CpuOnly { system_ram_gb }
+}
+
 /// Builds a [`zf_subagent::HardwareHint`] from the live infra manager's
 /// telemetry, or sensible defaults when no infra manager is configured.
-fn hardware_hint(state: &AppState) -> zf_subagent::HardwareHint {
+fn hardware_hint(state: &AppState) -> HardwareHint {
     match state.infra.as_ref() {
         Some(infra) => {
             let hardware = infra.hardware();
@@ -284,21 +419,29 @@ fn hardware_hint(state: &AppState) -> zf_subagent::HardwareHint {
                     )
                 })
                 .count();
-            zf_subagent::HardwareHint {
+            HardwareHint {
                 cpu_cores: hardware.cpu_cores,
                 available_memory_gb: hardware.ram_total_mb as f64 / 1024.0,
                 active_local_workers,
                 remote_api_concurrency_cap: infra.recommended_swarm_concurrency(),
+                accelerator: Some(accelerator_profile(hardware)),
             }
         }
-        None => zf_subagent::HardwareHint {
-            cpu_cores: std::thread::available_parallelism()
+        None => {
+            let cpu_cores = std::thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(4),
-            available_memory_gb: 8.0,
-            active_local_workers: 0,
-            remote_api_concurrency_cap: 4,
-        },
+                .unwrap_or(4);
+            let available_memory_gb = 8.0;
+            HardwareHint {
+                cpu_cores,
+                available_memory_gb,
+                active_local_workers: 0,
+                remote_api_concurrency_cap: 4,
+                accelerator: Some(AcceleratorProfile::CpuOnly {
+                    system_ram_gb: available_memory_gb,
+                }),
+            }
+        }
     }
 }
 
@@ -326,6 +469,7 @@ async fn run_team_task(
     workspace: PathBuf,
     session_meta: crate::sessions::SessionMetaStore,
     runs: crate::RunStatusTable,
+    usage: Arc<Mutex<TaskUsageTotals>>,
     request: TaskRequest,
 ) -> Result<TaskExecution> {
     let TaskRequest {
@@ -389,6 +533,10 @@ async fn run_team_task(
     }
     let lease = lease;
     let outcome = outcome?;
+    usage
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add(outcome.usage);
     let mut content = outcome.content;
     if let Some(ref lease) = lease
         && let Ok(stat) = lease.diff_stat()
@@ -757,5 +905,89 @@ mod tests {
             .unwrap();
         let branches = String::from_utf8_lossy(&branches.stdout);
         assert!(branches.trim().is_empty(), "branches: {branches}");
+    }
+
+    /// Builds an [`zf_infra::InfraManager`] around a deterministic Apple
+    /// Silicon unified-memory hardware profile so the swarm plan is stable
+    /// regardless of the host running the test suite.
+    fn infra_with_apple_unified(cores: usize, ram_mb: u64) -> Arc<zf_infra::InfraManager> {
+        use zf_infra::{
+            AcceleratorInfo, ComputeBackend, HardwareProfile, InfraManager, ModelRegistry,
+            WorkerManager,
+        };
+        let hardware = HardwareProfile {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpu_brand: "Apple M3 Pro".into(),
+            cpu_cores: cores,
+            ram_total_mb: ram_mb,
+            accelerators: vec![AcceleratorInfo {
+                backend: ComputeBackend::Metal,
+                name: "Apple M3 Pro".into(),
+                vram_total_mb: ram_mb,
+                vram_budget_mb: ram_mb,
+                unified_memory: true,
+            }],
+            primary_local_backend: ComputeBackend::Metal,
+            probed_at: Utc::now(),
+        };
+        Arc::new(InfraManager::with_hardware(
+            hardware,
+            ModelRegistry::in_memory(ComputeBackend::Metal),
+            WorkerManager::new(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn run_populates_telemetry_from_live_infra_hardware() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(FakeModel::new(vec![
+            CompletionResponse::text("a done"),
+            CompletionResponse::text("b done"),
+        ]));
+        // 10 cores / 24 GiB unified memory: plan_swarm computes a unified-pool
+        // budget, caps it by free cores and the remote API cap, and reports an
+        // Apple-unified optimization profile with scheduling notes.
+        let state =
+            state_with_model(dir.path(), model).with_infra(infra_with_apple_unified(10, 24 * 1024));
+        let app = crate::build_router(state);
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/teams/run",
+                Some(serde_json::json!({
+                    "team_id": "telemetry-team",
+                    "tasks": [
+                        { "id": "a", "role": "researcher", "prompt": "Research the auth module" },
+                        { "id": "b", "role": "coder", "prompt": "document findings", "depends_on": ["a"] }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let record = response_json(response).await;
+
+        // Topology reflects the plan chosen from the combined research goal.
+        assert_eq!(record["topology"], "orchestrator_dag");
+        // The optimization profile comes from the live Metal accelerator probe.
+        assert_eq!(record["optimization_profile"], "apple_unified_metal");
+        // The infra-backed plan caps concurrency at >= 1.
+        let cap = record["infra_concurrency_cap"].as_u64().unwrap();
+        assert!(cap >= 1, "cap must be positive: {record}");
+        // Scheduling notes explain the hardware-specific tradeoffs.
+        let notes = record["scheduling_notes"].as_array().unwrap();
+        assert!(!notes.is_empty(), "notes must be populated: {record}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.as_str().unwrap_or_default().contains("unified")),
+            "notes must mention unified memory: {record}"
+        );
+        // Usage aggregates are present even when the fake model reports none.
+        assert!(record["total_input_tokens"].is_u64());
+        assert!(record["total_cached_tokens"].is_u64());
+        assert!(record["cache_hit_rate"].is_f64());
     }
 }

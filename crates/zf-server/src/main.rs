@@ -536,8 +536,9 @@ async fn register_mcp_servers(
 /// same model, event log, checkpoints and config.
 ///
 /// The returned registry holds a copy of every tool already in `tools` plus
-/// `task`, so the parent run can still reach the originals. Subagent runs use
-/// the pre-`task` registry, which keeps delegation one level deep. The
+/// `task`, so the parent run can still reach the originals. Subagent runs get
+/// the pre-`task` registry plus a nested `task` tool while they still have
+/// recursion budget: delegation recurses up to two levels deep. The
 /// orchestrator's child-spawned hook links every child run to the active
 /// parent conversation when `state` carries a session-meta store.
 fn install_task_tool(
@@ -551,7 +552,8 @@ fn install_task_tool(
 ) -> std::io::Result<ToolRegistry> {
     let base = Arc::new(tools);
     let mut orchestrator =
-        SubagentOrchestrator::new(model, event_log, checkpoints, Arc::clone(&base), config);
+        SubagentOrchestrator::new(model, event_log, checkpoints, Arc::clone(&base), config)
+            .with_max_depth(2);
     if let Some(hook) = child_hook {
         orchestrator = orchestrator.with_child_spawned_hook(hook);
     }

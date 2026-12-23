@@ -276,8 +276,17 @@ export interface TeamInfo {
     tokens_used: number;
     duration_ms: number;
   }>;
-  board_messages: Array<{ [k: string]: unknown }>;
+  /** Board entries may arrive in spec (`sender`/`topic`/`content`) or Rust-native (`from`/`kind`/`body`) form. */
+  board_messages: Array<{ sender: string; topic: string; content: string; ts?: string }>;
   error: string | null;
+  /** Hardware optimization profile chosen for the swarm, e.g. `apple_unified_metal`. */
+  topology?: string;
+  optimization_profile?: string;
+  infra_concurrency_cap?: number;
+  scheduling_notes?: string[];
+  total_input_tokens?: number;
+  total_cached_tokens?: number;
+  cache_hit_rate?: number;
 }
 
 export interface ArtifactInfo {

@@ -4398,6 +4398,113 @@ a:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.zf-tm-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 0 12px 9px;
+  min-width: 0;
+}
+.zf-tm-tel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zf-tm-tel-pill.hw {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+.zf-tm-tel-pill.cache {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+  border-color: transparent;
+}
+.zf-tm-board {
+  border-top: 1px solid var(--border-color);
+  min-width: 0;
+}
+.zf-tm-board-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.zf-tm-board-toggle:hover {
+  background: var(--surface-hover);
+}
+.zf-tm-board-list {
+  padding: 0 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.zf-tm-board-msg {
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  background: var(--canvas-bg);
+  padding: 7px 9px;
+  min-width: 0;
+}
+.zf-tm-board-msg-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.zf-tm-board-sender {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.zf-tm-board-topic {
+  font-size: 10px;
+  font-weight: 550;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zf-tm-board-ts {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.zf-tm-board-content {
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
 
 @media (max-width: 760px) {
   .zf-tm-page {

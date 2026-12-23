@@ -29,7 +29,10 @@ pub mod topology;
 mod types;
 pub mod worktree;
 
-pub use board::{BoardMessage, MessageBoard, MessageKind};
+pub use board::{
+    BOARD_POST_TOOL_NAME, BOARD_READ_TOOL_NAME, BoardMessage, BoardPostTool, BoardReadTool,
+    MessageBoard, MessageKind,
+};
 pub use builtin::{builtin_specs, spec_for_role};
 pub use orchestrator::{ChildFinishedHook, ChildSpawnedHook, SubagentOrchestrator, filter_tools};
 pub use task_tool::{TASK_TOOL_NAME, TaskTool};
@@ -39,8 +42,9 @@ pub use team::{
 };
 pub use team_tool::{TEAM_RUN_TOOL_NAME, TeamRunTool};
 pub use topology::{
-    BoardTask, BoardTaskStatus, ExecutionMode, HardwareHint, RecursiveDepthGuard, SharedTaskBoard,
-    SwarmSchedulePlan, SwarmTopologyKind, TaskBoard, plan_swarm, recommend_execution_mode,
+    AcceleratorProfile, BoardTask, BoardTaskStatus, ExecutionMode, HardwareHint,
+    RecursiveDepthGuard, SharedTaskBoard, SwarmSchedulePlan, SwarmTopologyKind, TaskBoard,
+    plan_swarm, recommend_execution_mode,
 };
 pub use types::{SubagentResult, SubagentSpec, SubagentTask};
 pub use worktree::{WorktreeLease, WorktreeManager, detect_repo_root, short_id};

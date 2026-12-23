@@ -116,3 +116,37 @@ test('validateTeamTasks catches duplicates, unknown deps and cycles', () => {
 
   assert.ok(validateTeamTasks([ok[0]]).some((m) => /at least 2 tasks/.test(m)));
 });
+
+test('telemetry helpers format profiles, topologies, cache percent and board messages', async () => {
+  const mod = await import('./teamPresets.ts');
+  assert.equal(mod.hardwareProfileLabel('apple_unified_metal'), 'Apple Unified · Metal');
+  assert.equal(mod.hardwareProfileLabel('nvidia_cuda_discrete'), 'NVIDIA CUDA · Discrete');
+  assert.equal(mod.hardwareProfileLabel('cpu_only'), 'CPU');
+  assert.equal(mod.hardwareProfileLabel('custom'), 'custom');
+  assert.equal(mod.hardwareProfileLabel(undefined), '');
+
+  assert.equal(mod.topologyLabel('task_board'), 'TaskBoard');
+  assert.equal(mod.topologyLabel('orchestrator_dag'), 'DAG');
+  assert.equal(mod.topologyLabel('dag'), 'DAG');
+  assert.equal(mod.topologyLabel('recursive_subagent'), 'Recursive');
+  assert.equal(mod.topologyLabel('other'), 'other');
+
+  assert.equal(mod.cacheHitPercent(0, 0), null);
+  assert.equal(mod.cacheHitPercent(1000, 250), 25);
+  assert.equal(mod.cacheHitPercent(1000, 0, 0.75), 75);
+  assert.equal(mod.cacheHitPercent(1000, 0, 40), 40);
+  assert.equal(mod.cacheHitPercent(1000, 2000), 100);
+
+  const views = mod.boardMessageViews([
+    { sender: 'architect', topic: 'plan', content: 'done', ts: '2026-01-01T00:00:00Z' },
+    { from: 'lead', to: 'backend', kind: 'directive', body: 'build it', created_at: '2026-01-01T00:01:00Z' },
+    'garbage',
+    null,
+  ]);
+  assert.equal(views.length, 2);
+  assert.deepEqual(views[0], { sender: 'architect', topic: 'plan', content: 'done', ts: '2026-01-01T00:00:00Z' });
+  assert.equal(views[1].sender, 'lead');
+  assert.equal(views[1].content, 'build it');
+  assert.equal(views[1].topic, 'directive');
+  assert.deepEqual(mod.boardMessageViews(null), []);
+});
