@@ -176,6 +176,7 @@ export function TeamsView() {
   const [teamId, setTeamId] = useState('');
   const [maxConcurrency, setMaxConcurrency] = useState('');
   const [teamMaxTokens, setTeamMaxTokens] = useState('');
+  const [topology, setTopology] = useState<'auto' | 'task_board' | 'orchestrator_dag' | 'recursive_subagent'>('auto');
   const [tasks, setTasks] = useState<TaskDraft[]>(() =>
     draftsFromBlueprint(findBlueprint(DEFAULT_BLUEPRINT_ID), ''),
   );
@@ -368,6 +369,7 @@ export function TeamsView() {
           Number.isFinite(maxTokensNum) && maxTokensNum > 0
             ? Math.round(maxTokensNum)
             : undefined,
+        ...(topology !== 'auto' ? { topology } : {}),
         tasks: payloadTasks,
       });
       setTeams((prev) => [result, ...prev]);
@@ -554,6 +556,36 @@ export function TeamsView() {
                   ? ` · recommended ≤ ${suggestedConcurrency}`
                   : ''}
               </span>
+              <label className="zf-tm-meta-chip" title="Coordination topology">
+                <Layers size={12} />
+                <select
+                  aria-label="Coordination topology"
+                  value={topology}
+                  onChange={(e) =>
+                    setTopology(
+                      e.target.value as
+                        | 'auto'
+                        | 'task_board'
+                        | 'orchestrator_dag'
+                        | 'recursive_subagent',
+                    )
+                  }
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'inherit',
+                    fontSize: 'inherit',
+                    fontFamily: 'inherit',
+                    outline: 'none',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="task_board">TaskBoard</option>
+                  <option value="orchestrator_dag">DAG</option>
+                  <option value="recursive_subagent">Recursive</option>
+                </select>
+              </label>
               <span className="zf-tm-meta-hint">⌘/Ctrl + Enter to launch</span>
             </div>
             <button

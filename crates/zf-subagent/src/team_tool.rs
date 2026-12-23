@@ -10,7 +10,8 @@ use zf_tools::Tool;
 use crate::board::MessageBoard;
 use crate::builtin::spec_for_role;
 use crate::orchestrator::SubagentOrchestrator;
-use crate::team::{TaskExecution, TaskGraph, TaskRequest, TaskSpec, TeamOrchestrator};
+use crate::team::{TaskExecution, TaskGraph, TaskRequest, TaskSpec, TeamOrchestrator, TeamSpec};
+use crate::topology::SwarmTopologyKind;
 use crate::types::{SubagentSpec, SubagentTask};
 use crate::worktree::{WorktreeLease, WorktreeManager, detect_repo_root};
 
@@ -61,6 +62,10 @@ struct TeamRunArgs {
     max_concurrency: Option<usize>,
     #[serde(default)]
     team_max_tokens: Option<u64>,
+    /// Optional coordination topology (`task_board`, `orchestrator_dag`,
+    /// `recursive_subagent`). Omitted keeps the default in-memory DAG scheduler.
+    #[serde(default)]
+    topology: Option<SwarmTopologyKind>,
     tasks: Vec<TaskInput>,
 }
 
@@ -103,6 +108,11 @@ impl Tool for TeamRunTool {
                 "team_id": { "type": "string" },
                 "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
                 "team_max_tokens": { "type": "integer", "minimum": 0 },
+                "topology": {
+                    "type": "string",
+                    "enum": ["task_board", "orchestrator_dag", "recursive_subagent"],
+                    "description": "Optional coordination topology; omitted keeps the in-memory DAG scheduler."
+                },
                 "tasks": {
                     "type": "array",
                     "items": {
@@ -147,10 +157,15 @@ impl Tool for TeamRunTool {
 
         let workspace = self.orchestrator.workspace_root().to_path_buf();
         let board = Arc::new(MessageBoard::new());
-        let orchestrator = Arc::clone(&self.orchestrator);
-        let outcome = TeamOrchestrator::run_dag(
+        let orchestrator = self
+            .orchestrator
+            .clone_with_message_board(Arc::clone(&board), team_id.clone());
+        let outcome = TeamOrchestrator::run_team(
             &team_id,
-            specs,
+            match parsed.topology {
+                Some(topology) => TeamSpec::new(specs).with_topology(topology),
+                None => TeamSpec::new(specs),
+            },
             max_concurrency,
             parsed.team_max_tokens,
             Arc::clone(&board),
@@ -341,6 +356,70 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ZfError::Tool(_)), "{error:?}");
         assert!(error.to_string().contains("max_concurrency"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn team_run_worker_posts_live_message_to_the_shared_board() {
+        // The single worker calls `board_post` (proving the tool is registered
+        // in its live toolset), then answers. The posted note must surface in
+        // the run's `board_messages`.
+        let model = Arc::new(FakeModel::new(vec![
+            CompletionResponse::with_tool_calls(
+                "",
+                vec![zf_core::ToolCall {
+                    call_id: "call-1".into(),
+                    name: crate::BOARD_POST_TOOL_NAME.into(),
+                    args: json!({
+                        "topic": "findings",
+                        "content": "auth middleware lives in auth.rs"
+                    }),
+                }],
+            ),
+            CompletionResponse::text("posted done"),
+        ]));
+        let (tool, _dir) = harness_tool(model);
+
+        let output = tool
+            .call(json!({
+                "team_id": "live-board-team",
+                "tasks": [
+                    { "id": "a", "role": "researcher", "prompt": "look around" }
+                ]
+            }))
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&output).unwrap();
+        let messages = value["board_messages"].as_array().unwrap();
+        let posted = messages.iter().find(|message| {
+            message["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("auth middleware lives in auth.rs"))
+        });
+        assert!(
+            posted.is_some(),
+            "worker's board_post message must be recorded on the shared board: {messages:?}"
+        );
+        let posted = posted.unwrap();
+        assert_eq!(posted["from"], "researcher");
+        assert_eq!(posted["topic"], "findings");
+        assert_eq!(posted["team_id"], "live-board-team");
+    }
+
+    #[tokio::test]
+    async fn team_run_accepts_a_topology_override() {
+        let model = Arc::new(FakeModel::new(vec![CompletionResponse::text("done")]));
+        let (tool, _dir) = harness_tool(model);
+        let output = tool
+            .call(json!({
+                "topology": "task_board",
+                "tasks": [
+                    { "id": "a", "role": "coder", "prompt": "work" }
+                ]
+            }))
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["results"][0]["status"], "succeeded");
     }
 
     struct CapturingModel {

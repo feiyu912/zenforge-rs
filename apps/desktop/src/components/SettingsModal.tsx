@@ -29,6 +29,7 @@ import {
   type ModelProfileInput,
   type PairingInfo,
   type RelayConfig,
+  type RuntimeConfig,
   type ThemeId,
   type WebTestResponse,
   type WebSearchConfig,
@@ -107,6 +108,25 @@ const MEMORY_SCOPES: Array<{ id: string; label: string }> = [
 ];
 
 const PROFILE_BUDGETS: number[] = [400, 600, 900, 1200];
+
+type CompactionStrategy = NonNullable<RuntimeConfig['compaction_strategy']>;
+
+const DEFAULT_COMPACTION_STRATEGY: CompactionStrategy = 'hybrid';
+const DEFAULT_AUTO_COMPACTION_THRESHOLD = 0.78;
+
+const COMPACTION_STRATEGIES: Array<{ id: CompactionStrategy; label: string }> = [
+  { id: 'hybrid', label: 'Hybrid' },
+  { id: 'tool_output_prune', label: 'Tool Prune' },
+  { id: 'recency_sliding', label: 'Recency Sliding' },
+  { id: 'full_overview_summary', label: 'Overview Summary' },
+];
+
+const COMPACTION_THRESHOLDS: Array<{ value: number; label: string }> = [
+  { value: 0.65, label: '65%' },
+  { value: 0.78, label: '78%' },
+  { value: 0.85, label: '85%' },
+  { value: 0.9, label: '90%' },
+];
 
 function formatProfileTimestamp(value?: string | null): string | null {
   if (!value) return null;
@@ -387,6 +407,15 @@ export function SettingsModal({
   >(null);
   const profileLoadedRef = useRef(false);
 
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig>({});
+  const [compactionStrategy, setCompactionStrategy] = useState<CompactionStrategy>(
+    DEFAULT_COMPACTION_STRATEGY,
+  );
+  const [autoCompactionThreshold, setAutoCompactionThreshold] = useState<number>(
+    DEFAULT_AUTO_COMPACTION_THRESHOLD,
+  );
+  const [compactionSaving, setCompactionSaving] = useState(false);
+
   useEffect(() => {
     if (!open) return;
     memoryLoadedRef.current = false;
@@ -471,7 +500,12 @@ export function SettingsModal({
     api
       .getRuntimeConfig()
       .then((cfg) => {
+        setRuntimeConfig(cfg);
         if (cfg.memory_policy) setMemoryPolicyState(cfg.memory_policy);
+        if (cfg.compaction_strategy) setCompactionStrategy(cfg.compaction_strategy);
+        if (typeof cfg.auto_compaction_threshold === 'number') {
+          setAutoCompactionThreshold(cfg.auto_compaction_threshold);
+        }
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
     void fetchMemories('all', '');
@@ -929,13 +963,48 @@ export function SettingsModal({
     setError(null);
     setNotice(null);
     try {
-      await api.setRuntimeConfig({ memory_policy: policy });
+      const next = await api.setRuntimeConfig({ memory_policy: policy });
+      setRuntimeConfig(next);
       setNotice('Memory policy saved.');
     } catch (err) {
       setMemoryPolicyState(prev);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setMemoryPolicySaving(false);
+    }
+  };
+
+  const saveCompactionConfig = async (patch: {
+    compaction_strategy?: CompactionStrategy;
+    auto_compaction_threshold?: number;
+  }) => {
+    const prevStrategy = compactionStrategy;
+    const prevThreshold = autoCompactionThreshold;
+    if (patch.compaction_strategy !== undefined) setCompactionStrategy(patch.compaction_strategy);
+    if (patch.auto_compaction_threshold !== undefined) {
+      setAutoCompactionThreshold(patch.auto_compaction_threshold);
+    }
+    setCompactionSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await api.setRuntimeConfig({
+        workspace_root: runtimeConfig.workspace_root,
+        memory_policy: runtimeConfig.memory_policy ?? memoryPolicy,
+        ...patch,
+      });
+      setRuntimeConfig(next);
+      if (next.compaction_strategy) setCompactionStrategy(next.compaction_strategy);
+      if (typeof next.auto_compaction_threshold === 'number') {
+        setAutoCompactionThreshold(next.auto_compaction_threshold);
+      }
+      setNotice('Auto-compaction saved.');
+    } catch (err) {
+      setCompactionStrategy(prevStrategy);
+      setAutoCompactionThreshold(prevThreshold);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompactionSaving(false);
     }
   };
 
@@ -2097,6 +2166,128 @@ export function SettingsModal({
                   </div>
                 );
               })()}
+
+              <div
+                style={{
+                  border: '1px solid var(--border-color)',
+                  borderRadius: 12,
+                  background: 'var(--surface-bg)',
+                  padding: 14,
+                  marginBottom: 20,
+                }}
+              >
+                <div style={{ marginBottom: 10 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 650 }}>Auto-Compaction</div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      lineHeight: 1.45,
+                      color: 'var(--text-secondary)',
+                      marginTop: 2,
+                    }}
+                  >
+                    Automatically compresses older context when the window fills up.
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 8,
+                    marginBottom: 10,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      letterSpacing: '0.05em',
+                      textTransform: 'uppercase',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    Strategy
+                  </span>
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                    {COMPACTION_STRATEGIES.map((s) => {
+                      const active = compactionStrategy === s.id;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          disabled={compactionSaving}
+                          onClick={() =>
+                            void saveCompactionConfig({ compaction_strategy: s.id })
+                          }
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: 999,
+                            fontSize: 12,
+                            fontWeight: 500,
+                            border: `1px solid ${active ? 'var(--accent)' : 'var(--border-color)'}`,
+                            background: active ? 'var(--accent-soft)' : 'var(--canvas-bg)',
+                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {s.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      letterSpacing: '0.05em',
+                      textTransform: 'uppercase',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    Trigger
+                  </span>
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                    {COMPACTION_THRESHOLDS.map((t) => {
+                      const active = autoCompactionThreshold === t.value;
+                      return (
+                        <button
+                          key={t.value}
+                          type="button"
+                          disabled={compactionSaving}
+                          onClick={() =>
+                            void saveCompactionConfig({ auto_compaction_threshold: t.value })
+                          }
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: 999,
+                            fontSize: 12,
+                            fontWeight: 500,
+                            fontVariantNumeric: 'tabular-nums',
+                            border: `1px solid ${active ? 'var(--accent)' : 'var(--border-color)'}`,
+                            background: active ? 'var(--accent-soft)' : 'var(--canvas-bg)',
+                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
 
               <div
                 style={{

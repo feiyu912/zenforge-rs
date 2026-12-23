@@ -198,6 +198,38 @@ impl Runner {
         self.tools.specs()
     }
 
+    /// Returns a copy of this runner whose registry also carries `extras`,
+    /// sharing every `Arc` handle (model, event log, checkpoints, gates and so
+    /// on) with `self` so per-run tool overlays cost no duplicate state.
+    pub fn with_extra_tools(&self, extras: Vec<Arc<dyn zf_tools::Tool>>) -> Self {
+        let mut tools = self.tools.clone();
+        for tool in extras {
+            tools.register(tool);
+        }
+        Self {
+            model: Arc::clone(&self.model),
+            tools,
+            event_log: Arc::clone(&self.event_log),
+            checkpoints: Arc::clone(&self.checkpoints),
+            config: self.config.clone(),
+            gates: self.gates.clone(),
+            events: self.events.clone(),
+            cancels: Arc::clone(&self.cancels),
+            steers: Arc::clone(&self.steers),
+            streaming: self.streaming,
+            system_prompt: self.system_prompt.clone(),
+            system_prompt_provider: self.system_prompt_provider.clone(),
+            layered_prompt_provider: self.layered_prompt_provider.clone(),
+            compactor: self.compactor.clone(),
+            auto_compaction_provider: self.auto_compaction_provider.clone(),
+            max_tool_concurrency: self.max_tool_concurrency,
+            hooks: self.hooks.clone(),
+            redactor: self.redactor.clone(),
+            telemetry: self.telemetry.clone(),
+            budget: self.budget.clone(),
+        }
+    }
+
     /// Installs hard per-run limits.
     ///
     /// A run that exceeds any configured limit in `budget` is aborted with

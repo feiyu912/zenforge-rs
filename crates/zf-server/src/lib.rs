@@ -951,6 +951,7 @@ async fn create_run(
     let Some(prompt) = images::finalize_prompt(&body.prompt, &images) else {
         return bad_request("prompt or images is required");
     };
+    let prompt = apply_skill_replay_hint(&state.data_dir, prompt);
     if params.wait {
         return match state
             .runner
@@ -1122,6 +1123,22 @@ async fn continue_run_endpoint(
 ///
 /// Returns the final content on success and the error message on failure, so
 /// a job manager can mirror the same outcome into its own record.
+/// Prepends a one-line dynamic replay hint to `prompt` when an installed skill
+/// matches it, leaving the prompt unchanged otherwise.
+///
+/// The hint rides on the run prompt, never the static system prompt, so the
+/// cacheable system prefix stays byte-identical across turns and Prompt
+/// Caching is not disturbed.
+fn apply_skill_replay_hint(data_dir: &std::path::Path, prompt: String) -> String {
+    match skills_api::replay_hint_for_prompt(data_dir, &prompt) {
+        Some(matched) => format!(
+            "[Skill replay match: '{}' — read its SKILL.md if relevant before reinventing steps]\n\n{prompt}",
+            matched.name
+        ),
+        None => prompt,
+    }
+}
+
 /// Spawns a best-effort background distillation of a successfully completed
 /// run into a reusable skill candidate under `<data_dir>/skills/.candidates`.
 ///
@@ -1859,3 +1876,50 @@ async fn create_memory(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod replay_hint_tests {
+    use super::apply_skill_replay_hint;
+
+    #[test]
+    fn injects_hint_for_matching_skill_and_leaves_others_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("skills/bank-reconcile");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: bank-reconcile\ndescription: Reconcile bank statements\n---\nBody.\n",
+        )
+        .unwrap();
+
+        // A prompt that matches the installed skill gets a one-line replay hint
+        // prepended above the unchanged original prompt.
+        let matched = apply_skill_replay_hint(
+            dir.path(),
+            "reconcile bank statements for last month".to_string(),
+        );
+        assert!(
+            matched.starts_with("[Skill replay match: 'bank-reconcile'"),
+            "{matched}"
+        );
+        assert!(
+            matched.ends_with("reconcile bank statements for last month"),
+            "original prompt must remain intact: {matched}"
+        );
+        assert!(matched.contains("SKILL.md"), "{matched}");
+
+        // A non-matching prompt is returned byte-for-byte unchanged.
+        let untouched = "unrelated zebra query".to_string();
+        assert_eq!(
+            apply_skill_replay_hint(dir.path(), untouched.clone()),
+            untouched
+        );
+
+        // An empty data dir (no skills installed) also leaves the prompt alone.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            apply_skill_replay_hint(empty.path(), untouched.clone()),
+            untouched
+        );
+    }
+}

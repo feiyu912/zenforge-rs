@@ -270,6 +270,10 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
     let runs = state.run_status_table();
     let usage = Arc::new(Mutex::new(TaskUsageTotals::default()));
     let usage_for_executor = Arc::clone(&usage);
+    let binding = BoardBinding {
+        board: Arc::clone(&board),
+        team_id: team_id.clone(),
+    };
     let outcome = match TeamOrchestrator::run_team(
         &team_id,
         TeamSpec::new(specs).with_topology(topology),
@@ -282,8 +286,18 @@ pub async fn run(State(state): State<AppState>, Json(body): Json<TeamRunRequest>
             let session_meta = session_meta.clone();
             let runs = Arc::clone(&runs);
             let usage = Arc::clone(&usage_for_executor);
+            let binding = binding.clone();
             async move {
-                run_team_task(runner, workspace, session_meta, runs, usage, request).await
+                run_team_task(
+                    runner,
+                    workspace,
+                    session_meta,
+                    runs,
+                    usage,
+                    binding,
+                    request,
+                )
+                .await
             }
         },
     )
@@ -457,6 +471,14 @@ pub async fn plan(State(state): State<AppState>, Json(body): Json<TeamPlanReques
     Json(schedule).into_response()
 }
 
+/// Shared team board a Swarm worker's `board_post` / `board_read` tools are
+/// bound to, so its live posts surface in the run's [`MessageBoard`].
+#[derive(Clone)]
+struct BoardBinding {
+    board: Arc<MessageBoard>,
+    team_id: String,
+}
+
 /// Delegates one task to a fresh child run on the shared runner, folding
 /// each predecessor's summary into the child prompt.
 ///
@@ -470,6 +492,7 @@ async fn run_team_task(
     session_meta: crate::sessions::SessionMetaStore,
     runs: crate::RunStatusTable,
     usage: Arc<Mutex<TaskUsageTotals>>,
+    binding: BoardBinding,
     request: TaskRequest,
 ) -> Result<TaskExecution> {
     let TaskRequest {
@@ -514,7 +537,20 @@ async fn run_team_task(
     );
     session_meta.bind(&child_id.0, &workspace.to_string_lossy());
     crate::set_table_status(&runs, &child_id.0, crate::RunStatus::Running);
-    let outcome = runner.run_with_id(child_id.clone(), &prompt).await;
+    // Give this worker its own `board_post` / `board_read` bound to the run's
+    // shared MessageBoard so live peer posts surface in `board.snapshot()`.
+    let worker_runner = runner.with_extra_tools(vec![
+        Arc::new(zf_subagent::BoardPostTool::new(
+            Arc::clone(&binding.board),
+            binding.team_id.clone(),
+            spec.role.clone(),
+        )) as Arc<dyn zf_tools::Tool>,
+        Arc::new(zf_subagent::BoardReadTool::new(
+            Arc::clone(&binding.board),
+            binding.team_id.clone(),
+        )) as Arc<dyn zf_tools::Tool>,
+    ]);
+    let outcome = worker_runner.run_with_id(child_id.clone(), &prompt).await;
     match &outcome {
         Ok(_) => crate::set_table_status(
             &runs,
@@ -989,5 +1025,57 @@ mod tests {
         assert!(record["total_input_tokens"].is_u64());
         assert!(record["total_cached_tokens"].is_u64());
         assert!(record["cache_hit_rate"].is_f64());
+    }
+
+    #[tokio::test]
+    async fn team_worker_can_post_a_live_message_onto_the_shared_board() {
+        let dir = tempfile::tempdir().unwrap();
+        // Worker calls `board_post` once, then answers.
+        let model = Arc::new(FakeModel::new(vec![
+            CompletionResponse::with_tool_calls(
+                "",
+                vec![zf_core::ToolCall {
+                    call_id: "call-1".into(),
+                    name: zf_subagent::BOARD_POST_TOOL_NAME.into(),
+                    args: serde_json::json!({
+                        "topic": "findings",
+                        "content": "worker found the live board"
+                    }),
+                }],
+            ),
+            CompletionResponse::text("posted"),
+        ]));
+        let app = crate::build_router(state_with_model(dir.path(), model));
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/teams/run",
+                Some(serde_json::json!({
+                    "team_id": "live-board-team",
+                    "tasks": [
+                        { "id": "a", "role": "researcher", "prompt": "look around" }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let record = response_json(response).await;
+
+        let messages = record["board_messages"].as_array().unwrap();
+        let posted = messages.iter().find(|message| {
+            message["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("worker found the live board"))
+        });
+        assert!(
+            posted.is_some(),
+            "worker's board_post message must surface in board_messages: {messages:?}"
+        );
+        let posted = posted.unwrap();
+        assert_eq!(posted["from"], "researcher");
+        assert_eq!(posted["topic"], "findings");
+        assert_eq!(posted["team_id"], "live-board-team");
     }
 }

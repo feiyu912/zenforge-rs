@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::Tool;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
 }

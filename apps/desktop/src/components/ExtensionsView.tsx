@@ -6,6 +6,7 @@ import {
   presetEnvRequirements,
   type McpPreset,
   type McpServerInfo,
+  type SkillCandidate,
   type SkillCatalogItem,
   type SkillInfo,
 } from '../api';
@@ -205,6 +206,7 @@ export function ExtensionsView() {
   const [query, setQuery] = useState('');
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [catalog, setCatalog] = useState<SkillCatalogItem[]>([]);
+  const [candidates, setCandidates] = useState<SkillCandidate[]>([]);
   const [servers, setServers] = useState<McpServerInfo[]>([]);
   const [presets, setPresets] = useState<McpPreset[]>([]);
   const [loading, setLoading] = useState(true);
@@ -229,12 +231,14 @@ export function ExtensionsView() {
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const [skillRes, mcpRes] = await Promise.all([
+      const [skillRes, mcpRes, candidateRes] = await Promise.all([
         api.skills(),
         api.mcpServers(),
+        api.skillCandidates().catch(() => ({ candidates: [] })),
       ]);
       setSkills(skillRes.skills ?? []);
       setCatalog(skillRes.catalog ?? []);
+      setCandidates(candidateRes.candidates ?? []);
       setServers(mcpRes.servers ?? []);
       setPresets(mcpRes.presets ?? []);
     } catch (err) {
@@ -353,6 +357,21 @@ export function ExtensionsView() {
         content: 'disabled: true',
         description: 'Disabled via ZenForge Desktop',
       });
+      await load(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const promoteCandidate = async (candidate: SkillCandidate) => {
+    setBusy(`candidate:${candidate.slug}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.promoteSkillCandidate(candidate.slug);
+      setNotice(`Promoted ${candidate.name}`);
       await load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -604,6 +623,38 @@ export function ExtensionsView() {
                       No installed skills match “{query.trim()}”.
                     </p>
                   )}
+                </div>
+              </section>
+            )}
+
+            {candidates.length > 0 && (
+              <section className="zf-ext-section">
+                <div className="zf-ext-section-head">
+                  <h2 className="zf-ext-section-title">
+                    Auto-Distilled Candidates ({candidates.length})
+                  </h2>
+                </div>
+                <div className="zf-ext-rows">
+                  {candidates.map((candidate) => {
+                    const isPromoting = busy === `candidate:${candidate.slug}`;
+                    return (
+                      <div className="zf-ext-row" key={candidate.slug}>
+                        <div className="zf-ext-row-main">
+                          <span className="zf-ext-row-name">{candidate.name}</span>
+                          <span className="zf-ext-row-sub">{candidate.description}</span>
+                        </div>
+                        <div className="zf-ext-row-actions">
+                          <button
+                            className="zf-ext-btn primary"
+                            disabled={isPromoting}
+                            onClick={() => promoteCandidate(candidate)}
+                          >
+                            {isPromoting ? 'Promoting…' : 'Promote'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             )}

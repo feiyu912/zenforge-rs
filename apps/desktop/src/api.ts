@@ -51,6 +51,7 @@ export interface HistoryUsage {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  cached_tokens?: number;
 }
 
 export interface ContextBreakdown {
@@ -643,6 +644,12 @@ export interface RuntimeConfig {
   approval_mode?: string;
   git_branch?: string | null;
   memory_policy?: MemoryPolicy;
+  compaction_strategy?:
+    | 'hybrid'
+    | 'tool_output_prune'
+    | 'recency_sliding'
+    | 'full_overview_summary';
+  auto_compaction_threshold?: number;
 }
 
 export interface WorkspaceBrowse {
@@ -664,6 +671,15 @@ export interface SkillInfo {
   description: string;
   path: string;
   source: string;
+}
+
+export interface SkillCandidate {
+  slug: string;
+  name: string;
+  description: string;
+  stage: string;
+  qualification_notes?: string[];
+  replay_count?: number;
 }
 
 export interface SkillCatalogItem {
@@ -1048,6 +1064,7 @@ export const api = {
     team_id?: string;
     max_concurrency?: number;
     team_max_tokens?: number;
+    topology?: 'task_board' | 'orchestrator_dag' | 'recursive_subagent';
     tasks: Array<{
       id: string;
       role: string;
@@ -1116,6 +1133,12 @@ export const api = {
     get<WorkspaceDiff>(path ? `/workspace/diff?file=${encodeURIComponent(path)}` : '/workspace/diff'),
   skills: () =>
     get<{ skills: SkillInfo[]; catalog: SkillCatalogItem[] }>('/skills'),
+  skillCandidates: () =>
+    get<{ candidates: SkillCandidate[] }>('/skills/candidates'),
+  promoteSkillCandidate: (slug: string) =>
+    post<{ promoted: boolean; slug: string; path?: string }>(
+      `/skills/candidates/${encodeURIComponent(slug)}/promote`,
+    ),
   installSkill: (payload: { name: string; content: string; description?: string; git_url?: string }) =>
     post<{ ok: boolean; skill?: SkillInfo }>('/skills', payload),
   mcpServers: () =>

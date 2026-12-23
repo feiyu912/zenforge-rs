@@ -60,6 +60,7 @@ import {
   type HistoryEvent,
   type HistoryToolStep,
   type HistoryTurn,
+  type HistoryUsage,
   type ImageInput,
   type LiveRunState,
   type ModelConfig,
@@ -197,10 +198,12 @@ const CONTEXT_SEGMENTS: Array<{
 
 function ContextWindowPill({
   context,
+  usage,
   activeRunId,
   onCompacted,
 }: {
   context: ContextBreakdown;
+  usage?: HistoryUsage | null;
   activeRunId: string | null;
   onCompacted: (history: HistoryEvent | null) => void;
 }) {
@@ -228,6 +231,12 @@ function ContextWindowPill({
   const limit = context.limit_tokens > 0 ? context.limit_tokens : 1;
   const pillPercent = contextPercent(used, limit);
   const usedWidth = contextBarWidth(used, limit);
+  const cachedTokens = usage?.cached_tokens ?? 0;
+  const inputTokens = usage?.input_tokens ?? 0;
+  const cachePercent =
+    cachedTokens > 0 && inputTokens > 0
+      ? Math.round((cachedTokens / inputTokens) * 100)
+      : null;
 
   const rows: Array<{ label: string; tokens: number; color: string }> = [
     { label: 'System prompt', tokens: context.system_prompt_tokens, color: CONTEXT_SEGMENTS[0].color },
@@ -398,8 +407,28 @@ function ContextWindowPill({
             ))}
           </div>
 
-          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            {formatTokens(used)} / {formatTokens(limit)} tokens used
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-muted)' }}>
+            <span>
+              {formatTokens(used)} / {formatTokens(limit)} tokens used
+            </span>
+            {cachePercent !== null && (
+              <span
+                title="Prompt cache hit rate"
+                style={{
+                  padding: '1px 7px',
+                  borderRadius: 999,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--surface-bg)',
+                  color: 'var(--text-secondary)',
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  fontVariantNumeric: 'tabular-nums',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                Cache {cachePercent}%
+              </span>
+            )}
           </div>
 
           <button
@@ -2068,6 +2097,7 @@ function PillComposer({
   liveState,
   lastTokensPerSec,
   context,
+  usage,
   activeRunId,
   onCompacted,
   bots,
@@ -2099,6 +2129,7 @@ function PillComposer({
   liveState: LiveRunState;
   lastTokensPerSec?: number | null;
   context: ContextBreakdown | null;
+  usage?: HistoryUsage | null;
   activeRunId: string | null;
   onCompacted: (history: HistoryEvent | null) => void;
   bots: BotInfo[];
@@ -2714,6 +2745,7 @@ function PillComposer({
                     ),
                   }
                 }
+                usage={usage}
                 activeRunId={activeRunId}
                 onCompacted={onCompacted}
               />
@@ -3668,6 +3700,7 @@ export function ChatView(props: Props) {
       liveState={liveState}
       lastTokensPerSec={lastTokensPerSec}
       context={history?.context ?? null}
+      usage={history?.usage ?? null}
       activeRunId={effectiveRunId}
       onCompacted={handleCompacted}
       bots={bots}

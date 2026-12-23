@@ -6,6 +6,7 @@ use zf_runtime::Runner;
 use zf_store::{CheckpointStore, EventLog};
 use zf_tools::ToolRegistry;
 
+use crate::board::{BoardPostTool, BoardReadTool, MessageBoard};
 use crate::task_tool::TaskTool;
 use crate::topology::RecursiveDepthGuard;
 use crate::types::{SubagentResult, SubagentTask};
@@ -63,6 +64,10 @@ pub struct SubagentOrchestrator {
     current_depth: usize,
     /// How many nested `task` delegation levels are allowed below the root.
     max_recursive_depth: usize,
+    /// Shared team message board attached to child workers, if any. When set,
+    /// every child's registry gains `board_post` (tagged with the child's role
+    /// as sender) and `board_read` bound to `board_team_id`.
+    message_board: Option<(Arc<MessageBoard>, String)>,
 }
 
 impl SubagentOrchestrator {
@@ -84,6 +89,7 @@ impl SubagentOrchestrator {
             child_kind: None,
             current_depth: 0,
             max_recursive_depth: 0,
+            message_board: None,
         }
     }
 
@@ -133,6 +139,22 @@ impl SubagentOrchestrator {
         self
     }
 
+    /// Attaches a shared team [`MessageBoard`] so every child run this
+    /// orchestrator spawns receives `board_post` (tagged with the child's
+    /// role as sender) and `board_read` bound to `team_id`.
+    ///
+    /// Attaching the board is what makes live peer coordination real: a Swarm
+    /// worker can publish a note with `board_post` and a concurrent sibling
+    /// reading `board_read` sees it through the same shared board.
+    pub fn with_message_board(
+        mut self,
+        board: Arc<MessageBoard>,
+        team_id: impl Into<String>,
+    ) -> Self {
+        self.message_board = Some((board, team_id.into()));
+        self
+    }
+
     fn notify_child_spawned(&self, run_id: &zf_core::RunId, task: &SubagentTask) {
         if let Some(hook) = &self.on_child_spawned {
             let kind = task
@@ -152,9 +174,39 @@ impl SubagentOrchestrator {
 
     /// Builds the runner for one child task. The child's registry is the
     /// allowed subset of the base tools, plus a nested `task` tool when the
-    /// child has recursion budget left.
+    /// child has recursion budget left, plus the shared board tools when a
+    /// message board is attached.
     fn runner_for(&self, task: &SubagentTask) -> Runner {
-        let mut tools = filter_tools(&self.base_tools, &task.spec.allowed_tools);
+        let mut allowed = task.spec.allowed_tools.clone();
+        let mut base = ToolRegistry::new();
+        if let Some((board, team_id)) = &self.message_board {
+            for name in self.base_tools.names() {
+                if let Some(tool) = self.base_tools.get(name) {
+                    base.register(tool);
+                }
+            }
+            let post: Arc<dyn zf_tools::Tool> = Arc::new(BoardPostTool::new(
+                Arc::clone(board),
+                team_id.clone(),
+                task.spec.name.clone(),
+            ));
+            let read: Arc<dyn zf_tools::Tool> =
+                Arc::new(BoardReadTool::new(Arc::clone(board), team_id.clone()));
+            for tool in [post, read] {
+                let name = tool.name().to_string();
+                if !allowed.contains(&name) {
+                    allowed.push(name);
+                }
+                base.register(tool);
+            }
+        } else {
+            for name in self.base_tools.names() {
+                if let Some(tool) = self.base_tools.get(name) {
+                    base.register(tool);
+                }
+            }
+        }
+        let mut tools = filter_tools(&base, &allowed);
         if let Some(child_tool) = self.child_task_tool(task) {
             tools.register(child_tool);
         }
@@ -199,7 +251,34 @@ impl SubagentOrchestrator {
             child_kind: self.child_kind.clone(),
             current_depth,
             max_recursive_depth: self.max_recursive_depth,
+            message_board: self.message_board.clone(),
         }
+    }
+
+    /// Returns an `Arc` copy of this orchestrator with `board` attached for
+    /// `team_id`, sharing every `Arc` handle with `self`.
+    ///
+    /// Lets a caller that holds only an `Arc<SubagentOrchestrator>` (such as
+    /// [`crate::TeamRunTool`]) give workers a live board without mutating the
+    /// shared orchestrator other callers use.
+    pub fn clone_with_message_board(
+        &self,
+        board: Arc<MessageBoard>,
+        team_id: impl Into<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            model: Arc::clone(&self.model),
+            event_log: Arc::clone(&self.event_log),
+            checkpoints: Arc::clone(&self.checkpoints),
+            base_tools: Arc::clone(&self.base_tools),
+            config: self.config.clone(),
+            on_child_spawned: self.on_child_spawned.clone(),
+            on_child_finished: self.on_child_finished.clone(),
+            child_kind: self.child_kind.clone(),
+            current_depth: self.current_depth,
+            max_recursive_depth: self.max_recursive_depth,
+            message_board: Some((board, team_id.into())),
+        })
     }
 
     /// The workspace root child runs are configured with.
