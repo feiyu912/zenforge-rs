@@ -32,6 +32,7 @@ members = [
     "crates/zf-web",
     "crates/zf-computer-use",
     "crates/zf-infra",
+    "crates/zf-bench",
 ]
 
 [workspace.package]

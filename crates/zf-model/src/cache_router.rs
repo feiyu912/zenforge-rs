@@ -227,10 +227,15 @@ impl CacheAwareRouter {
             endpoint.total_dispatched += 1;
             if let Some(key) = prefix_key
                 && endpoint.config.supports_prefix_cache
-                && endpoint.is_warm(key)
             {
-                endpoint.prefix_hit_dispatches += 1;
-                prefix_hit = true;
+                if endpoint.is_warm(key) {
+                    endpoint.prefix_hit_dispatches += 1;
+                    prefix_hit = true;
+                }
+                // Optimistically mark the prefix as warming on this endpoint so
+                // concurrent followers with the same prefix coalesce onto it
+                // instead of scattering across cold workers.
+                endpoint.touch_prefix(key);
             }
         }
         state.total_dispatched += 1;

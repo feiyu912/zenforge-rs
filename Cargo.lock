@@ -2468,6 +2468,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-bench"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zf-compaction",
+ "zf-core",
+ "zf-infra",
+ "zf-model",
+ "zf-prompt",
+ "zf-subagent",
+ "zf-tools",
+]
+
+[[package]]
 name = "zf-cli"
 version = "0.1.0"
 dependencies = [

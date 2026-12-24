@@ -1,0 +1,19 @@
+[package]
+name = "zf-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zf-compaction.workspace = true
+zf-core.workspace = true
+zf-infra.workspace = true
+zf-model.workspace = true
+zf-prompt.workspace = true
+zf-subagent = { path = "../zf-subagent" }
+zf-tools.workspace = true
