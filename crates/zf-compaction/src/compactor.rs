@@ -221,6 +221,7 @@ impl Compactor {
             .summarizer
             .summarize(&SummarizeRequest {
                 run_input: request.run_input,
+                prior_summaries: Vec::new(),
                 messages: shadowed.to_vec(),
                 max_summary_tokens: self.policy.max_summary_tokens,
             })

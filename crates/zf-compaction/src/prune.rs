@@ -23,6 +23,18 @@ pub fn prune_tool_results(
     messages: &[Message],
     policy: &PrunePolicy,
 ) -> (Vec<Message>, PruneStats) {
+    prune_tool_results_with_refs(messages, policy, None)
+}
+
+/// Like [`prune_tool_results`], but attaches a recoverable evidence reference
+/// (`run_id` + `call_id` in the redacted `EventLog`) to every pruned tool
+/// result and preserves 2x tail context for error tool outputs so stack traces
+/// and failure reasons are not blindly stripped.
+pub fn prune_tool_results_with_refs(
+    messages: &[Message],
+    policy: &PrunePolicy,
+    run_id: Option<&str>,
+) -> (Vec<Message>, PruneStats) {
     let mut stats = PruneStats::default();
     if !policy.enabled {
         return (messages.to_vec(), stats);
@@ -33,7 +45,7 @@ pub fn prune_tool_results(
             out.push(message.clone());
             continue;
         }
-        let (pruned, changed) = prune_one(message, policy);
+        let (pruned, changed) = prune_one(message, policy, run_id);
         if changed {
             stats.pruned += 1;
             let before = message.content.chars().count() as u64;
@@ -45,17 +57,33 @@ pub fn prune_tool_results(
     (out, stats)
 }
 
-fn prune_one(message: &Message, policy: &PrunePolicy) -> (Message, bool) {
+fn prune_one(message: &Message, policy: &PrunePolicy, run_id: Option<&str>) -> (Message, bool) {
     let runes: Vec<char> = message.content.chars().collect();
-    if runes.len() <= policy.threshold_chars {
+    // Protect error outputs with a larger tail budget so error traces survive.
+    let effective_tail = if message.is_error {
+        policy.tail_chars.saturating_mul(2)
+    } else {
+        policy.tail_chars
+    };
+    let min_keep = policy.head_chars.saturating_add(effective_tail);
+    if runes.len() <= policy.threshold_chars || runes.len() <= min_keep {
         return (message.clone(), false);
     }
     let head: String = runes[..policy.head_chars].iter().collect();
-    let tail: String = runes[runes.len() - policy.tail_chars..].iter().collect();
-    let omitted = runes.len() - policy.head_chars - policy.tail_chars;
+    let tail: String = runes[runes.len() - effective_tail..].iter().collect();
+    let omitted = runes.len() - policy.head_chars - effective_tail;
+    let evidence_hint = match (run_id, message.tool_call_id.as_deref()) {
+        (Some(rid), Some(cid)) if !rid.is_empty() && !cid.is_empty() => {
+            format!("; read_evidence(call_id={cid}) [run={rid}, redacted]")
+        }
+        (_, Some(cid)) if !cid.is_empty() => {
+            format!("; read_evidence(call_id={cid}) [redacted]")
+        }
+        _ => "; pruned preview".to_string(),
+    };
     let mut pruned = message.clone();
     pruned.content = format!(
-        "{head}\n... [{omitted} characters omitted by context compaction; the durable checkpoint retains this pruned form] ...\n{tail}"
+        "{head}\n... [{omitted} characters omitted by context compaction{evidence_hint}] ...\n{tail}"
     );
     (pruned, true)
 }

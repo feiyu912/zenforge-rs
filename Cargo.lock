@@ -2534,6 +2534,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
  "uuid",
  "zf-core",
  "zf-model",

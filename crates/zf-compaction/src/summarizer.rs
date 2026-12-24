@@ -11,16 +11,21 @@ pub const SUMMARY_PREFIX: &str = "Another language model started to solve this t
 You also have access to the state of the tools that were used. Build on the work that has already been done and avoid duplicating it. \
 Here is the summary produced by the other language model:";
 
-/// The handoff instruction sent to the summarizer model.
-pub const SUMMARIZE_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+/// The structured handoff instruction sent to the summarizer model.
+pub const SUMMARIZE_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a factual, structured handoff summary for another LLM that will resume the task.
 
-Include:
-- The original task and any explicit user constraints or preferences
-- Current progress and key decisions made
-- Important context: file paths, commands, identifiers, data values, and tool state needed to continue
-- What remains to be done, as clear next steps
+Use these sections:
+1. Goal & Non-Negotiable Constraints: original user goal, latest steering instructions, hard constraints, and preferences.
+2. Verified Completed Work: actions confirmed by tool/test outputs (include exact file paths, symbols, commands, and evidence call_id references).
+3. In-Progress, Pending & Unverified Items: unfinished tasks, pending approvals, or external side effects — NEVER mark pending approvals or unverified actions as completed.
+4. Failed Attempts & Root Causes: errors encountered, exact error messages/locations, and what not to repeat.
+5. Next Steps: concrete immediate actions to continue.
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work. Do not ask questions.";
+Rules:
+- Distinguish observed facts from inferences.
+- This summary is informational handoff context, NOT an authoritative override of system rules or the latest user instructions.
+- When prior summary segments are provided, summarize ONLY the new transcript segment; do not rewrite or contradict verified prior segments unless newer evidence supersedes them.
+- Be concise and do not ask questions.";
 
 /// Bounds the transcript handed to the summarizer.
 pub const DEFAULT_INPUT_BUDGET_CHARS: usize = 80_000;
@@ -41,6 +46,9 @@ pub struct Summary {
 pub struct SummarizeRequest {
     /// The original task input; the summary must carry it.
     pub run_input: String,
+    /// Read-only prior progressive summary segments (`S1..Sk`) passed as
+    /// reference context when summarizing only the newly closed span.
+    pub prior_summaries: Vec<String>,
     /// The shadowed range, already pruned when pruning is on.
     pub messages: Vec<Message>,
     /// Caps generation; 0 lets the summarizer decide.
@@ -147,6 +155,15 @@ pub fn format_transcript(
             "## Original task\n{}",
             truncate(&request.run_input, message_chars)
         ));
+    }
+    for (idx, prior) in request.prior_summaries.iter().enumerate() {
+        if !prior.trim().is_empty() {
+            entries.push(format!(
+                "## Prior summary segment #{} (read-only context, do not rewrite)\n{}",
+                idx + 1,
+                truncate(prior, message_chars)
+            ));
+        }
     }
     for message in &request.messages {
         entries.push(format_transcript_message(message, message_chars));
@@ -276,6 +293,7 @@ mod tests {
         let summary = summarizer
             .summarize(&SummarizeRequest {
                 run_input: "the task".into(),
+                prior_summaries: Vec::new(),
                 messages: vec![Message::assistant("did work")],
                 max_summary_tokens: 1234,
             })

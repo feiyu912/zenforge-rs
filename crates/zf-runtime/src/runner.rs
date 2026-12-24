@@ -8,8 +8,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
 use zf_compaction::{
-    AutoCompactionConfig, AutoCompactionController, CompactRequest, Compactor, HeuristicEstimator,
-    Reason, is_overflow_error,
+    AsyncProgressiveCompactor, AutoCompactionConfig, AutoCompactionController, CompactRequest,
+    Compactor, HeuristicEstimator, ProgressiveConfig, Reason, Summarizer, is_overflow_error,
 };
 use zf_core::{
     Config, Event, EventRecord, ImageAttachment, Message, Result, Role, RunBudget, RunId,
@@ -137,6 +137,9 @@ pub struct Runner {
     /// Live source of the 3-strategy auto-compaction configuration and the
     /// model context window, consulted at every step boundary.
     auto_compaction_provider: Option<AutoCompactionProvider>,
+    /// Optional APEC-inspired async progressive compaction configuration,
+    /// summarizer, and context window.
+    progressive_compaction: Option<(ProgressiveConfig, Arc<dyn Summarizer>, usize)>,
     /// Upper bound on how many consecutive read-only tool calls run
     /// concurrently within one model turn. Always at least one.
     max_tool_concurrency: usize,
@@ -178,6 +181,7 @@ impl Runner {
             layered_prompt_provider: None,
             compactor: None,
             auto_compaction_provider: None,
+            progressive_compaction: None,
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
             hooks: None,
             redactor: None,
@@ -226,6 +230,7 @@ impl Runner {
             layered_prompt_provider: self.layered_prompt_provider.clone(),
             compactor: self.compactor.clone(),
             auto_compaction_provider: self.auto_compaction_provider.clone(),
+            progressive_compaction: self.progressive_compaction.clone(),
             max_tool_concurrency: self.max_tool_concurrency,
             hooks: self.hooks.clone(),
             redactor: self.redactor.clone(),
@@ -377,6 +382,17 @@ impl Runner {
     /// the rewritten history is checkpointed before the next model call.
     pub fn with_auto_compaction_provider(mut self, provider: AutoCompactionProvider) -> Self {
         self.auto_compaction_provider = Some(provider);
+        self
+    }
+
+    /// Enables APEC-inspired asynchronous progressive compaction on this runner.
+    pub fn with_progressive_compaction(
+        mut self,
+        config: ProgressiveConfig,
+        summarizer: Arc<dyn Summarizer>,
+        context_window: usize,
+    ) -> Self {
+        self.progressive_compaction = Some((config, summarizer, context_window));
         self
     }
 
@@ -890,18 +906,95 @@ impl Runner {
             )]),
         );
 
+        let progressive_driver: Option<(AsyncProgressiveCompactor, Arc<dyn Summarizer>, usize)> =
+            self.progressive_compaction.as_ref().map(|(cfg, sum, win)| {
+                (
+                    AsyncProgressiveCompactor::new(cfg.clone()),
+                    Arc::clone(sum),
+                    *win,
+                )
+            });
+
         for step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
+                if let Some((apec, _, _)) = &progressive_driver {
+                    apec.cancel_pending();
+                }
                 return self.finish_cancelled(run_id, seq, messages).await;
             }
             if let Some(error) = wall_time_exceeded(budget, started_at) {
+                if let Some((apec, _, _)) = &progressive_driver {
+                    apec.cancel_pending();
+                }
                 return self.fail(run_id, seq, messages, error).await;
             }
             self.apply_pending_steers(run_id, seq, messages, &mut session_memory)
                 .await?;
 
-            // Automatic pressure compaction runs at this step boundary.
-            if let Some(compactor) = &self.compactor {
+            // Unified step-boundary compaction gate: at most one compaction
+            // runs per step so APEC, `compactor`, and `auto_compaction_provider`
+            // never double-compact the same turn.
+            let mut compacted_this_step = false;
+            if let Some((apec, summarizer, ctx_window)) = &progressive_driver {
+                let estimator = HeuristicEstimator::default();
+                let mut committed = apec
+                    .try_commit_ready(messages, &run_input, summarizer.as_ref(), &estimator)
+                    .await;
+                if committed.is_none()
+                    && let Ok(Some(hard_report)) = apec
+                        .enforce_hard_ceiling(
+                            messages,
+                            *ctx_window,
+                            run_id.0.as_str(),
+                            &run_input,
+                            summarizer.as_ref(),
+                            &estimator,
+                        )
+                        .await
+                {
+                    committed = Some(hard_report);
+                }
+                if let Some(report) = committed {
+                    inject_session_memory(messages, &session_memory);
+                    let compacted_seq = self
+                        .emit(
+                            seq,
+                            run_id,
+                            Event::ContextCompacted {
+                                id: format!("apec-{run_id}-{step}-s{}", report.segment_index),
+                                reason: if report.was_async {
+                                    "apec_async".to_string()
+                                } else {
+                                    "pec_sync".to_string()
+                                },
+                                step,
+                                tokens_before: report.before_tokens as u64,
+                                tokens_after: report.after_tokens as u64,
+                                shadowed_messages: report.shadowed_messages,
+                                pruned_results: 0,
+                            },
+                        )
+                        .await?;
+                    self.checkpoint(run_id, compacted_seq, CheckpointState::ModelTurn, messages)
+                        .await?;
+                    self.save_session_memory(run_id, &session_memory);
+                    last_compaction_step = Some(step as usize);
+                    compacted_this_step = true;
+                } else {
+                    apec.maybe_spawn_background(
+                        messages,
+                        *ctx_window,
+                        run_id.0.as_str(),
+                        &run_input,
+                        Arc::clone(summarizer),
+                        &estimator,
+                    );
+                }
+            }
+
+            if !compacted_this_step
+                && let Some(compactor) = &self.compactor
+            {
                 let system_tokens = messages
                     .first()
                     .filter(|message| message.role == Role::System)
@@ -923,7 +1016,10 @@ impl Runner {
                         )
                         .await
                     {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            compacted_this_step = true;
+                            last_compaction_step = Some(step as usize);
+                        }
                         Err(error) => {
                             return self.fail(run_id, seq, messages, error).await;
                         }
@@ -932,12 +1028,10 @@ impl Runner {
             }
 
             // The 3-strategy auto-compaction framework runs at this step
-            // boundary too. The provider supplies live config and the model
-            // context window, so threshold/strategy changes apply immediately.
-            // Compaction is gated by a cache-aware epoch: once triggered it
-            // defers while within `min_turns_between_compactions`, preserving
-            // the KV prefix cache, until the hard ceiling forces it.
-            if let Some(provider) = &self.auto_compaction_provider {
+            // boundary only if `compactor` did not already compact this step.
+            if !compacted_this_step
+                && let Some(provider) = &self.auto_compaction_provider
+            {
                 let (cfg, context_window) = provider();
                 let estimator = HeuristicEstimator::default();
                 let controller = AutoCompactionController::new(cfg);
@@ -2027,32 +2121,42 @@ fn record_tool_file(
 /// Inserts the rendered session memory block and skips the insert when there
 /// is nothing to say or the same block is already present.
 ///
-/// The block is placed right after the leading system message so the
-/// byte-stable static system prompt prefix is never invalidated. When the
-/// history has no system message (the legacy compactor replaces the whole
-/// history with a leading `SUMMARY_PREFIX` summary user message), the block
-/// goes right after that leading summary message instead.
+/// Places the mutable session-memory scratchpad right after any leading
+/// `System` messages AND after any immutable progressive summary segments
+/// (`[Compaction Summary #` / `SUMMARY_PREFIX`), replacing any previous
+/// scratchpad in place so it never stacks or invalidates cached summary
+/// prefixes.
 fn inject_session_memory(messages: &mut Vec<Message>, memory: &SessionMemory) {
     let scratchpad = memory.render_compact(SESSION_MEMORY_RENDER_BUDGET);
-    if scratchpad.is_empty() || messages.iter().any(|message| message.content == scratchpad) {
+    if scratchpad.is_empty() {
         return;
     }
-    let insert_at = if messages
-        .first()
-        .is_some_and(|message| message.role == Role::System)
-    {
-        messages
-            .iter()
-            .take_while(|message| message.role == Role::System)
-            .count()
-    } else if messages
-        .first()
-        .is_some_and(|message| message.role == Role::User)
-    {
-        1
-    } else {
-        0
-    };
+
+    // Remove any older session-memory scratchpad so repeated compactions
+    // never accumulate stale copies.
+    messages.retain(|message| {
+        !(message.role == Role::User
+            && (message.content.starts_with("# Session memory")
+                || message.content == scratchpad))
+    });
+
+    // Skip leading System messages and any immutable leading summary segments
+    // so the byte-stable prefix `[System | S1 | S2 ...]` is never disturbed.
+    let mut insert_at = messages
+        .iter()
+        .take_while(|message| message.role == Role::System)
+        .count();
+    while insert_at < messages.len() {
+        let msg = &messages[insert_at];
+        if msg.role == Role::User
+            && (msg.content.starts_with(zf_compaction::PROGRESSIVE_SUMMARY_PREFIX)
+                || msg.content.starts_with(zf_compaction::SUMMARY_PREFIX))
+        {
+            insert_at += 1;
+        } else {
+            break;
+        }
+    }
     messages.insert(insert_at, Message::user(scratchpad));
 }
 

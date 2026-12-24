@@ -982,6 +982,7 @@ pub(crate) async fn compact(
     let transcript = zf_compaction::format_transcript(
         &zf_compaction::SummarizeRequest {
             run_input,
+            prior_summaries: Vec::new(),
             messages: shadowed.clone(),
             max_summary_tokens: 0,
         },

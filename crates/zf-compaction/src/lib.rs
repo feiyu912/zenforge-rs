@@ -11,6 +11,7 @@ pub mod error;
 pub mod estimator;
 pub mod overflow;
 pub mod policy;
+pub mod progressive;
 pub mod prune;
 pub mod strategy;
 pub mod summarizer;
@@ -20,7 +21,11 @@ pub use error::{CompactionError, Result};
 pub use estimator::{DEFAULT_CHARS_PER_TOKEN, Estimator, HeuristicEstimator};
 pub use overflow::{is_overflow_error, text_is_overflow};
 pub use policy::{Policy, Pressure, PrunePolicy};
-pub use prune::{PruneStats, has_prune_marker, prune_tool_results};
+pub use progressive::{
+    AsyncCompactionTelemetry, AsyncProgressiveCompactor, PROGRESSIVE_SUMMARY_PREFIX,
+    ProgressiveCommitReport, ProgressiveCompactor, ProgressiveConfig, is_progressive_summary,
+};
+pub use prune::{PruneStats, has_prune_marker, prune_tool_results, prune_tool_results_with_refs};
 pub use strategy::{
     AutoCompactionConfig, AutoCompactionController, CompactionReport, CompactionStrategy,
     CompactionStrategyKind, FullOverviewSummaryStrategy, HybridCompactionStrategy, OVERVIEW_HEADER,
