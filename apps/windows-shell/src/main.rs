@@ -206,6 +206,19 @@ mod windows {
     static ESC_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static LAST_ESC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static HAS_LAST_ESC: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_PORT: std::sync::atomic::AtomicU16 =
+        std::sync::atomic::AtomicU16::new(DEFAULT_PORT);
+
+    fn pick_free_port(preferred: u16) -> u16 {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+            drop(listener);
+            return preferred;
+        }
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .unwrap_or(preferred)
+    }
 
     fn handle_escape_at(now_ms_value: u64) -> bool {
         // Atomic read-modify-write so the hook stays correct even if a second
@@ -238,7 +251,7 @@ mod windows {
             if is_keydown && !injected && data.vk_code as usize == VK_ESCAPE {
                 let epoch = ESC_EPOCH.get_or_init(Instant::now);
                 if handle_escape_at(now_ms_instant(*epoch)) {
-                    send_kill(DEFAULT_PORT);
+                    send_kill(ACTIVE_PORT.load(Ordering::Relaxed));
                 }
             }
         }
@@ -496,7 +509,10 @@ mod windows {
             }
         };
 
-        let mut server = match ServerProcess::start(&dir, DEFAULT_PORT) {
+        let port = pick_free_port(DEFAULT_PORT);
+        ACTIVE_PORT.store(port, Ordering::Relaxed);
+
+        let mut server = match ServerProcess::start(&dir, port) {
             Ok(server) => server,
             Err(message) => {
                 show_error(&message);
@@ -504,17 +520,17 @@ mod windows {
             }
         };
 
-        if !wait_until_healthy(DEFAULT_PORT, Duration::from_secs(HEALTH_TIMEOUT_SECS)) {
+        if !wait_until_healthy(port, Duration::from_secs(HEALTH_TIMEOUT_SECS)) {
             server.kill();
-            show_error(
-                "The local ZenForge server did not become ready within 15 seconds.\n\nCheck that 127.0.0.1:8787 is free and try again.",
-            );
+            show_error(&format!(
+                "The local ZenForge server did not become ready within 15 seconds on 127.0.0.1:{port}."
+            ));
             return;
         }
 
         let (hook_thread_id, hook_stop) = spawn_keyboard_hook_thread();
 
-        let window_result = launch_app_window(DEFAULT_PORT);
+        let window_result = launch_app_window(port);
         match window_result {
             Ok(mut window) => {
                 let _ = window.wait();

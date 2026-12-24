@@ -735,8 +735,21 @@ export function Sidebar({
                 <button
                   type="button"
                   className="zf-btn primary"
-                  disabled={!browse?.current || browse.current === DRIVES_ROOT || browsing}
-                  onClick={() => browse?.current && browse.current !== DRIVES_ROOT && chooseWorkspace(browse.current)}
+                  disabled={
+                    browsing ||
+                    (!(browse?.current && browse.current !== DRIVES_ROOT) &&
+                      !pathDraft.trim())
+                  }
+                  onClick={() => {
+                    const typed = pathDraft.trim();
+                    const target =
+                      typed && typed !== DRIVES_ROOT && typed !== 'This PC (Drives)'
+                        ? typed
+                        : browse?.current && browse.current !== DRIVES_ROOT
+                          ? browse.current
+                          : '';
+                    if (target) chooseWorkspace(target);
+                  }}
                 >
                   <ChevronRight size={14} />
                   Select Folder
