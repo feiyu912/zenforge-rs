@@ -529,14 +529,16 @@ impl crate::runtime::DesktopRuntime for WindowsRuntime {
     }
 
     async fn release_all_buttons(&self) -> Result<()> {
-        let mut down = self
-            .button_down
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !*down {
-            return Ok(());
+        {
+            let mut down = self
+                .button_down
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*down {
+                return Ok(());
+            }
+            *down = false;
         }
-        *down = false;
         Self::run_ps_blocking(build_input_script(&ComputerAction::MouseUp { x: 0, y: 0 })?).await?;
         Ok(())
     }
