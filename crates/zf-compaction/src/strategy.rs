@@ -11,6 +11,16 @@ pub const MIN_TARGET_RATIO: f64 = 0.2;
 pub const MAX_TARGET_RATIO: f64 = 0.9;
 pub const DEFAULT_KEEP_RECENT_TURNS: usize = 4;
 pub const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 400;
+pub const DEFAULT_MIN_TURNS_BETWEEN_COMPACTIONS: usize = 3;
+pub const DEFAULT_HARD_CEILING_RATIO: f64 = 0.92;
+
+fn default_min_turns_between_compactions() -> usize {
+    DEFAULT_MIN_TURNS_BETWEEN_COMPACTIONS
+}
+
+fn default_hard_ceiling_ratio() -> f64 {
+    DEFAULT_HARD_CEILING_RATIO
+}
 
 /// The concise condensed-history marker emitted by [`RecencySlidingStrategy`].
 pub const RECENCY_MARKER_PREFIX: &str = "[older context condensed:";
@@ -41,6 +51,13 @@ pub struct AutoCompactionConfig {
     pub strategy: CompactionStrategyKind,
     pub keep_recent_turns: usize,
     pub max_tool_output_chars: usize,
+    /// Minimum number of turns between compactions when below the hard
+    /// ceiling. Deferring compaction preserves the KV prefix cache.
+    #[serde(default = "default_min_turns_between_compactions")]
+    pub min_turns_between_compactions: usize,
+    /// Ratio above which compaction is forced regardless of the epoch deferral.
+    #[serde(default = "default_hard_ceiling_ratio")]
+    pub hard_ceiling_ratio: f64,
 }
 
 impl Default for AutoCompactionConfig {
@@ -52,6 +69,8 @@ impl Default for AutoCompactionConfig {
             strategy: CompactionStrategyKind::default(),
             keep_recent_turns: DEFAULT_KEEP_RECENT_TURNS,
             max_tool_output_chars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            min_turns_between_compactions: DEFAULT_MIN_TURNS_BETWEEN_COMPACTIONS,
+            hard_ceiling_ratio: DEFAULT_HARD_CEILING_RATIO,
         }
     }
 }
@@ -73,6 +92,11 @@ impl AutoCompactionConfig {
         } else {
             DEFAULT_TARGET_RATIO
         };
+        cfg.hard_ceiling_ratio = if cfg.hard_ceiling_ratio.is_finite() {
+            cfg.hard_ceiling_ratio.clamp(0.5, 1.0)
+        } else {
+            DEFAULT_HARD_CEILING_RATIO
+        };
         if cfg.keep_recent_turns == 0 {
             cfg.keep_recent_turns = 1;
         }
@@ -85,6 +109,12 @@ impl AutoCompactionConfig {
     /// The absolute token count at which compaction triggers.
     pub fn trigger_tokens(&self, context_window: usize) -> usize {
         ratio_tokens(context_window, self.normalized().trigger_ratio)
+    }
+
+    /// The absolute token count above which compaction is forced regardless
+    /// of any epoch deferral.
+    pub fn hard_ceiling_tokens(&self, context_window: usize) -> usize {
+        ratio_tokens(context_window, self.normalized().hard_ceiling_ratio)
     }
 
     /// The absolute token count that compaction should aim to stay under.
@@ -109,6 +139,9 @@ pub struct CompactionReport {
     pub escalated: bool,
     pub pruned_tool_outputs: usize,
     pub dropped_messages: usize,
+    /// Whether this compaction pass invalidated the provider's cached prefix.
+    #[serde(default)]
+    pub cache_invalidated: bool,
 }
 
 impl CompactionReport {
@@ -129,6 +162,7 @@ impl CompactionReport {
             escalated: false,
             pruned_tool_outputs,
             dropped_messages,
+            cache_invalidated: false,
         }
     }
 }
@@ -609,6 +643,49 @@ impl AutoCompactionController {
         used_tokens >= self.config.trigger_tokens(context_window)
     }
 
+    /// Cache-aware compaction gate.
+    ///
+    /// Returns `None` when no compaction is due. Otherwise runs compaction and
+    /// marks the report's `cache_invalidated` flag when the cached prefix was
+    /// disturbed.
+    ///
+    /// Deferral: once the trigger ratio is crossed, compaction is deferred
+    /// while `current_turn` is within `min_turns_between_compactions` of
+    /// `last_compaction_turn`, preserving the provider's KV prefix cache —
+    /// unless usage has reached the hard ceiling ratio, at which point
+    /// compaction is forced immediately.
+    pub fn maybe_compact_with_epoch(
+        &self,
+        messages: &[Message],
+        context_window: usize,
+        estimator: &dyn Estimator,
+        current_turn: usize,
+        last_compaction_turn: Option<usize>,
+    ) -> Option<(Vec<Message>, CompactionReport)> {
+        if !self.config.enabled || context_window == 0 {
+            return None;
+        }
+        let tokens = estimate_tokens(estimator, messages);
+        if tokens < self.config.trigger_tokens(context_window) {
+            return None;
+        }
+
+        let below_hard_ceiling = tokens < self.config.hard_ceiling_tokens(context_window);
+        if below_hard_ceiling
+            && let Some(last_turn) = last_compaction_turn
+            && current_turn.saturating_sub(last_turn)
+                < self.config.min_turns_between_compactions
+        {
+            return None;
+        }
+
+        let (compacted, mut report) = self.compact_with(messages, context_window, estimator);
+        report.cache_invalidated = !report.prefix_preserved
+            || report.dropped_messages > 0
+            || report.pruned_tool_outputs > 0;
+        Some((compacted, report))
+    }
+
     pub fn compact(
         &self,
         messages: &[Message],
@@ -883,5 +960,91 @@ mod tests {
             serde_json::to_string(&CompactionStrategyKind::ToolOutputPrune).unwrap(),
             "\"tool_output_prune\""
         );
+    }
+
+    #[test]
+    fn epoch_leaves_new_config_fields_at_defaults() {
+        let cfg = AutoCompactionConfig::default();
+        assert_eq!(cfg.min_turns_between_compactions, 3);
+        assert_eq!(cfg.hard_ceiling_ratio, 0.92);
+    }
+
+    #[test]
+    fn epoch_defers_compaction_between_trigger_and_hard_ceiling() {
+        let messages = bulky_conversation();
+        let estimator = crate::estimator::HeuristicEstimator::new();
+        let tokens = estimate_tokens(&estimator, &messages);
+        // A context window where `tokens` sits strictly between the trigger
+        // (0.78) and the hard ceiling (0.92).
+        let context_window = (tokens as f64 / 0.85) as usize;
+
+        let controller = AutoCompactionController::new(AutoCompactionConfig::default());
+
+        // Within the epoch window: defer to keep the KV prefix cache.
+        let deferred = controller.maybe_compact_with_epoch(
+            &messages,
+            context_window,
+            &estimator,
+            /* current_turn */ 2,
+            Some(0),
+        );
+        assert!(
+            deferred.is_none(),
+            "must defer compaction inside min_turns_between_compactions"
+        );
+
+        // Past the epoch window: compaction runs.
+        let fired = controller.maybe_compact_with_epoch(
+            &messages,
+            context_window,
+            &estimator,
+            /* current_turn */ 3,
+            Some(0),
+        );
+        assert!(fired.is_some(), "must compact once the epoch expires");
+    }
+
+    #[test]
+    fn epoch_forces_compaction_at_or_above_hard_ceiling() {
+        let messages = bulky_conversation();
+        let estimator = crate::estimator::HeuristicEstimator::new();
+        let tokens = estimate_tokens(&estimator, &messages);
+        // Context window putting `tokens` at/above the 0.92 hard ceiling.
+        let context_window = (tokens as f64 / 0.95) as usize;
+        assert!(
+            tokens >= controller_hard_ceiling(&context_window),
+            "test setup: tokens must be at/above the hard ceiling"
+        );
+
+        let controller = AutoCompactionController::new(AutoCompactionConfig::default());
+        let forced = controller.maybe_compact_with_epoch(
+            &messages,
+            context_window,
+            &estimator,
+            /* current_turn */ 1,
+            Some(0),
+        );
+        let (_, report) = forced.expect("hard ceiling must force immediate compaction");
+        assert!(
+            report.cache_invalidated,
+            "compaction below the prefix-preserving strategy that prunes/drops marks cache invalidated"
+        );
+    }
+
+    fn controller_hard_ceiling(context_window: &usize) -> usize {
+        AutoCompactionConfig::default().hard_ceiling_tokens(*context_window)
+    }
+
+    #[test]
+    fn epoch_returns_none_below_trigger() {
+        let messages = bulky_conversation();
+        let estimator = crate::estimator::HeuristicEstimator::new();
+        let tokens = estimate_tokens(&estimator, &messages);
+        // Context window large enough that tokens stay below the trigger.
+        let context_window = tokens * 4;
+        let controller = AutoCompactionController::new(AutoCompactionConfig::default());
+        let result =
+            controller.maybe_compact_with_epoch(&messages, context_window, &estimator, 5, None);
+        assert!(result.is_none());
     }
 }

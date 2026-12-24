@@ -4,7 +4,7 @@ use zf_core::{Config, Result, ZfError};
 use zf_model::ModelClient;
 use zf_runtime::Runner;
 use zf_store::{CheckpointStore, EventLog};
-use zf_tools::ToolRegistry;
+use zf_tools::{SharedToolCache, ToolRegistry};
 
 use crate::board::{BoardPostTool, BoardReadTool, MessageBoard};
 use crate::task_tool::TaskTool;
@@ -68,6 +68,9 @@ pub struct SubagentOrchestrator {
     /// every child's registry gains `board_post` (tagged with the child's role
     /// as sender) and `board_read` bound to `board_team_id`.
     message_board: Option<(Arc<MessageBoard>, String)>,
+    /// Shared tool-result cache handed to every child runner so concurrent
+    /// Swarm workers deduplicate identical read-only tool calls.
+    shared_tool_cache: Arc<SharedToolCache>,
 }
 
 impl SubagentOrchestrator {
@@ -90,7 +93,23 @@ impl SubagentOrchestrator {
             current_depth: 0,
             max_recursive_depth: 0,
             message_board: None,
+            shared_tool_cache: Arc::new(SharedToolCache::new()),
         }
+    }
+
+    /// Replaces the shared tool-result cache handed to spawned children.
+    ///
+    /// Sharing one [`SharedToolCache`] across orchestrators (or across a team
+    /// and its nested subagents) lets concurrent workers deduplicate identical
+    /// read-only tool calls.
+    pub fn with_shared_tool_cache(mut self, cache: Arc<SharedToolCache>) -> Self {
+        self.shared_tool_cache = cache;
+        self
+    }
+
+    /// The shared tool-result cache this orchestrator hands to children.
+    pub fn shared_tool_cache(&self) -> Arc<SharedToolCache> {
+        Arc::clone(&self.shared_tool_cache)
     }
 
     /// Enables recursive subagent delegation up to `max_depth` levels below
@@ -190,8 +209,11 @@ impl SubagentOrchestrator {
                 team_id.clone(),
                 task.spec.name.clone(),
             ));
-            let read: Arc<dyn zf_tools::Tool> =
-                Arc::new(BoardReadTool::new(Arc::clone(board), team_id.clone()));
+            let read: Arc<dyn zf_tools::Tool> = Arc::new(BoardReadTool::new_with_reader(
+                Arc::clone(board),
+                team_id.clone(),
+                task.spec.name.clone(),
+            ));
             for tool in [post, read] {
                 let name = tool.name().to_string();
                 if !allowed.contains(&name) {
@@ -217,6 +239,7 @@ impl SubagentOrchestrator {
             Arc::clone(&self.checkpoints),
             self.config.clone(),
         )
+        .with_shared_tool_cache(Arc::clone(&self.shared_tool_cache))
     }
 
     /// Builds the nested `task` tool a child at `task.spawn_depth` may call,
@@ -252,6 +275,7 @@ impl SubagentOrchestrator {
             current_depth,
             max_recursive_depth: self.max_recursive_depth,
             message_board: self.message_board.clone(),
+            shared_tool_cache: Arc::clone(&self.shared_tool_cache),
         }
     }
 
@@ -278,6 +302,7 @@ impl SubagentOrchestrator {
             current_depth: self.current_depth,
             max_recursive_depth: self.max_recursive_depth,
             message_board: Some((board, team_id.into())),
+            shared_tool_cache: Arc::clone(&self.shared_tool_cache),
         })
     }
 

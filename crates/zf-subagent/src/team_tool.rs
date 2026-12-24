@@ -202,6 +202,7 @@ async fn run_task(
     let TaskRequest {
         spec,
         predecessor_summaries,
+        cancel: _,
     } = request;
     let mut prompt = String::new();
     if !predecessor_summaries.is_empty() {

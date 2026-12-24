@@ -11,6 +11,7 @@ zf-model = { path = "../zf-model" }
 zf-tools = { path = "../zf-tools" }
 zf-runtime = { path = "../zf-runtime" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7"
 chrono = { workspace = true }
 async-trait = "0.1"
 thiserror = "2"

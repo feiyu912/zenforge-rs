@@ -498,6 +498,7 @@ async fn run_team_task(
     let TaskRequest {
         spec,
         predecessor_summaries,
+        cancel: _,
     } = request;
     let mut prompt = String::new();
     if !predecessor_summaries.is_empty() {
@@ -545,9 +546,10 @@ async fn run_team_task(
             binding.team_id.clone(),
             spec.role.clone(),
         )) as Arc<dyn zf_tools::Tool>,
-        Arc::new(zf_subagent::BoardReadTool::new(
+        Arc::new(zf_subagent::BoardReadTool::new_with_reader(
             Arc::clone(&binding.board),
             binding.team_id.clone(),
+            spec.id.clone(),
         )) as Arc<dyn zf_tools::Tool>,
     ]);
     let outcome = worker_runner.run_with_id(child_id.clone(), &prompt).await;

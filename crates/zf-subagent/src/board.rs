@@ -262,19 +262,67 @@ impl Tool for BoardPostTool {
 
 /// Built-in `board_read` tool: reads recent peer messages from the shared
 /// [`MessageBoard`], optionally filtered to one `topic`.
+///
+/// When constructed with [`BoardReadTool::new_with_reader`] the tool tracks a
+/// per-instance cursor and serves delta reads: by default each call returns
+/// only messages posted since the previous read, advancing the cursor to the
+/// highest id returned.
 #[derive(Debug, Clone)]
 pub struct BoardReadTool {
     board: Arc<MessageBoard>,
     team_id: String,
+    /// Identity of the reader whose delta cursor is tracked. `None` disables
+    /// implicit delta reads (the backwards-compatible `new` constructor).
+    reader_id: Option<String>,
+    /// Highest message id already returned to this reader.
+    last_seen_id: Arc<Mutex<u64>>,
 }
 
 impl BoardReadTool {
     /// Binds the tool to `board`, reading only messages for `team_id`.
+    ///
+    /// Every call returns the most recent `limit` messages and does not track
+    /// a per-reader cursor, preserving the original behaviour.
     pub fn new(board: Arc<MessageBoard>, team_id: impl Into<String>) -> Self {
         Self {
             board,
             team_id: team_id.into(),
+            reader_id: None,
+            last_seen_id: Arc::new(Mutex::new(0)),
         }
+    }
+
+    /// Like [`BoardReadTool::new`] but tracks a per-reader delta cursor keyed
+    /// by `reader_id`.
+    ///
+    /// With a reader set, calls default to delta mode: only messages with an
+    /// id greater than the last id previously returned are emitted, and the
+    /// cursor advances to the highest id returned. Passing `delta: false` or an
+    /// explicit `after_id` overrides this per call.
+    pub fn new_with_reader(
+        board: Arc<MessageBoard>,
+        team_id: impl Into<String>,
+        reader_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            board,
+            team_id: team_id.into(),
+            reader_id: Some(reader_id.into()),
+            last_seen_id: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    /// The reader identity this tool tracks, if any.
+    pub fn reader_id(&self) -> Option<&str> {
+        self.reader_id.as_deref()
+    }
+
+    /// The highest message id this reader has seen so far.
+    pub fn last_seen_id(&self) -> u64 {
+        *self
+            .last_seen_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -286,7 +334,13 @@ impl Tool for BoardReadTool {
 
     fn description(&self) -> &str {
         "Read recent messages posted by peer agents on the shared team MessageBoard. \
-         Pass `topic` to filter to one channel and `limit` to cap the number of returned entries."
+         Pass `topic` to filter to one channel and `limit` to cap the number of returned entries. \
+         When a reader cursor is active, only messages posted since the last read are returned; \
+         pass `delta: false` or an explicit `after_id` to override."
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
     }
 
     fn parameters_schema(&self) -> Value {
@@ -300,6 +354,14 @@ impl Tool for BoardReadTool {
                 "limit": {
                     "type": "number",
                     "description": "Maximum number of recent messages to return (default 20, max 200)."
+                },
+                "after_id": {
+                    "type": "number",
+                    "description": "Only return messages with id greater than this value. Overrides the tracked cursor."
+                },
+                "delta": {
+                    "type": "boolean",
+                    "description": "When false, ignore the tracked cursor and return the recent window like a full read."
                 }
             }
         })
@@ -317,7 +379,40 @@ impl Tool for BoardReadTool {
             .map(|limit| usize::try_from(limit).unwrap_or(BOARD_READ_MAX_LIMIT))
             .unwrap_or(BOARD_READ_DEFAULT_LIMIT)
             .clamp(1, BOARD_READ_MAX_LIMIT);
-        let messages = self.board.recent(&self.team_id, topic, limit);
+        let after_id = args.get("after_id").and_then(Value::as_u64);
+        let delta = args.get("delta").and_then(Value::as_bool);
+
+        // Delta mode is active when the tool has a reader id and the caller did
+        // not explicitly disable it. An explicit `after_id` overrides the
+        // tracked cursor for this call.
+        let delta_active = self.reader_id.is_some() && delta != Some(false);
+        let messages = if delta_active {
+            let cursor = after_id.unwrap_or_else(|| self.last_seen_id());
+            let mut messages = self.board.list(&self.team_id, cursor);
+            if let Some(topic) = topic {
+                messages.retain(|message| message.topic.as_deref() == Some(topic));
+            }
+            messages
+        } else {
+            self.board
+                .recent(&self.team_id, topic, limit)
+                .into_iter()
+                .filter(|message| after_id.is_none_or(|after| message.id > after))
+                .collect()
+        };
+
+        if delta_active
+            && let Some(max_id) = messages.iter().map(|message| message.id).max()
+        {
+            let mut cursor = self
+                .last_seen_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if max_id > *cursor {
+                *cursor = max_id;
+            }
+        }
+
         let summary: Vec<Value> = messages
             .iter()
             .map(|message| {
@@ -495,5 +590,44 @@ mod tests {
             .unwrap();
         let seen = reader_b.call(json!({})).await.unwrap();
         assert_eq!(seen, "[]", "team-b must not see team-a's messages");
+    }
+
+    #[tokio::test]
+    async fn reader_cursor_returns_only_newly_posted_messages() {
+        let board = Arc::new(MessageBoard::new());
+        let reader = BoardReadTool::new_with_reader(Arc::clone(&board), "team", "worker-1");
+
+        board.post("team", "lead", None, MessageKind::Directive, "first");
+        board.post("team", "lead", None, MessageKind::Directive, "second");
+
+        let first_read = reader.call(json!({})).await.unwrap();
+        let first: Vec<Value> = serde_json::from_str(&first_read).unwrap();
+        assert_eq!(first.len(), 2, "first read sees both current messages");
+        assert_eq!(reader.last_seen_id(), 2);
+
+        // Nothing new -> empty delta.
+        let empty_read = reader.call(json!({})).await.unwrap();
+        assert_eq!(empty_read, "[]");
+
+        // A new message arrives -> only that one is returned.
+        board.post("team", "coder", None, MessageKind::Result, "third");
+        board.post("team", "coder", None, MessageKind::Result, "fourth");
+        let delta_read = reader.call(json!({})).await.unwrap();
+        let delta: Vec<Value> = serde_json::from_str(&delta_read).unwrap();
+        assert_eq!(delta.len(), 2, "only newly posted messages: {delta:?}");
+        assert_eq!(delta[0]["body"], "third");
+        assert_eq!(delta[1]["body"], "fourth");
+        assert_eq!(reader.last_seen_id(), 4);
+
+        // `delta: false` ignores the cursor and returns the recent window.
+        let full_read = reader.call(json!({ "delta": false })).await.unwrap();
+        let full: Vec<Value> = serde_json::from_str(&full_read).unwrap();
+        assert_eq!(full.len(), 4, "delta:false reads the whole recent window");
+
+        // Explicit `after_id` overrides the tracked cursor.
+        let after_read = reader.call(json!({ "after_id": 0 })).await.unwrap();
+        let after: Vec<Value> = serde_json::from_str(&after_read).unwrap();
+        assert_eq!(after.len(), 4);
+        assert_eq!(reader.last_seen_id(), 4, "cursor does not regress");
     }
 }

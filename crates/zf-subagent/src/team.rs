@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use zf_core::{Result, ZfError};
 
 use crate::board::{BoardMessage, MessageBoard, MessageKind};
@@ -69,6 +70,10 @@ pub struct TeamSpec {
     /// Coordination topology; `None` keeps the DAG scheduler.
     #[serde(default)]
     pub topology: Option<SwarmTopologyKind>,
+    /// Optional output marker that, when a task's summary contains it, ends
+    /// the remaining redundant tasks early (e.g. `"[RESOLVED]"`).
+    #[serde(default)]
+    pub early_termination_marker: Option<String>,
 }
 
 impl TeamSpec {
@@ -77,12 +82,21 @@ impl TeamSpec {
         Self {
             tasks,
             topology: None,
+            early_termination_marker: None,
         }
     }
 
     /// Selects a coordination topology.
     pub fn with_topology(mut self, topology: SwarmTopologyKind) -> Self {
         self.topology = Some(topology);
+        self
+    }
+
+    /// Configures an early-termination marker. When a task's output contains
+    /// `marker`, sibling tasks are cancelled and remaining pending tasks are
+    /// skipped.
+    pub fn with_early_termination_marker(mut self, marker: impl Into<String>) -> Self {
+        self.early_termination_marker = Some(marker.into());
         self
     }
 }
@@ -133,6 +147,9 @@ pub struct TeamOutcome {
     pub total_tokens: u64,
     /// Messages posted to the board during this run, in posting order.
     pub board_messages: Vec<BoardMessage>,
+    /// Number of tasks skipped because an early-termination marker fired.
+    #[serde(default)]
+    pub cancelled_redundant_tasks: usize,
 }
 
 /// What a worker's execution produced.
@@ -160,6 +177,9 @@ pub struct TaskRequest {
     pub spec: TaskSpec,
     /// Summaries of every dependency, keyed by task id, in `depends_on` order.
     pub predecessor_summaries: Vec<(String, String)>,
+    /// Team-level cancellation token this task's executor may observe so a
+    /// sibling emitting the early-termination marker can stop redundant work.
+    pub cancel: Option<CancellationToken>,
 }
 
 /// Dependency-graph validation for [`TaskSpec`] lists.
@@ -314,6 +334,7 @@ impl TeamOrchestrator {
                 Self::run_task_board(
                     team_id,
                     spec.tasks,
+                    spec.early_termination_marker,
                     max_concurrency,
                     team_max_tokens,
                     board,
@@ -325,6 +346,7 @@ impl TeamOrchestrator {
                 Self::run_dag_scheduler(
                     team_id,
                     spec.tasks,
+                    spec.early_termination_marker,
                     max_concurrency,
                     team_max_tokens,
                     board,
@@ -338,6 +360,7 @@ impl TeamOrchestrator {
     async fn run_dag_scheduler<F, Fut>(
         team_id: &str,
         specs: Vec<TaskSpec>,
+        early_termination_marker: Option<String>,
         max_concurrency: usize,
         team_max_tokens: Option<u64>,
         board: Arc<MessageBoard>,
@@ -390,9 +413,18 @@ impl TeamOrchestrator {
         sort_ready(&mut ready, &order);
 
         let mut running: JoinSet<(String, Result<TaskExecution>, u64)> = JoinSet::new();
+        let cancel = CancellationToken::new();
+        let mut terminated_by_marker = false;
+        let mut cancelled_redundant_tasks = 0usize;
 
         loop {
             while let Some(task) = ready.pop_front() {
+                if terminated_by_marker {
+                    let result = cancelled_result(&task.spec, "early termination marker fired");
+                    store_result(results.clone(), result, &mut pending, &mut dependents);
+                    cancelled_redundant_tasks += 1;
+                    continue;
+                }
                 if over_budget(team_max_tokens, tokens.load(Ordering::SeqCst)) {
                     let result = cancelled_result(&task.spec, "team token budget exhausted");
                     store_result(results.clone(), result, &mut pending, &mut dependents);
@@ -412,6 +444,7 @@ impl TeamOrchestrator {
                 let request = TaskRequest {
                     spec: task.spec,
                     predecessor_summaries: task.predecessors,
+                    cancel: Some(cancel.child_token()),
                 };
                 let executor = Arc::clone(&executor);
                 let tokens = Arc::clone(&tokens);
@@ -461,6 +494,17 @@ impl TeamOrchestrator {
             };
             board.post(team_id, &role, None, kind, body);
 
+            // Early termination: a completed task whose output contains the
+            // configured marker stops redundant sibling/pending work.
+            if status == TaskStatus::Succeeded
+                && !terminated_by_marker
+                && let Some(marker) = &early_termination_marker
+                && summary.contains(marker.as_str())
+            {
+                terminated_by_marker = true;
+                cancel.cancel();
+            }
+
             let result = TaskResult {
                 task_id: task_id.clone(),
                 role,
@@ -482,11 +526,19 @@ impl TeamOrchestrator {
         }
 
         for spec in pending.into_values() {
-            let result = cancelled_result(&spec, "dependency never completed");
+            let reason = if terminated_by_marker {
+                "early termination marker fired"
+            } else {
+                "dependency never completed"
+            };
+            let result = cancelled_result(&spec, reason);
             results
                 .lock()
                 .expect("results mutex poisoned")
                 .insert(spec.id.clone(), result);
+            if terminated_by_marker {
+                cancelled_redundant_tasks += 1;
+            }
         }
 
         let mut final_results: Vec<TaskResult> = results
@@ -502,6 +554,7 @@ impl TeamOrchestrator {
             results: final_results,
             total_tokens: tokens.load(Ordering::SeqCst),
             board_messages: board.list(team_id, 0),
+            cancelled_redundant_tasks,
         })
     }
 
@@ -523,6 +576,7 @@ impl TeamOrchestrator {
     async fn run_task_board<F, Fut>(
         team_id: &str,
         specs: Vec<TaskSpec>,
+        early_termination_marker: Option<String>,
         max_concurrency: usize,
         team_max_tokens: Option<u64>,
         board: Arc<MessageBoard>,
@@ -562,6 +616,8 @@ impl TeamOrchestrator {
         let tokens = Arc::new(AtomicU64::new(0));
         let active_workers = Arc::new(AtomicU64::new(0));
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let early_terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let mut workers: JoinSet<()> = JoinSet::new();
         for worker_index in 0..max_concurrency {
@@ -576,10 +632,17 @@ impl TeamOrchestrator {
             let team_id = team_id.to_string();
             let spec_by_id = spec_by_id.clone();
             let roles = roles.clone();
+            let cancel = cancel.clone();
+            let early_terminated = Arc::clone(&early_terminated);
+            let early_termination_marker = early_termination_marker.clone();
 
             workers.spawn(async move {
                 loop {
                     if finished.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if early_terminated.load(Ordering::SeqCst) {
+                        finished.store(true, Ordering::SeqCst);
                         break;
                     }
                     let now = now_ms();
@@ -648,6 +711,7 @@ impl TeamOrchestrator {
                     let request = TaskRequest {
                         spec,
                         predecessor_summaries: predecessors,
+                        cancel: Some(cancel.child_token()),
                     };
                     active_workers.fetch_add(1, Ordering::SeqCst);
                     // Drive the executor while renewing the lease on every poll
@@ -681,6 +745,9 @@ impl TeamOrchestrator {
                                 MessageKind::Result,
                                 format!("`{task_id}` finished: {}", execution.summary),
                             );
+                            let marker_fired = early_termination_marker
+                                .as_deref()
+                                .is_some_and(|marker| execution.summary.contains(marker));
                             let result = TaskResult {
                                 task_id: task_id.clone(),
                                 role,
@@ -694,6 +761,12 @@ impl TeamOrchestrator {
                                 .lock()
                                 .expect("results mutex poisoned")
                                 .insert(task_id, result);
+                            if marker_fired
+                                && !early_terminated.swap(true, Ordering::SeqCst)
+                            {
+                                cancel.cancel();
+                                finished.store(true, Ordering::SeqCst);
+                            }
                         }
                         Err(error) => {
                             let reason = error.to_string();
@@ -740,6 +813,7 @@ impl TeamOrchestrator {
         }
 
         let mut final_results: Vec<TaskResult> = Vec::with_capacity(specs.len());
+        let mut cancelled_redundant_tasks = 0usize;
         {
             let mut stored = results.lock().expect("results mutex poisoned");
             for spec in &specs {
@@ -756,6 +830,9 @@ impl TeamOrchestrator {
                     });
                     let result = if dependency_failed {
                         skipped_result(spec, "a dependency did not succeed".to_string())
+                    } else if early_terminated.load(Ordering::SeqCst) {
+                        cancelled_redundant_tasks += 1;
+                        cancelled_result(spec, "early termination marker fired")
                     } else {
                         let reason = if over_budget(team_max_tokens, tokens.load(Ordering::SeqCst))
                         {
@@ -776,6 +853,7 @@ impl TeamOrchestrator {
             results: final_results,
             total_tokens: tokens.load(Ordering::SeqCst),
             board_messages: board.list(team_id, 0),
+            cancelled_redundant_tasks,
         })
     }
 }
@@ -1131,6 +1209,60 @@ mod tests {
             1,
             "cancelled tasks never start"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn early_termination_marker_skips_remaining_redundant_tasks() {
+        let board = Arc::new(MessageBoard::new());
+        let started: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&started);
+        // Three independent tasks. Task `a` emits the marker and resolves the
+        // team; `b` and `c` are redundant and must be cancelled without running
+        // (concurrency 1 keeps scheduling deterministic: `a` runs first).
+        let specs = vec![
+            spec("a", "researcher", &[]),
+            spec("b", "researcher", &[]),
+            spec("c", "researcher", &[]),
+        ];
+        let outcome = TeamOrchestrator::run_team(
+            "team",
+            TeamSpec::new(specs).with_early_termination_marker("[RESOLVED]"),
+            1,
+            None,
+            Arc::clone(&board),
+            move |request: TaskRequest| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(request.spec.id.clone());
+                    if request.spec.id == "a" {
+                        return Ok(TaskExecution::new("found the answer [RESOLVED]", 5));
+                    }
+                    Ok(TaskExecution::new("redundant work", 5))
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.results.len(), 3);
+        let status_of = |id: &str| {
+            outcome
+                .results
+                .iter()
+                .find(|result| result.task_id == id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status_of("a"), TaskStatus::Succeeded);
+        assert_eq!(status_of("b"), TaskStatus::Cancelled);
+        assert_eq!(status_of("c"), TaskStatus::Cancelled);
+        assert_eq!(
+            outcome.cancelled_redundant_tasks, 2,
+            "both remaining redundant tasks are counted as cancelled"
+        );
+
+        let ran = started.lock().unwrap().clone();
+        assert_eq!(ran, vec!["a".to_string()], "only `a` should have run: {ran:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

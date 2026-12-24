@@ -8,8 +8,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zf_approval::{ApprovalKind, ApprovalRequest, Decision as ApprovalDecision, GrantPattern};
 use zf_compaction::{
-    AutoCompactionConfig, AutoCompactionController, CompactRequest, Compactor, Estimator,
-    HeuristicEstimator, Reason, is_overflow_error,
+    AutoCompactionConfig, AutoCompactionController, CompactRequest, Compactor, HeuristicEstimator,
+    Reason, is_overflow_error,
 };
 use zf_core::{
     Config, Event, EventRecord, ImageAttachment, Message, Result, Role, RunBudget, RunId,
@@ -22,7 +22,7 @@ use zf_policy::Decision as PolicyDecision;
 use zf_redact::{Redactor, redact_json};
 use zf_store::{Checkpoint, CheckpointState, CheckpointStore, EventLog};
 use zf_telemetry::TraceSink;
-use zf_tools::ToolRegistry;
+use zf_tools::{SharedToolCache, ToolRegistry};
 
 use crate::gates::Gates;
 
@@ -148,6 +148,9 @@ pub struct Runner {
     telemetry: Option<Arc<dyn TraceSink>>,
     /// Hard per-run limits (tokens, wall time, tool calls).
     budget: RunBudget,
+    /// Shared tool-result cache with singleflight deduplication and
+    /// write-invalidation. Every tool call is routed through this cache.
+    shared_tool_cache: Arc<SharedToolCache>,
 }
 
 impl Runner {
@@ -180,6 +183,7 @@ impl Runner {
             redactor: None,
             telemetry: None,
             budget: RunBudget::default(),
+            shared_tool_cache: Arc::new(SharedToolCache::new()),
         }
     }
 
@@ -227,7 +231,21 @@ impl Runner {
             redactor: self.redactor.clone(),
             telemetry: self.telemetry.clone(),
             budget: self.budget.clone(),
+            shared_tool_cache: Arc::clone(&self.shared_tool_cache),
         }
+    }
+
+    /// Replaces the shared tool-result cache every tool call is routed
+    /// through. Sharing one cache across runners (e.g. concurrent Swarm
+    /// workers) lets identical read-only calls deduplicate across agents.
+    pub fn with_shared_tool_cache(mut self, cache: Arc<SharedToolCache>) -> Self {
+        self.shared_tool_cache = cache;
+        self
+    }
+
+    /// The shared tool-result cache this runner routes tool calls through.
+    pub fn shared_tool_cache(&self) -> Arc<SharedToolCache> {
+        Arc::clone(&self.shared_tool_cache)
     }
 
     /// Installs hard per-run limits.
@@ -852,6 +870,7 @@ impl Runner {
             .unwrap_or_default();
         let mut total_usage = TokenUsage::default();
         let mut progress = RunProgress::new(budget.clone());
+        let mut last_compaction_step: Option<usize> = None;
         let started_at = progress.started_at;
         let prompt = match &self.redactor {
             Some(redactor) => redactor.redact_str(&run_input),
@@ -915,15 +934,20 @@ impl Runner {
             // The 3-strategy auto-compaction framework runs at this step
             // boundary too. The provider supplies live config and the model
             // context window, so threshold/strategy changes apply immediately.
+            // Compaction is gated by a cache-aware epoch: once triggered it
+            // defers while within `min_turns_between_compactions`, preserving
+            // the KV prefix cache, until the hard ceiling forces it.
             if let Some(provider) = &self.auto_compaction_provider {
                 let (cfg, context_window) = provider();
                 let estimator = HeuristicEstimator::default();
-                let used_tokens = (estimator.estimate_messages(messages)
-                    + estimator.estimate_tools(&tool_specs))
-                    as usize;
                 let controller = AutoCompactionController::new(cfg);
-                if controller.should_compact(used_tokens, context_window) {
-                    let (compacted, report) = controller.compact(messages, context_window);
+                if let Some((compacted, report)) = controller.maybe_compact_with_epoch(
+                    messages,
+                    context_window,
+                    &estimator,
+                    step as usize,
+                    last_compaction_step,
+                ) {
                     if report.saved_tokens > 0 {
                         *messages = compacted;
                         inject_session_memory(messages, &session_memory);
@@ -950,6 +974,7 @@ impl Runner {
                         )
                         .await?;
                         self.save_session_memory(run_id, &session_memory);
+                        last_compaction_step = Some(step as usize);
                     }
                 }
             }
@@ -1580,7 +1605,11 @@ impl Runner {
             return ToolResult::failed(format!("unknown tool: {}", call.name));
         };
         let command = shell_command(&call.name, &call.args);
-        match tool.call(call.args.clone()).await {
+        match self
+            .shared_tool_cache
+            .execute(tool.as_ref(), call.args.clone())
+            .await
+        {
             Ok(output) => ToolResult::ok(output),
             Err(error) => {
                 let message = error.to_string();
@@ -3715,6 +3744,7 @@ mod tests {
                     strategy: CompactionStrategyKind::FullOverviewSummary,
                     keep_recent_turns: 1,
                     max_tool_output_chars: 100,
+                    ..AutoCompactionConfig::default()
                 },
                 1000,
             )
@@ -3800,6 +3830,7 @@ mod tests {
                     strategy: CompactionStrategyKind::FullOverviewSummary,
                     keep_recent_turns: 1,
                     max_tool_output_chars: 100,
+                    ..AutoCompactionConfig::default()
                 },
                 1000,
             )
