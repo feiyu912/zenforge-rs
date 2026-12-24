@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::BackendCapabilities;
 use crate::hardware::{ComputeBackend, HardwareProfile, probe_local_hardware};
 use crate::registry::{CLOUD_PRIMARY_ID, ModelCapability, ModelDescriptor, ModelRegistry};
 use crate::worker::{
@@ -572,6 +573,7 @@ fn default_vla_worker_spec(
         memory_mb: DEFAULT_VLA_MEMORY_MB,
         backend: hardware.primary_local_backend,
         model_ref: DEFAULT_VLA_MODEL_REF.to_string(),
+        capabilities: BackendCapabilities::mlx_lm(),
     })
 }
 
@@ -631,6 +633,7 @@ fn default_vlm_worker_spec(
         memory_mb: DEFAULT_VLM_MEMORY_MB,
         backend: default_vlm_backend(hardware),
         model_ref: DEFAULT_VLM_MODEL_REF.to_string(),
+        capabilities: BackendCapabilities::mlx_lm(),
     })
 }
 
@@ -743,6 +746,7 @@ fn default_asr_worker_spec(
         memory_mb: DEFAULT_ASR_MEMORY_MB,
         backend: default_vlm_backend(hardware),
         model_ref: DEFAULT_ASR_MODEL_REF.to_string(),
+        capabilities: BackendCapabilities::mlx_lm(),
     })
 }
 
@@ -790,6 +794,7 @@ mod tests {
             memory_mb,
             backend: ComputeBackend::Metal,
             model_ref: "SteelmanLabs/Dexter-1-0.8B".into(),
+            capabilities: BackendCapabilities::default(),
         }
     }
 

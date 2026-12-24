@@ -4,6 +4,7 @@
 //! until a 2xx response (or the child exits early into [`WorkerState::Error`]),
 //! enforces memory budgets, tracks sessions, and drains stdout/stderr into a
 //! bounded 80-line ring buffer so verbose workers never block a pipe.
+use crate::capabilities::BackendCapabilities;
 use crate::hardware::ComputeBackend;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,18 @@ pub struct ManagedWorkerSpec {
     pub memory_mb: u64,
     pub backend: ComputeBackend,
     pub model_ref: String,
+    /// Capabilities advertised by this worker's inference backend. Defaults to
+    /// [`BackendCapabilities::default`] when omitted from a persisted or
+    /// hand-constructed spec so existing payloads keep deserializing.
+    #[serde(default)]
+    pub capabilities: BackendCapabilities,
+}
+impl ManagedWorkerSpec {
+    /// Replaces the backend capability declaration for this worker.
+    pub fn with_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct WorkerStartOverrides {
@@ -66,6 +79,10 @@ pub struct WorkerSnapshot {
     pub last_error: Option<String>,
     pub active_sessions: usize,
     pub recent_logs: Vec<String>,
+    /// Capabilities advertised by this worker's backend. Omitted in older wire
+    /// payloads, where `#[serde(default)]` yields [`BackendCapabilities::default`].
+    #[serde(default)]
+    pub capabilities: BackendCapabilities,
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -211,6 +228,7 @@ impl WorkerRuntime {
             last_error: self.last_error.clone(),
             active_sessions: self.active_sessions,
             recent_logs: ring_lines(&self.logs, self.log_offset),
+            capabilities: self.spec.capabilities.clone(),
         }
     }
 }
@@ -527,6 +545,7 @@ mod tests {
             memory_mb,
             backend: ComputeBackend::Cpu,
             model_ref: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit".into(),
+            capabilities: BackendCapabilities::default(),
         }
     }
     #[tokio::test]

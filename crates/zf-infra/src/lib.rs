@@ -20,13 +20,20 @@
 //! All types are plain `serde`-friendly data so `zf-server` can expose them
 //! over its HTTP surface without extra adapters.
 
+pub mod capabilities;
 pub mod hardware;
 pub mod registry;
+pub mod resource;
 pub mod scheduler;
 pub mod worker;
 
+pub use capabilities::BackendCapabilities;
 pub use hardware::{AcceleratorInfo, ComputeBackend, HardwareProfile, probe_local_hardware};
 pub use registry::{ModelCapability, ModelDescriptor, ModelRegistry};
+pub use resource::{
+    MultiResourceScheduler, PressureSample, ResourceCapacity, ResourceDemand, ResourceLease,
+    ResourceSnapshot, SuspendedLease, sample_live_pressure,
+};
 pub use scheduler::{
     CapabilityRequest, InfraManager, InfraStatus, RoutingDecision, TaskPriority,
     local_asr_venv_installed,

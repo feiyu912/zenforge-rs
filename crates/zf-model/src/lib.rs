@@ -1,3 +1,4 @@
+pub mod cache_router;
 pub mod fake;
 pub mod provider;
 pub mod retry;
@@ -5,6 +6,9 @@ pub mod routing;
 pub mod sse;
 pub mod swappable;
 
+pub use cache_router::{
+    CacheAwareModelClient, CacheAwareRouter, CacheEndpointConfig, CacheRouterStats, DispatchGuard,
+};
 pub use fake::FakeModel;
 pub use provider::{AnthropicClient, OpenAiClient};
 pub use retry::retry_async;

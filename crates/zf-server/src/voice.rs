@@ -343,6 +343,7 @@ mod tests {
             memory_mb: 100,
             backend: zf_infra::ComputeBackend::Metal,
             model_ref: "mlx-community/whisper-large-v3-turbo".to_string(),
+            capabilities: zf_infra::BackendCapabilities::mlx_lm(),
         });
         workers
             .start(LOCAL_ASR_WORKER_ID, 8_000, None)
@@ -419,6 +420,7 @@ mod tests {
             memory_mb: 100,
             backend: zf_infra::ComputeBackend::Metal,
             model_ref: "mlx-community/whisper-large-v3-turbo".to_string(),
+            capabilities: zf_infra::BackendCapabilities::mlx_lm(),
         });
         workers
             .start(LOCAL_ASR_WORKER_ID, 8_000, None)

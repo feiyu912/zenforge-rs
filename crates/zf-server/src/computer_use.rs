@@ -3075,6 +3075,7 @@ mod tests {
             memory_mb: 100,
             backend: zf_infra::ComputeBackend::Metal,
             model_ref: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit".to_string(),
+            capabilities: zf_infra::BackendCapabilities::mlx_lm(),
         });
         if start {
             workers.start("local-vlm", 8_000, None).await.unwrap();

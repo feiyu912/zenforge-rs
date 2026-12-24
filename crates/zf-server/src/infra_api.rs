@@ -536,6 +536,7 @@ mod tests {
             memory_mb: 100,
             backend: ComputeBackend::Cpu,
             model_ref: "mock-vla".to_string(),
+            capabilities: zf_infra::BackendCapabilities::default(),
         });
         let hardware = probe_local_hardware();
         let manager = InfraManager::with_hardware(
