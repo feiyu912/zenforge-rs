@@ -70,6 +70,7 @@ pub mod voice;
 pub mod web_config;
 mod webui;
 pub mod ws_mux;
+pub mod zenpilot_setup;
 
 pub use auth::DeviceStore;
 pub use cycling_model::CyclingFakeModel;
@@ -703,6 +704,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/infra/workers/{id}/stop", post(infra_api::stop_worker))
         .route("/infra/workers/{id}/logs", get(infra_api::worker_logs))
         .route("/infra/route", post(infra_api::route))
+        .route("/infra/zenpilot/setup", get(zenpilot_setup::status))
+        .route("/infra/zenpilot/install", post(zenpilot_setup::install))
+        .route("/infra/zenpilot/dismiss", post(zenpilot_setup::dismiss))
         .route("/voice/status", get(voice::status))
         .route(
             "/voice/transcribe",

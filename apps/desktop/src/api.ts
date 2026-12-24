@@ -1185,7 +1185,37 @@ export const api = {
     get<{ id: string; logs: string[] }>(`/infra/workers/${encodeURIComponent(id)}/logs`),
   routeInfraCapability: (req: CapabilityRequest) =>
     post<RoutingDecision>('/infra/route', req),
+  zenpilotSetup: () => get<ZenPilotSetupStatus>('/infra/zenpilot/setup'),
+  installZenpilotModels: (target: 'all' | 'vla' | 'asr' = 'all') =>
+    post<ZenPilotInstallJob>('/infra/zenpilot/install', { target }),
+  dismissZenpilotSetup: () => post<{ dismissed: boolean }>('/infra/zenpilot/dismiss', {}),
 };
+
+export interface ZenPilotInstallJob {
+  state: 'idle' | 'running' | 'completed' | 'failed';
+  target: string | null;
+  stage: string;
+  progress_pct: number;
+  logs: string[];
+  error: string | null;
+}
+
+export interface ZenPilotSetupStatus {
+  should_show_banner: boolean;
+  dismissed: boolean;
+  vla_installed: boolean;
+  asr_installed: boolean;
+  all_installed: boolean;
+  os: string;
+  backend: string;
+  recommended_profile: 'local_mlx' | 'local_cuda' | 'cloud_recommended' | string;
+  recommendation_reason: string;
+  estimated_download_gb: number;
+  vla_model_ref: string;
+  asr_model_ref: string;
+  install_dir: string;
+  job: ZenPilotInstallJob;
+}
 
 function wsBase(): string {
   if (IS_EMBEDDED_ORIGIN) {

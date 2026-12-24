@@ -1,19 +1,23 @@
 import { useEffect, useState } from 'react';
 import {
   Brain,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   Loader2,
   Monitor,
   Play,
   Square,
   Sparkles,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   api,
   type ComputerSessionSnapshot,
   type ComputerSessionStatus,
+  type ZenPilotSetupStatus,
 } from '../api';
 import { DesktopDiagnostics, SessionPanel, spinStyle } from './RightPanel';
 import { InfraPanel } from './InfraPanel';
@@ -70,6 +74,51 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [vlmThinking, setVlmThinking] = useState(false);
   const [thinkingBusy, setThinkingBusy] = useState(false);
+  const [setupStatus, setSetupStatus] = useState<ZenPilotSetupStatus | null>(null);
+  const [installBusy, setInstallBusy] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+
+  const loadSetup = async () => {
+    try {
+      const res = await api.zenpilotSetup();
+      setSetupStatus(res);
+    } catch {
+      /* best-effort setup probe */
+    }
+  };
+
+  useEffect(() => {
+    void loadSetup();
+  }, []);
+
+  useEffect(() => {
+    if (setupStatus?.job.state !== 'running') return;
+    const timer = window.setInterval(() => void loadSetup(), 1500);
+    return () => window.clearInterval(timer);
+  }, [setupStatus?.job.state]);
+
+  const startModelInstall = async (target: 'all' | 'vla' | 'asr') => {
+    if (installBusy) return;
+    setInstallBusy(true);
+    setSetupError(null);
+    try {
+      await api.installZenpilotModels(target);
+      await loadSetup();
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallBusy(false);
+    }
+  };
+
+  const dismissSetup = async () => {
+    try {
+      await api.dismissZenpilotSetup();
+      await loadSetup();
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const loadSession = async () => {
     try {
@@ -154,9 +203,162 @@ export function ComputerControlView({ onLaunchControlMode }: Props) {
     }
   };
 
+  const showOneTimeSetup =
+    setupStatus !== null &&
+    (setupStatus.should_show_banner || setupStatus.job.state === 'running');
+
   return (
     <div className="zf-page">
       <div className="zf-page-inner" style={{ maxWidth: 1040, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* ---------- One-Time Local Model Setup (disappears permanently once installed) ---------- */}
+        {showOneTimeSetup && setupStatus && (
+          <section
+            style={{
+              borderRadius: 14,
+              border: '1px solid var(--border-color)',
+              background: 'var(--surface-bg)',
+              padding: '16px 18px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                <div
+                  style={{
+                    width: 34,
+                    height: 34,
+                    borderRadius: 10,
+                    background: 'rgba(37, 99, 235, 0.12)',
+                    color: 'var(--accent)',
+                    display: 'grid',
+                    placeItems: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  {setupStatus.job.state === 'running' ? (
+                    <Loader2 size={18} style={spinStyle} />
+                  ) : setupStatus.job.state === 'completed' ? (
+                    <CheckCircle2 size={18} />
+                  ) : (
+                    <Download size={18} />
+                  )}
+                </div>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>
+                    One-Time Local Model Setup ({setupStatus.backend.toUpperCase()})
+                  </div>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {setupStatus.recommendation_reason}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Models are stored in <code>{setupStatus.install_dir}</code> and never need to be downloaded again after app updates.
+                  </div>
+                </div>
+              </div>
+              {setupStatus.job.state !== 'running' && (
+                <button
+                  type="button"
+                  onClick={dismissSetup}
+                  title="Use Cloud Mode / Hide this banner"
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--text-muted)',
+                    cursor: 'pointer',
+                    padding: 4,
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+
+            {setupStatus.job.state === 'running' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                  <span>{setupStatus.job.stage}</span>
+                  <span>{setupStatus.job.progress_pct}%</span>
+                </div>
+                <div
+                  style={{
+                    height: 6,
+                    borderRadius: 999,
+                    background: 'var(--border-color)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${setupStatus.job.progress_pct}%`,
+                      height: '100%',
+                      background: 'var(--accent)',
+                      transition: 'width 0.3s ease',
+                    }}
+                  />
+                </div>
+                {setupStatus.job.logs.length > 0 && (
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--bg-subtle, rgba(0,0,0,0.04))',
+                      fontSize: 11,
+                      maxHeight: 110,
+                      overflowY: 'auto',
+                      whiteSpace: 'pre-wrap',
+                    }}
+                  >
+                    {setupStatus.job.logs.slice(-6).join('\n')}
+                  </pre>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                {setupStatus.recommended_profile !== 'cloud_recommended' ? (
+                  <button
+                    type="button"
+                    disabled={installBusy}
+                    onClick={() => void startModelInstall('all')}
+                    className="zf-btn zf-btn-primary"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
+                  >
+                    <Download size={14} />
+                    Download Local Models (~{setupStatus.estimated_download_gb.toFixed(1)} GB · One-Time)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={installBusy}
+                    onClick={() => void startModelInstall('asr')}
+                    className="zf-btn zf-btn-primary"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
+                  >
+                    <Download size={14} />
+                    Download Local Voice Only (~{setupStatus.estimated_download_gb.toFixed(1)} GB)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={dismissSetup}
+                  className="zf-btn"
+                  style={{ fontSize: 12.5 }}
+                >
+                  Skip (Use Cloud Vision)
+                </button>
+              </div>
+            )}
+
+            {(setupError || setupStatus.job.error) && (
+              <div style={{ fontSize: 12, color: 'var(--danger-text, #dc2626)' }}>
+                {setupError || setupStatus.job.error}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* ---------- Hero ---------- */}
         <section
           style={{
