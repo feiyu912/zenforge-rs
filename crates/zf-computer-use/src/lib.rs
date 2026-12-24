@@ -29,6 +29,7 @@ pub mod runtime;
 pub mod session;
 pub mod types;
 pub mod vla;
+pub mod win32_input;
 pub mod windows;
 
 pub use capture::{CapturedFrame, ScreenCaptureStream, fast_frame_hash};

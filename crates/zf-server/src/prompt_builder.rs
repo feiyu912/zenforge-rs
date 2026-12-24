@@ -30,7 +30,7 @@ is genuinely ambiguous.\n\n\
 Tool routing rules:\n\
 - Desktop & browser control: Whenever the user asks to operate the computer, open a website/browser, \
 click buttons, type into an app, or test UI interactions on screen, use `desktop_action` (`open_url` \
-for websites, `open_app` for macOS apps, `click`/`double_click`/`right_click`/`type_text`/`key_combo`/\
+for websites, `open_app` for desktop apps, `click`/`double_click`/`right_click`/`type_text`/`key_combo`/\
 `scroll`/`drag`) together with `desktop_screenshot`, `desktop_ax_tree`, and `desktop_vla_task`. \
 When clicking inside a webpage, dismissing a popup/modal, playing a browser game, or whenever \
 `desktop_ax_tree` does not list the target element, call `desktop_vla_task` (local Dexter-1 vision-action \
@@ -150,6 +150,12 @@ pub async fn build_layered(sources: &PromptSources) -> zf_prompt::cache::Layered
     let policy = sources.policy();
     let mut sections: Vec<LayeredSection> =
         vec![LayeredSection::static_prefix("base_prompt", 0, BASE_PROMPT)];
+
+    sections.push(LayeredSection::static_prefix(
+        "host_platform",
+        5,
+        zf_core::HostPlatform::current().prompt_block(),
+    ));
 
     let instructions = load_instructions(&sources.data_dir, &workspace);
     if !instructions.trim().is_empty() {
@@ -627,5 +633,34 @@ mod tests {
         assert_eq!(assembly.prefix_hash, expected.prefix_hash);
         assert_eq!(assembly.prefix_hash.len(), 16);
         assert!(assembly.static_prefix_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn layered_prompt_carries_host_platform_block_in_static_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memories = Arc::new(FileStore::new(dir.path().join("memories")));
+        let sources = PromptSources::new(&data_dir, &workspace, memories);
+
+        let layered = build_layered(&sources).await;
+        assert!(
+            layered.static_prefix.contains("# Host platform"),
+            "{}",
+            layered.static_prefix
+        );
+        assert!(
+            layered
+                .static_prefix
+                .contains(&zf_core::HostPlatform::current().prompt_block()),
+            "{}",
+            layered.static_prefix
+        );
+        // The static prefix is assembled deterministically across rebuilds.
+        let again = build_layered(&sources).await;
+        assert_eq!(layered.prefix_hash, again.prefix_hash);
+        assert_eq!(layered.static_prefix, again.static_prefix);
     }
 }

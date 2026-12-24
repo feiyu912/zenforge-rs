@@ -495,8 +495,10 @@ impl crate::runtime::DesktopRuntime for WindowsRuntime {
 
     async fn execute(&self, action: &ComputerAction) -> Result<ActionReceipt> {
         let started = Instant::now();
-        let script = build_input_script(action)?;
-        Self::run_ps_blocking(script).await?;
+        if !crate::win32_input::try_execute_native(action)? {
+            let script = build_input_script(action)?;
+            Self::run_ps_blocking(script).await?;
+        }
         match action {
             ComputerAction::MouseDown { .. } => {
                 *self
