@@ -61,12 +61,13 @@ impl Provider {
     }
 }
 
-/// Default data directory: `$HOME/.zenforge-rs` when `HOME` is set, else the
-/// relative `.zenforge-rs` (the previous behaviour).
+/// Default data directory: `<home>/.zenforge-rs` when a home directory resolves
+/// (macOS/Linux via `HOME`, Windows via `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH`),
+/// else the relative `.zenforge-rs` (the previous behaviour).
 fn default_data_dir() -> PathBuf {
-    match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => PathBuf::from(home).join(".zenforge-rs"),
-        _ => PathBuf::from(".zenforge-rs"),
+    match zf_core::user_home_dir() {
+        Some(home) => home.join(".zenforge-rs"),
+        None => PathBuf::from(".zenforge-rs"),
     }
 }
 
@@ -457,11 +458,11 @@ fn spawn_auto_approver(broker: Arc<ApprovalBroker>) {
     });
 }
 
-/// Locates an already-cached `playwright-mcp` binary under `$HOME/.npm/_npx` so
+/// Locates an already-cached `playwright-mcp` binary under `<home>/.npm/_npx` so
 /// `--browser` starts in <1s without stalling on an npm registry round-trip.
 fn find_cached_playwright_mcp() -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let npx_root = PathBuf::from(home).join(".npm").join("_npx");
+    let home = zf_core::user_home_dir()?;
+    let npx_root = home.join(".npm").join("_npx");
     let entries = std::fs::read_dir(npx_root).ok()?;
     for entry in entries.flatten() {
         let candidate = entry
@@ -952,8 +953,8 @@ mod tests {
         assert!(!args.subagents);
         assert!(!args.computer_use);
         assert_eq!(args.data_dir, default_data_dir());
-        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-            assert_eq!(args.data_dir, PathBuf::from(home).join(".zenforge-rs"));
+        if let Some(home) = zf_core::user_home_dir() {
+            assert_eq!(args.data_dir, home.join(".zenforge-rs"));
         } else {
             assert_eq!(args.data_dir, PathBuf::from(".zenforge-rs"));
         }

@@ -51,11 +51,43 @@ pub struct StdioTransport {
     stdout: Mutex<Lines<BufReader<ChildStdout>>>,
 }
 
+/// On Windows, `npx`/`npm`/`pnpm`/`yarn` are `.cmd` shims that `CreateProcess`
+/// cannot spawn directly, so they are routed through `cmd.exe /C`; the
+/// process window is also suppressed so GUI hosts never flash a console.
+#[cfg(target_os = "windows")]
+fn spawn_command_for_platform(program: &std::ffi::OsStr, args: &[&str]) -> Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let name = program.to_string_lossy();
+    let stem = name
+        .to_ascii_lowercase()
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".exe")
+        .to_string();
+    let needs_cmd_wrapper = matches!(stem.as_str(), "npx" | "npm" | "pnpm" | "yarn");
+
+    let mut command = if needs_cmd_wrapper {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.arg("/C").arg(program);
+        cmd
+    } else {
+        Command::new(program)
+    };
+    command.args(args).creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_command_for_platform(program: &std::ffi::OsStr, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
 impl StdioTransport {
     /// Spawns `program` with `args`, piping stdin/stdout and inheriting stderr.
     pub fn spawn(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<Self> {
-        let mut command = Command::new(program);
-        command.args(args);
+        let command = spawn_command_for_platform(program.as_ref(), args);
         Self::from_command(command)
     }
 

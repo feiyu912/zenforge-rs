@@ -685,6 +685,10 @@ pub struct BrowseResponse {
     pub dirs: Vec<BrowseDir>,
 }
 
+/// Virtual root path used by `GET /workspaces/browse` to list Windows drive
+/// roots (`C:\`, `D:\`, ...). Clicking "Up" at a drive root returns to this.
+pub const DRIVES_VIRTUAL_ROOT: &str = "__drives__";
+
 /// The directory a `GET /workspaces/browse` call should list: the requested
 /// path when given, else the live `workspace_root`, else `$HOME`.
 fn browse_root(state: &AppState, requested: Option<&str>) -> String {
@@ -700,25 +704,33 @@ fn browse_root(state: &AppState, requested: Option<&str>) -> String {
 }
 
 /// Expands a leading `~` against `$HOME`; other paths pass through unchanged.
+///
+/// Handles both `/` and `\` separators and preserves the separator style the
+/// home path itself uses (Windows homes keep `\`, POSIX homes keep `/`).
 fn expand_tilde(path: &str) -> String {
     if let Some(rest) = path.strip_prefix('~') {
-        let rest = rest.trim_start_matches('/');
+        let rest = rest.trim_start_matches(['/', '\\']);
         if let Some(home) = home_dir() {
-            return if rest.is_empty() {
-                home
-            } else {
-                format!("{}/{}", home.trim_end_matches('/'), rest)
-            };
+            if rest.is_empty() {
+                return home;
+            }
+            let separator = if home.contains('\\') { '\\' } else { '/' };
+            return format!(
+                "{}{}{}",
+                home.trim_end_matches(['/', '\\']),
+                separator,
+                rest
+            );
         }
     }
     path.to_string()
 }
 
-/// The operator's home directory, when the environment exposes one.
+/// The operator's home directory, resolved across platforms via
+/// [`zf_core::user_home_dir`] so Windows finds `C:\Users\<name>` instead of
+/// falling back to `"/"`.
 fn home_dir() -> Option<String> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.trim().is_empty())
+    zf_core::user_home_dir().map(|home| home.to_string_lossy().into_owned())
 }
 
 /// The parent directory of `path`, or `None` at the filesystem root.
@@ -752,6 +764,49 @@ fn list_subdirs(dir: &str) -> Vec<BrowseDir> {
     dirs
 }
 
+/// Existing Windows drive roots (`C:\`, `D:\`, ...) as browse entries.
+///
+/// Checks every drive letter and keeps only those whose root directory exists.
+fn windows_drive_roots() -> Vec<BrowseDir> {
+    let mut drives: Vec<BrowseDir> = Vec::new();
+    for letter in 'A'..='Z' {
+        let root = format!("{letter}:\\");
+        if Path::new(&root).is_dir() {
+            drives.push(BrowseDir {
+                name: root.clone(),
+                path: root,
+            });
+        }
+    }
+    drives
+}
+
+/// Best-effort fallback directory for the workspace browser when the current
+/// path is not a directory (e.g. a stale workspace_root): the home directory,
+/// then the process working directory, then the platform root.
+fn fallback_browse_dir() -> String {
+    if let Some(home) = home_dir() {
+        return home;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return cwd.to_string_lossy().into_owned();
+    }
+    "/".to_string()
+}
+
+/// Resolves the "Up" target for `current`: the filesystem parent, or
+/// [`DRIVES_VIRTUAL_ROOT`] when `current` is a drive root and `is_windows` is
+/// true, so the user can switch drives without getting stuck.
+fn parent_with_drives(current: &str, is_windows: bool) -> Option<String> {
+    if let Some(parent) = parent_of(current) {
+        return Some(parent);
+    }
+    if is_windows {
+        return Some(DRIVES_VIRTUAL_ROOT.to_string());
+    }
+    None
+}
+
 /// Recently used workspaces: the live `workspace_root` plus every workspace a
 /// run was bound to, deduplicated in order.
 fn recent_workspaces(state: &AppState) -> Vec<String> {
@@ -776,19 +831,48 @@ fn recent_workspaces(state: &AppState) -> Vec<String> {
 
 /// `GET /workspaces/browse[?path=...]`: lists subdirectories of the requested
 /// directory (defaulting to the live `workspace_root`, else `$HOME`).
+///
+/// On Windows, `?path=__drives__` lists the existing drive roots, and "Up"
+/// from a drive root returns to that virtual listing.
 pub async fn browse_workspaces(
     State(state): State<AppState>,
     Query(params): Query<BrowseParams>,
 ) -> Response {
-    let current = browse_root(&state, params.path.as_deref());
-    if !Path::new(&current).is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("`{current}` is not a directory") })),
-        )
-            .into_response();
+    let requested = params
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if requested == Some(DRIVES_VIRTUAL_ROOT) {
+        let dirs = if cfg!(target_os = "windows") {
+            windows_drive_roots()
+        } else {
+            Vec::new()
+        };
+        return Json(BrowseResponse {
+            current: DRIVES_VIRTUAL_ROOT.to_string(),
+            parent: None,
+            recent: recent_workspaces(&state),
+            dirs,
+        })
+        .into_response();
     }
-    let parent = parent_of(&current);
+
+    let mut current = browse_root(&state, params.path.as_deref());
+    if !Path::new(&current).is_dir() {
+        // Never leave the folder picker stuck: fall back to a usable directory.
+        let fallback = fallback_browse_dir();
+        if Path::new(&fallback).is_dir() {
+            current = fallback;
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("`{current}` is not a directory") })),
+            )
+                .into_response();
+        }
+    }
+    let parent = parent_with_drives(&current, cfg!(target_os = "windows"));
     let dirs = list_subdirs(&current);
     Json(BrowseResponse {
         recent: recent_workspaces(&state),
@@ -1016,6 +1100,67 @@ mod tests {
         use http_body_util::BodyExt;
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn expand_tilde_handles_both_separators() {
+        // A bare `~` expands to the resolved home directory.
+        if let Some(home) = home_dir() {
+            assert_eq!(expand_tilde("~"), home);
+            // Subpaths are joined with the separator style of the home path,
+            // and both `/` and `\` after `~` are accepted.
+            let slash = expand_tilde("~/work");
+            let backslash = expand_tilde("~\\work");
+            assert_eq!(slash, backslash);
+            assert!(slash.ends_with("work"), "{slash}");
+        }
+        // Non-tilde paths pass through unchanged.
+        assert_eq!(expand_tilde("/abs/path"), "/abs/path");
+        assert_eq!(expand_tilde(r"C:\work"), r"C:\work");
+    }
+
+    #[tokio::test]
+    async fn browse_workspaces_falls_back_on_stale_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manager = RuntimeConfigManager::new(RuntimeConfig::new(root), dir.path());
+        let state = test_state(root).with_runtime_config(manager);
+
+        // A nonexistent path must not 400: it falls back to a usable directory.
+        let response = browse_workspaces(
+            State(state),
+            Query(BrowseParams {
+                path: Some("/nonexistent/definitely/missing".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = browse_json(response).await;
+        let current = body["current"].as_str().unwrap();
+        assert!(
+            Path::new(current).is_dir(),
+            "fallback current `{current}` must be an existing directory"
+        );
+    }
+
+    #[test]
+    fn parent_of_drive_root_returns_virtual_root_on_windows() {
+        // At a Windows drive root, "Up" returns to the virtual drive list.
+        assert_eq!(
+            parent_with_drives(r"C:\", true),
+            Some(DRIVES_VIRTUAL_ROOT.to_string())
+        );
+        // At a POSIX root there is nowhere to go.
+        assert_eq!(parent_with_drives("/", false), None);
+        // Below a root, the real parent is unchanged on every platform.
+        assert_eq!(
+            parent_with_drives("/Users/ada", true),
+            Some("/Users".to_string())
+        );
+        assert_eq!(
+            parent_with_drives("/Users/ada", false),
+            Some("/Users".to_string())
+        );
     }
 
     #[tokio::test]

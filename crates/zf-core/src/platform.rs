@@ -6,6 +6,8 @@
 //! Windows?" or "should this shortcut say cmd or ctrl?" asks here instead of
 //! scattering `cfg!` checks across tools, shell, computer-use and prompt code.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// Supported host operating-system families.
@@ -211,6 +213,41 @@ impl HostPlatform {
     }
 }
 
+/// The current user's home directory, resolved with Windows in mind.
+///
+/// Checks, in order:
+/// 1. `HOME` (macOS/Linux standard),
+/// 2. `USERPROFILE` (Windows standard, e.g. `C:\Users\<name>`),
+/// 3. `HOMEDRIVE` + `HOMEPATH` (Windows fallback, e.g. `C:` + `\Users\<name>`).
+///
+/// Blank values are treated as unset.
+pub fn user_home_dir() -> Option<PathBuf> {
+    user_home_dir_from(|key| std::env::var_os(key))
+}
+
+/// Testable core of [`user_home_dir`]: resolves a home directory from an
+/// arbitrary environment lookup, so the fallback chain can be exercised in
+/// unit tests without mutating process-wide environment variables.
+fn user_home_dir_from<F>(lookup: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let non_empty = |value: Option<std::ffi::OsString>| value.filter(|raw| !raw.is_empty());
+    if let Some(home) = non_empty(lookup("HOME")) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(home) = non_empty(lookup("USERPROFILE")) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(mut drive) = non_empty(lookup("HOMEDRIVE"))
+        && let Some(path) = non_empty(lookup("HOMEPATH"))
+    {
+        drive.push(path);
+        return Some(PathBuf::from(drive));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +367,64 @@ mod tests {
         assert!(json.contains("\"windows\""), "{json}");
         let parsed: HostPlatform = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, platform);
+    }
+
+    #[test]
+    fn user_home_dir_prefers_home_then_userprofile_then_drive_homepath() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+
+        let resolve = |pairs: &[(&str, &str)]| {
+            let env: HashMap<&str, OsString> = pairs
+                .iter()
+                .map(|(key, value)| (*key, OsString::from(value)))
+                .collect();
+            user_home_dir_from(|key| env.get(key).cloned())
+        };
+
+        // `HOME` wins when set (macOS/Linux).
+        assert_eq!(
+            resolve(&[
+                ("HOME", "/Users/ada"),
+                ("USERPROFILE", r"C:\Users\ada"),
+                ("HOMEDRIVE", "C:"),
+                ("HOMEPATH", r"\Users\ada"),
+            ]),
+            Some(PathBuf::from("/Users/ada"))
+        );
+
+        // `USERPROFILE` is the Windows standard and wins over drive+path.
+        assert_eq!(
+            resolve(&[
+                ("USERPROFILE", r"C:\Users\ada"),
+                ("HOMEDRIVE", "D:"),
+                ("HOMEPATH", r"\Users\override"),
+            ]),
+            Some(PathBuf::from(r"C:\Users\ada"))
+        );
+
+        // `HOMEDRIVE` + `HOMEPATH` is the last resort.
+        assert_eq!(
+            resolve(&[("HOMEDRIVE", "C:"), ("HOMEPATH", r"\Users\ada")]),
+            Some(PathBuf::from(r"C:\Users\ada"))
+        );
+
+        // Blank values are ignored rather than accepted.
+        assert_eq!(
+            resolve(&[
+                ("HOME", ""),
+                ("USERPROFILE", ""),
+                ("HOMEDRIVE", "C:"),
+                ("HOMEPATH", r"\Users\ada"),
+            ]),
+            Some(PathBuf::from(r"C:\Users\ada"))
+        );
+
+        // A half-specified drive combo yields nothing instead of a bare drive.
+        assert_eq!(resolve(&[("HOMEDRIVE", "C:")]), None);
+        assert_eq!(resolve(&[("HOMEPATH", r"\Users\ada")]), None);
+
+        // Nothing set at all.
+        assert_eq!(resolve(&[]), None);
     }
 }

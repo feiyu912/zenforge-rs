@@ -43,10 +43,7 @@ fn venv_installed() -> bool {
 }
 
 fn local_asr_venv_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .map(|home| home.join(".zenforge/workers/asr/.venv"))
+    zf_core::user_home_dir().map(|home| home.join(".zenforge/workers/asr/.venv"))
 }
 
 /// Normalizes a base URL or partial path into an OpenAI-compatible

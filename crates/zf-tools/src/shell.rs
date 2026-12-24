@@ -64,6 +64,24 @@ fn requested_timeout_ms(args: &Value) -> u64 {
         .min(MAX_TIMEOUT_MS)
 }
 
+/// The argv used to run `script` when no sandbox backend rewrites it.
+#[cfg(target_os = "windows")]
+fn unsandboxed_argv(script: &str) -> Vec<String> {
+    vec![
+        "powershell.exe".to_string(),
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        script.to_string(),
+    ]
+}
+
+/// The argv used to run `script` when no sandbox backend rewrites it.
+#[cfg(not(target_os = "windows"))]
+fn unsandboxed_argv(script: &str) -> Vec<String> {
+    vec!["sh".to_string(), "-c".to_string(), script.to_string()]
+}
+
 fn render_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
     let mut combined = stdout;
     combined.extend_from_slice(&stderr);
@@ -119,10 +137,7 @@ impl Tool for ShellTool {
                     .map_err(|error| ZfError::Tool(format!("sandbox rejected command: {error}")))?;
                 (prepared.argv, prepared.cwd)
             }
-            None => (
-                vec!["sh".to_string(), "-c".to_string(), script.to_string()],
-                self.root.clone(),
-            ),
+            None => (unsandboxed_argv(script), self.root.clone()),
         };
 
         let mut command = tokio::process::Command::new(&argv[0]);
@@ -133,6 +148,11 @@ impl Tool for ShellTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let child = command.spawn().map_err(ZfError::Io)?;
         let output =

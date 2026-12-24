@@ -13,5 +13,5 @@ pub use error::{Result, ZfError};
 pub use event::{Event, EventRecord};
 pub use ids::RunId;
 pub use message::{ImageAttachment, Message, Role, ToolCall, ToolSpec};
-pub use platform::{HostPlatform, OsKind, ShellKind};
+pub use platform::{HostPlatform, OsKind, ShellKind, user_home_dir};
 pub use usage::TokenUsage;

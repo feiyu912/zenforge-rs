@@ -86,14 +86,26 @@ fn expand_bash(body: &str, name: &str) -> Result<String> {
 }
 
 fn run_shell(expression: &str) -> Result<String> {
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(expression)
-        .output()
-        .map_err(|err| CommandError::Bash {
-            expression: expression.to_string(),
-            msg: err.to_string(),
-        })?;
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Command")
+            .arg(expression);
+        command
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut command = {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(expression);
+        command
+    };
+    let output = command.output().map_err(|err| CommandError::Bash {
+        expression: expression.to_string(),
+        msg: err.to_string(),
+    })?;
     if !output.status.success() {
         return Err(CommandError::Bash {
             expression: expression.to_string(),

@@ -102,7 +102,10 @@ export function Sidebar({
   const [browse, setBrowse] = useState<WorkspaceBrowse | null>(null);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [browsing, setBrowsing] = useState(false);
+  const [pathDraft, setPathDraft] = useState('');
   const wsRef = useRef<HTMLDivElement>(null);
+
+  const DRIVES_ROOT = '__drives__';
 
   const toggleSearch = () => {
     setSearchOpen((open) => {
@@ -114,6 +117,10 @@ export function Sidebar({
   useEffect(() => {
     if (searchOpen) searchRef.current?.focus();
   }, [searchOpen]);
+
+  useEffect(() => {
+    setPathDraft(browse?.current ?? '');
+  }, [browse?.current]);
 
   useEffect(() => {
     if (!wsOpen) return;
@@ -600,7 +607,20 @@ export function Sidebar({
                 >
                   <ChevronLeft size={16} />
                 </button>
-                <div
+                <input
+                  type="text"
+                  value={pathDraft}
+                  onChange={(e) => setPathDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const target = pathDraft.trim();
+                      if (target) void loadBrowse(target);
+                    }
+                  }}
+                  spellCheck={false}
+                  placeholder="…"
+                  title={browse ? (browse.current === DRIVES_ROOT ? 'This PC (Drives)' : browse.current) : ''}
                   style={{
                     flex: 1,
                     minWidth: 0,
@@ -609,14 +629,20 @@ export function Sidebar({
                     background: 'var(--surface-bg)',
                     border: '1px solid var(--border-color)',
                     fontSize: 12.5,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
+                    color: 'var(--text-primary)',
                   }}
-                  title={browse?.current || ''}
+                />
+                <button
+                  type="button"
+                  className="zf-btn"
+                  disabled={!pathDraft.trim() || browsing}
+                  onClick={() => {
+                    const target = pathDraft.trim();
+                    if (target) void loadBrowse(target);
+                  }}
                 >
-                  {browse?.current || '…'}
-                </div>
+                  Go
+                </button>
               </div>
 
               {browse && browse.recent.length > 0 && (
@@ -700,7 +726,7 @@ export function Sidebar({
               }}
             >
               <span style={{ fontSize: 12, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {browse?.current || ''}
+                {browse ? (browse.current === DRIVES_ROOT ? 'This PC (Drives)' : browse.current) : ''}
               </span>
               <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
                 <button type="button" className="zf-btn" onClick={() => setBrowserOpen(false)}>
@@ -709,8 +735,8 @@ export function Sidebar({
                 <button
                   type="button"
                   className="zf-btn primary"
-                  disabled={!browse?.current || browsing}
-                  onClick={() => browse?.current && chooseWorkspace(browse.current)}
+                  disabled={!browse?.current || browse.current === DRIVES_ROOT || browsing}
+                  onClick={() => browse?.current && browse.current !== DRIVES_ROOT && chooseWorkspace(browse.current)}
                 >
                   <ChevronRight size={14} />
                   Select Folder

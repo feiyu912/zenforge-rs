@@ -527,9 +527,11 @@ fn default_vla_worker_spec(
     // When Steelman Labs' Dexter-1 venv is installed, run the worker through
     // it so `dexter_server` + MLX are on `sys.path`; otherwise fall back to
     // the system Python with backend auto-detection.
-    let dexter_python = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".zenforge/workers/dexter/src/server/.venv/bin/python"))
+    let dexter_python = user_home_dir()
+        .map(|home| {
+            home.join(".zenforge/workers/dexter/src/server/.venv")
+                .join(venv_python_relative())
+        })
         .filter(|python| python.is_file());
     let (command, mut args) = match dexter_python {
         Some(python) => (
@@ -546,7 +548,7 @@ fn default_vla_worker_spec(
             ],
         ),
         None => (
-            "python3".to_string(),
+            default_python_command(),
             vec![
                 "--port".to_string(),
                 DEFAULT_VLA_PORT.to_string(),
@@ -620,7 +622,7 @@ fn default_vlm_worker_spec(
         id: DEFAULT_VLM_WORKER_ID.to_string(),
         name: "Local VLM Worker".to_string(),
         kind: "vlm-worker".to_string(),
-        command: "python3".to_string(),
+        command: default_python_command(),
         args,
         cwd: Some(cwd),
         env,
@@ -638,8 +640,7 @@ fn default_vlm_worker_spec(
 /// `~/.zenforge/workers/asr/.venv`; `zf-server` uses this check to decide
 /// whether an on-demand `local-asr` auto-start makes sense.
 pub fn local_asr_venv_installed() -> bool {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    user_home_dir()
         .map(|home| home.join(".zenforge/workers/asr/.venv"))
         .is_some_and(|venv| venv.is_dir())
 }
@@ -648,14 +649,37 @@ pub fn local_asr_venv_installed() -> bool {
 /// worker's local virtualenv (`~/.zenforge/workers/asr/.venv`) over system
 /// Python. On Windows the venv interpreter lives under `Scripts/python.exe`.
 fn resolve_asr_python_command() -> String {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return "python3".to_string();
+    let Some(home) = user_home_dir() else {
+        return default_python_command();
     };
     let venv = home.join(".zenforge/workers/asr/.venv");
     if let Some(python) = venv_python_in(&venv) {
         return python.display().to_string();
     }
-    "python3".to_string()
+    default_python_command()
+}
+
+/// The bare interpreter name on `PATH` for this platform.
+fn default_python_command() -> String {
+    if cfg!(windows) { "python" } else { "python3" }.to_string()
+}
+
+/// The interpreter path, relative to a virtualenv root, for this platform.
+fn venv_python_relative() -> &'static str {
+    if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    }
+}
+
+/// The per-user home directory: `HOME`, falling back to `USERPROFILE` on
+/// Windows where `HOME` is typically unset.
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 /// Returns the interpreter path inside `venv` when one exists, checking the
