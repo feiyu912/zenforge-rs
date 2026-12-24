@@ -2,26 +2,28 @@
 
 # ZenForge
 
-**A personal AI agent runtime written in Rust — with hardware awareness, real desktop control, and a pluggable harness you can actually benchmark.**
+**A hardware-aware personal AI agent runtime in Rust — combining a pluggable Agent Harness, real-time desktop control (ZenPilot), and local/cloud AI infrastructure in a single lightweight app.**
 
 [![Rust Edition](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
-[![Crates](https://img.shields.io/badge/workspace-31%20crates-2ea44f)](Cargo.toml)
+[![Workspace](https://img.shields.io/badge/workspace-31%20crates-2ea44f)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-111111?logo=apple&logoTagColor=111111)](#quick-start)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](Cargo.toml)
-[![No bundled weights](https://img.shields.io/badge/model%20weights-none%20bundled-6b7280)](#local-first-voice-and-zero-bundled-weights)
+[![Weights](https://img.shields.io/badge/bundled%20weights-0%20MB-6b7280)](#everyday-office-parallel-search--local-voice)
 
 ---
 
-## What problem does ZenForge solve?
+## Why ZenForge
 
-Four gaps in the current crop of agents:
+Most AI agent tools force an awkward split: coding agents live inside a terminal and cannot drive your desktop; computer-use demos can click a screen but cannot manage a multi-crate repository or isolate parallel edits; and neither talks to your actual GPU/memory budget or lets you reach your machine from your phone behind a VPN.
 
-1. **Coding agents live in a terminal.** Claude Code, Codex, and similar tools are great at editing a repo. They can't really drive your desktop or a browser at low latency. Computer-use demos can click a screen, but they can't manage a multi-crate codebase, isolate concurrent edits in `git worktree`s, or run long structured workflows with checkpoints and swarms.
-2. **The harness is usually hard-coded.** Under the hood, most runtimes bake in one prompt layout, one compaction trick, and one agent loop. That makes it nearly impossible to study how **Prompt Caching, Compaction, Swarm concurrency, and local/cloud Infra** actually interact, or to swap one piece without rewriting the whole stack.
-3. **Nobody talks to the actual hardware.** Almost no harness probes Apple Silicon unified memory or NVIDIA CUDA VRAM, schedules swarms against real memory budgets, or manages local MLX / vLLM / Whisper / VLA workers as first-class citizens.
-4. **Everyday work is an afterthought.** Most agents only write code. They don't handle Word / PPT / Excel / PDF, don't do bilingual local voice, don't do free parallel web search, and don't let you control your desktop from your phone behind Clash or a VPN without manually setting up a tunnel.
-
-ZenForge is the attempt to close all four in one 31-crate Rust workspace, shipped as a small native app (25 MB `ZenForge.app`, no model weights bundled), where every subsystem sits behind an explicit trait.
+| Capability | Terminal Coding Agents (Claude Code / Codex) | Computer-Use Demos | **ZenForge** |
+| :--- | :--- | :--- | :--- |
+| Multi-agent coding & `git worktree` isolation | Partial / single-loop | No | **TaskBoard pool + DAG + recursive subagents + `git worktree`** |
+| Real-time desktop & browser control | No | Slow / brittle | **ZenPilot** (macOS `ScreenCaptureKit` 20fps + Windows in-process Win32 FFI + global Double-Esc brake) |
+| Hardware-aware local/cloud infra | Cloud-only | Fixed backend | **`zf-infra`**: Apple Silicon unified memory vs. NVIDIA CUDA discrete VRAM scheduling |
+| Lightweight native desktop shell | CLI only | Browser / Electron | **macOS `ZenForge.app` (25 MB)** + **Windows `ZenForge.exe` (12 MB portable)**, zero bundled weights |
+| Mobile remote control behind Clash/VPN | Manual SSH / tunnel | No | **Outbound `wss://` Cloudflare Durable Object Relay + Scan-on-Phone QR** |
+| Everyday office & bilingual local voice | DIY | No | **10 pre-installed Office/Life skills + 28 MCP presets + local Whisper ASR** |
 
 ---
 
@@ -30,168 +32,177 @@ ZenForge is the attempt to close all four in one 31-crate Rust workspace, shippe
 <table>
 <tr>
 <td width="50%" align="center">
-<img src="docs/screenshots/chat-workspace.png" alt="Main streaming chat and workspace" width="100%"/>
-<br/><sub><b>Main streaming chat &amp; workspace</b><br/>Dual-stream reasoning + tool cards, live token throughput, memory and context budget</sub>
+<img src="docs/screenshots/chat-workspace.png" alt="Main Streaming Chat & Workspace" width="100%"/>
+<br/><sub><b>Main Streaming Chat &amp; Workspace</b><br/>Dual-stream reasoning &amp; tool cards, live <code>Cache XX%</code> &amp; token throughput, workspace browser</sub>
 </td>
 <td width="50%" align="center">
-<img src="docs/screenshots/zenpilot.png" alt="ZenPilot real-time desktop control" width="100%"/>
-<br/><sub><b>ZenPilot — real-time desktop control</b><br/>20 fps screen stream, Fast / Smart modes, Double-Esc emergency brake</sub>
+<img src="docs/screenshots/zenpilot.png" alt="ZenPilot Real-Time Desktop Control" width="100%"/>
+<br/><sub><b>ZenPilot — Real-Time Desktop Control</b><br/>20fps screen stream, Fast / Smart toggle, physical input yield &amp; global Double-Esc brake</sub>
 </td>
 </tr>
 <tr>
 <td width="50%" align="center">
-<img src="docs/screenshots/teams.png" alt="Multi-agent teams and swarm blueprints" width="100%"/>
-<br/><sub><b>Multi-agent teams &amp; swarm blueprints</b><br/>One-click DAG teams with real <code>git worktree</code> write isolation</sub>
+<img src="docs/screenshots/teams.png" alt="Multi-Agent Teams & Swarm Blueprints" width="100%"/>
+<br/><sub><b>Multi-Agent Teams &amp; Swarm Blueprints</b><br/>Hardware-scheduled TaskBoard / DAG / Recursive topologies with live Peer Collaboration Board</sub>
 </td>
 <td width="50%" align="center">
-<img src="docs/screenshots/extensions.png" alt="Pre-installed skills and MCP presets" width="100%"/>
-<br/><sub><b>Pre-installed skills &amp; MCP registry</b><br/>Office/life starter skills, 28 curated MCP presets, live registry search</sub>
+<img src="docs/screenshots/extensions.png" alt="Pre-installed Skills & Official MCP Registry" width="100%"/>
+<br/><sub><b>Pre-installed Skills &amp; Official MCP Registry</b><br/>10 day-1 Office/Life skills, auto-distilled skill candidates, 28 MCP presets &amp; live registry</sub>
 </td>
 </tr>
 </table>
 
 ---
 
-## What you can do with it today
+## What You Can Actually Do With It
 
-### Ship and refactor code
+### 1. Code, Refactor & Run Collaborative Agent Swarms
+- **Dual-stream turn loop**: Reasoning deltas and final answers stream separately alongside structured tool cards (`read_file`, `write_file`, `apply_patch`, `grep_files`, `find_files`, sandboxed `shell`).
+- **Spontaneous subagent delegation**: The lead agent proactively spins up focused subagents (`task`) for codebase exploration, multi-file search, and bug localization without waiting to be asked.
+- **Multi-mode Swarm (`zf-subagent`)**:
+  - 4 ready-to-run team blueprints (`Full-Stack Engineering Team`, `Agent Swarm · Parallel Squad`, `Deep Research & Synthesis Squad`, `Bug Hunt & Security Audit`) with selectable topology (**Auto / TaskBoard / DAG / Recursive**).
+  - **TaskBoard worker pool**: Atomic task claim leases, heartbeat renewal, stale-lease starvation watchdog, and deadlock detection.
+  - **Depth-bounded recursive subagents**: Subagents can spawn child helpers up to `max_depth = 2`.
+  - **Live peer collaboration**: Concurrent workers share a `MessageBoard` via `board_post` and `board_read` tools, and every team card displays the hardware profile, topology, Infra concurrency cap, cache hit rate, and exchanged peer messages.
+  - **Real `git worktree` write isolation**: Parallel coding tasks edit isolated branches/worktrees so agents never overwrite each other.
 
-- **Dual-stream turn loop** — reasoning and tool execution are separated so the model can think while actions stream. Available tools include `read_file`, `write_file`, `apply_patch`, `grep_files`, `find_files`, and a policy-gated, sandboxed `shell`.
-- **Spontaneous subagent delegation** — built-in `task` tool lets the main agent spin up a filtered-context subagent to explore the codebase or hunt a bug; results come back as ordinary tool output.
-- **Multi-agent teams** — four ready-made squads (`Full-Stack Engineering Team`, `Agent Swarm · Parallel Squad`, `Deep Research & Synthesis Squad`, `Bug Hunt & Security Audit`) driven by a lease-based `TaskBoard` worker pool, DAG scheduling, and depth-bounded recursive subagents.
-- **Real write isolation** — concurrent writers get their own leased `git worktree` on a fresh branch, so parallel agents don't stomp on each other's edits.
+### 2. Drive Your Desktop & Browser in Real Time (ZenPilot)
+- **macOS**: Native `ScreenCaptureKit` 20fps in-memory JPEG stream (`zf-screencap`), excluding ZenForge's own overlay window.
+- **Windows**: Native in-process Win32 `user32` FFI (`SetCursorPos` + `SendInput` with `KEYEVENTF_UNICODE`, zero PowerShell spawn per click/keystroke) plus automatic `cmd` → `ctrl` hotkey normalization.
+- **Multi-action SSE bursts**: Executes 3–6 consecutive actions per turn instead of slow single-click round trips.
+- **Fast (No-Think) vs. Smart (Thinking)**: Persistent per-session toggle — ~1s response for rapid UI control, full reasoning when complex planning is needed.
+- **Hard physical safety**: Touching the physical mouse or keyboard pauses the session immediately; **Double-Esc** triggers a global physical kill switch on both macOS (`CGEventTap`) and Windows (`WH_KEYBOARD_LL`).
 
-### Operate your desktop and browser in real time (ZenPilot)
+### 3. Decoupled Cross-Platform Layer & Unified User Data
+- **`HostPlatform` (`crates/zf-core/src/platform.rs`)**: Sits above tools, shell execution, hotkeys, and prompts. Automatically injects the exact OS, default shell (`zsh` on macOS, `PowerShell` on Windows, `bash` on Linux), path separator, and modifier convention (`cmd` vs. `ctrl`) into the byte-stable static prompt prefix.
+- **Windows-clean execution**: Non-sandboxed shell and slash expansions run `powershell.exe -NoProfile -NonInteractive` with `CREATE_NO_WINDOW`; MCP `npx`/`npm`/`pnpm`/`yarn` presets route cleanly via `cmd.exe /C`; folder picker supports `This PC (Drives)` drive switching and direct path entry.
+- **Unified user data directory**: Always stored outside the application bundle — `~/.zenforge-rs` on macOS/Linux and `%USERPROFILE%\.zenforge-rs` on Windows (just like `~/.claude` / `~/.codex`). Replacing `ZenForge.app` or `ZenForge.exe` on upgrade never touches your chat history, API keys, memory, or skills.
 
-- **Native macOS capture** via `ScreenCaptureKit` at 20 fps, streamed as in-memory JPEG frames (`zf-screencap` + `apps/macos-shell`). A native Windows capture runtime is included too.
-- **SSE multi-action bursts** — the model emits several actions at once and the runtime executes them step by step with visible progress.
-- **Fast (No-Think) vs Smart (Think) toggle** — persistent per session. Fast mode trims the reasoning budget and timeout for pointer-level work; Smart mode spends thinking tokens when the task needs planning.
-- **Auto-yield on physical input** — the loop pauses the moment you touch your mouse or keyboard.
-- **Double-Esc emergency brake** — a global kill switch that halts ZenPilot regardless of what it's doing.
+### 4. Long-Session Efficiency (Caching, Auto-Compaction, 3-Layer Memory, Skill Replay)
+- **Prompt Caching**: Splits prompts into a byte-stable `StaticPrefix` and volatile `DynamicTail`; forwards `cache_prefix_bytes` and `prompt_cache_key` on every live model call; emits Anthropic `cache_control: ephemeral` breakpoints and tracks OpenAI `cached_tokens` + DeepSeek `prompt_cache_hit_tokens` (displayed as `Cache XX%` in chat and team cards).
+- **Pluggable Auto-Compaction**: Automatically triggers at a configurable context-window threshold (default `78%`, switchable live in **Settings → Memory**) across 4 pluggable strategies:
+  - `Hybrid` (default): Prunes bulky tool outputs first to preserve the KV cache prefix, escalating only if pressure remains.
+  - `ToolOutputPrune`: Prefix-preserving micro-compaction of stale tool payloads.
+  - `RecencySliding`: Keeps the latest turns verbatim and condenses older middle turns.
+  - `FullOverviewSummary`: Replaces history with a structured goal/state checkpoint.
+- **3-Layer "Dreaming" Memory**:
+  1. `SessionMemory` — per-run working scratchpad (goal, active files, steering facts) persisted to `session-memory.json` and re-injected right after compaction without invalidating the static system prefix.
+  2. Cross-Session Memory — scoped `User` and `Project` facts (`ExplicitOnly` / `Auto` / `Off`).
+  3. Background "Dreaming" Consolidation — deduplicates stale/redundant entries and distills a strictly character-capped **Owner Profile** (default `600 chars`) that sharpens collaboration without bloating prompts.
+- **Implicit Skill Self-Optimization (`Attempt → Reflect → Build → Qualify → Replay`)**: Completed multi-step runs (≥3 tool calls) automatically distill qualified draft skills into `.candidates/` (checked for safe slugs, valid frontmatter, and zero leaked secrets), shown in **Extensions → Skills** with 1-click **Promote**. Matching prompts automatically receive a cache-safe replay hint.
 
-### Everyday office and research work on day 1
+### 5. Everyday Office, Parallel Search & Local Voice
+- **10 pre-installed starter skills** (dynamically loaded on every run): `word-docx`, `ppt-slides`, `excel-xlsx`, `pdf-toolkit`, `data-visualization`, `daily-writing`, `meeting-notes`, `deep-research`, `code-reviewer`, and `life-planner`.
+- **28 curated MCP presets + live Official MCP Registry search**.
+- **8-way parallel free-first web search (`zf-web`)**: DuckDuckGo, Wikipedia, Google News RSS, Bing RSS, SearXNG, plus optional DeepSeek Search, Exa, Tavily, Brave; RRF fusion, SSRF-safe DNS pinning, L1 native Rust Readability, and BM25 passage recall (`web_find`).
+- **Local-first bilingual voice (Chinese/English)**: `mlx-whisper` on Apple Silicon, `faster-whisper` (CUDA/CPU) on Windows/Linux, zero `ffmpeg` required, zero model weights bundled in the app (downloaded on demand to `~/.zenforge/workers/`).
 
-- **10 pre-installed skills** that load dynamically into the prompt: `word-docx`, `ppt-slides`, `excel-xlsx`, `pdf-toolkit`, `data-visualization`, `daily-writing`, `meeting-notes`, `deep-research`, `code-reviewer`, `life-planner`.
-- **28 curated MCP presets** (Playwright, Context7, Filesystem, and more) plus search against the **official MCP Registry**.
-- **Free-first parallel web search (`zf-web`)** — up to 8-way parallel `web_search` and `web_batch_fetch`. Key-free providers: DuckDuckGo, Wikipedia (zh/en routed), Google News RSS, Bing RSS, SearXNG. Keyed providers when present: DeepSeek Search, Exa, Tavily, Brave. Results are fused with RRF, fetches are SSRF-guarded with DNS pinning, and page text is reduced in Rust with an L1 Readability pass plus BM25 passage recall (`web_find`).
-
-### Talk to it locally, in mixed Chinese and English
-
-- **Local Whisper ASR** — `mlx-whisper` on Apple Silicon, `faster-whisper` on Windows/Linux (CUDA or CPU). No `ffmpeg` dependency.
-- **Zero bundled weights** — the 25 MB `ZenForge.app` contains no models. Whisper weights are downloaded on demand into `~/.zenforge/workers/`.
-
-### Control your computer from your phone
-
-- **Outbound Rust `wss://` relay client** — the desktop connects out to a relay instead of you running a tunnel.
-- **Cloudflare Workers + SQLite Durable Object relay** (`relay/`) with WebSocket Hibernation: one DO per desktop host, idle rooms cost $0 on the Free Plan, no Clash/VPN routing conflict.
-- Open **Settings → Devices**, scan the QR code on iOS or Android, and add the page to your home screen as a full-screen PWA.
-
-### Stay bounded on long sessions
-
-- **Prompt caching** — prompts are layered into byte-stable `StaticPrefix` and `DynamicTail` tiers, so only the tail changes between turns. On live model calls the runtime forwards `cache_prefix_bytes` and `prompt_cache_key`, emits Anthropic `cache_control` breakpoints, and tracks OpenAI `cached_tokens` / DeepSeek `prompt_cache_hit_tokens`.
-- **Auto-compaction** — one pluggable controller with a configurable trigger threshold (default **78%** of the context window) and three strategies plus a hybrid:
-  - `ToolOutputPrune` — shrinks tool outputs in place, preserving the prefix
-  - `RecencySliding` — condenses old turns with a recency marker
-  - `FullOverviewSummary` — replaces history with a structured summary header
-  - `Hybrid` — escalates between the above as pressure grows
-- **Three-layer memory** — a live `SessionMemory` working scratchpad that survives compaction without disturbing the static prefix, a cross-session memory store, and background "Dreaming" consolidation that deduplicates memories and distills a strictly character-capped **Owner Profile** (default **600 chars**).
-- **Skill self-optimization** — the `Attempt → Reflect → Build → Qualify → Replay` pipeline (`zf-skills::optimizer`) distills successful multi-step runs (3+ tool calls) into candidate `SKILL.md` files in the background, with token-leak checks and safe slugs. Candidates are reviewed, promoted, and matched for replay later.
-
-### Route work to the right hardware (`zf-infra`)
-
-- Probes **Apple Silicon unified memory** (Metal) and **NVIDIA CUDA VRAM**, producing a hardware profile and per-backend budget shares.
-- Manages local **MLX / vLLM / Whisper / VLA** workers: spawn, health-poll, bounded logs, memory budget enforcement, clean shutdown.
-- Feeds hardware limits into swarm concurrency planning (`POST /teams/plan`).
+### 6. Mobile Remote Control & Hardware-Aware Infra (`zf-infra`)
+- **Phone control behind Clash/VPN**: Outbound Rust `wss://` client connects to a Cloudflare Workers + SQLite Durable Object relay (`relay/`, WebSocket Hibernation, $0 idle on Free tier). Open **Settings → Devices**, scan the QR code on iOS/Android, auto-pair, and add to Home Screen as a full-screen PWA.
+- **Hardware-diverged Swarm scheduling**:
+  - **Apple Silicon (`apple_unified_metal`)**: Accounts for shared unified-memory contention from active local workers (`mlx-whisper`, VLA, MLX LLM) and prioritizes shared static-prefix caching.
+  - **NVIDIA Discrete GPU (`nvidia_cuda_discrete`)**: Decouples dedicated VRAM (for local CUDA/vLLM/Whisper workers) from host RAM + CPU cores so parallel `git worktree` and cloud Swarm tasks scale without starving VRAM.
 
 ---
 
-## Current stage & ongoing research
-
-ZenForge today is a **complete, working, pluggable v1 Base Harness**. Every subsystem above is wired end-to-end in the runtime behind a clean Rust trait — you can build, run, and use it as a daily driver right now.
-
-At the same time, a few deep subsystems are deliberately kept pluggable so they can be researched, benchmarked, and optimized independently without destabilizing the core:
-
-- **Prompt Caching × Compaction × Swarm × Infra co-optimization** — how prefix stability, compaction timing, concurrency, and memory budgets interact. The hooks and experiments exist; the best policies are still being measured.
-- **Real-API compaction A/B benchmarks** — comparing the four strategies against real provider traffic rather than synthetic token counts.
-- **Recursive swarm scheduling** — depth-bounded delegation is implemented; optimal fan-out and task-board leasing policy under real workloads is still open.
-- **Autonomous skill replay** — candidates are distilled and qualified; deciding which promoted skill replays best against a given task is ongoing research.
-
-Nothing here blocks using the harness — these are the parts we expect to change the most as better data comes in.
-
----
-
-## Architecture
+## Architecture & Repository Layout
 
 ```mermaid
 flowchart TD
     subgraph Clients["Clients"]
-        D["Desktop — ZenForge.app<br/>(macOS / Windows)"]
-        M["Mobile PWA<br/>(iOS / Android, QR pair)"]
+        MAC["macOS ZenForge.app (25 MB)<br/>Swift WKWebView + ScreenCaptureKit"]
+        WIN["Windows ZenForge.exe (12 MB)<br/>Zero-dep Rust GUI + Win32 FFI"]
+        MOB["Mobile PWA (iOS / Android)<br/>QR Auto-Pair"]
     end
 
-    R["Cloudflare Relay<br/>Workers + SQLite Durable Object<br/>(wss:// · WebSocket Hibernation)"]
-    S["zf-server<br/>Axum HTTP + /ws multiplex<br/>Auth · Pairing · Static UI"]
+    RELAY["Cloudflare Relay<br/>Workers + SQLite Durable Object (wss://)"]
+    SRV["zf-server<br/>Axum HTTP + /ws Mux + Auth + Static UI"]
 
-    subgraph Harness["Agent Harness"]
-        RT["Runtime<br/>Agent Loop · Checkpoints · Hooks"]
-        PM["Prompt / Memory / Compaction<br/>StaticPrefix · SessionMemory · Owner Profile"]
-        TS["Teams / Swarm<br/>TaskBoard · DAG · git worktree"]
-        ZP["ZenPilot<br/>Desktop capture · Action bursts"]
-        SM["Skills / MCP<br/>10 Skills · 28 Presets"]
-        W["Web (zf-web)<br/>Parallel search · RRF · Readability · BM25"]
+    subgraph Harness["Pluggable Base Harness (Rust)"]
+        PLT["HostPlatform<br/>macOS/zsh · Windows/PowerShell · Linux/bash"]
+        RT["zf-runtime<br/>Agent Loop · Checkpoints · Auto-Compaction"]
+        PM["Prompt & Memory<br/>StaticPrefix Cache · SessionMemory · Dreaming Profile"]
+        SW["zf-subagent<br/>TaskBoard · DAG · Recursive · Peer Board · git worktree"]
+        ZP["zf-computer-use (ZenPilot)<br/>macOS SCK · Windows Win32 · Double-Esc Brake"]
+        EXT["Skills, MCP & Web<br/>10 Starter Skills · Self-Optimizer · 28 MCPs · 8x Search"]
     end
 
-    subgraph Infra["zf-infra"]
-        CLOUD["Cloud Models<br/>DeepSeek · OpenAI · Anthropic"]
-        LOCAL["Local Workers<br/>MLX · CUDA · vLLM · Whisper · VLA"]
+    subgraph Infra["zf-infra (Hardware-Aware)"]
+        CLOUD["Cloud Providers<br/>DeepSeek · OpenAI · Anthropic · OpenCode"]
+        LOCAL["Local Workers (Opt-in)<br/>MLX · CUDA · vLLM · Whisper · VLA"]
     end
 
-    D -->|local 127.0.0.1| S
-    D -.->|optional remote| R
-    M -->|wss://| R --> S
-    S --> RT
-    RT --> PM & TS & ZP & SM & W
-    RT --> Infra
-    PM --> Infra
-    TS --> Infra
-    ZP --> Infra
-    W --> Infra
+    MAC & WIN -->|127.0.0.1| SRV
+    MOB -->|wss://| RELAY --> SRV
+    SRV --> PLT --> RT
+    RT --> PM & SW & ZP & EXT
+    RT & SW & ZP --> Infra
+```
+
+```text
+zenforge-rs/
+├── crates/                 # 31 Rust crates (Edition 2024)
+│   ├── zf-core             # Events, TokenUsage, HostPlatform (OS/Shell/Hotkeys/user_home_dir)
+│   ├── zf-prompt           # StaticPrefix / DynamicTail layering & PromptCachePolicy traits
+│   ├── zf-model            # OpenAI/DeepSeek/Anthropic streaming, cache breakpoints & usage parsing
+│   ├── zf-compaction       # AutoCompactionController + 4 pluggable strategies + offline bench
+│   ├── zf-memory           # SessionMemory, Cross-Session FileStore & Dreaming consolidator
+│   ├── zf-subagent         # TaskBoard worker pool, DAG, RecursiveDepthGuard, MessageBoard, worktrees
+│   ├── zf-skills           # Skill catalog + 5-stage SkillOptimizer (Attempt..Replay)
+│   ├── zf-computer-use     # ZenPilot runtime (macOS ScreenCaptureKit + Windows Win32 FFI)
+│   ├── zf-infra            # Apple Metal / NVIDIA CUDA probing, local workers & Swarm budgeting
+│   ├── zf-web              # 8-way parallel free-first search, RRF, Readability, BM25
+│   ├── zf-runtime          # Turn loop, live Prompt Caching, Auto-Compaction, SessionMemory
+│   ├── zf-server           # Axum HTTP/WS server, Cloudflare Relay client, Skills/Teams/Memory APIs
+│   └── zf-tools / zf-mcp / zf-sandbox / zf-hooks / zf-approval / zf-store / zf-cli ...
+├── apps/
+│   ├── desktop/            # React + TypeScript + Vite desktop & mobile PWA UI
+│   ├── macos-shell/        # Native Swift WKWebView shell, ScreenCapHelper & CGEventTap Double-Esc
+│   └── windows-shell/      # Zero-dep Rust GUI launcher (ZenForge.exe) + WH_KEYBOARD_LL Double-Esc
+├── relay/                  # Cloudflare Workers + SQLite Durable Object remote relay
+├── workers/                # Opt-in local Python workers (asr-worker, vla-worker, vlm-worker)
+└── scripts/                # macOS app packaging & local signing scripts
 ```
 
 ---
 
 ## Quick Start
 
-### 1. macOS native app (recommended)
+### macOS Native App
 
-> Requirements: macOS 14+, Rust toolchain, Node.js 20+, Xcode Command Line Tools.
+Requires macOS 14+, Rust toolchain, Node.js 20+, and Xcode Command Line Tools.
 
 ```bash
-# Build frontend, release backend, and native Swift shell; install to /Applications/ZenForge.app
 ./scripts/package-macos-app.sh --install
-
-# Launch
 open /Applications/ZenForge.app
 ```
 
-### 2. CLI / server (all platforms)
+### Windows Native Launcher (`ZenForge.exe`)
 
-```bash
-# Run the full workspace test suite
-cargo test --workspace
+Build natively on Windows (or cross-compile from macOS with `x86_64-pc-windows-gnu` + `mingw-w64`):
 
-# Build the desktop frontend
-cd apps/desktop && npm install && npm run build && cd ../..
+```powershell
+# Build UI
+cd apps\desktop && npm install && npm run build && cd ..\..
 
-# Start the server (auto-detects apps/desktop/dist and ~/.zenforge-rs config)
-cargo run -p zf-server -- \
-  --addr 127.0.0.1:8787 \
-  --subagents \
-  --browser \
-  --computer-use
+# Build server + zero-dep GUI launcher
+cargo build --release -p zf-server
+cd apps\windows-shell && cargo build --release && cd ..\..
 ```
 
-### 3. Optional: self-hosted Cloudflare relay
+Place `ZenForge.exe` next to `bin\zf-server.exe`, `ui\` (`apps/desktop/dist`), and `workers\`, then double-click **`ZenForge.exe`** (no console window, automatic free port, global Double-Esc kill switch, user data stored in `%USERPROFILE%\.zenforge-rs`).
+
+### CLI / Headless Server (macOS / Windows / Linux)
+
+```bash
+cd apps/desktop && npm install && npm run build && cd ../..
+cargo run --release -p zf-server -- \
+  --addr 127.0.0.1:8787 \
+  --ui-dir apps/desktop/dist \
+  --streaming --subagents --computer-use
+```
+
+### Optional: Self-Hosted Cloudflare Relay
 
 ```bash
 cd relay
@@ -200,22 +211,37 @@ npx wrangler login
 npx wrangler deploy
 ```
 
-Paste the deployed `https://zenforge-relay.<subdomain>.workers.dev` URL into **Settings → Devices → Remote Access**, then scan the QR code from your phone.
+Paste the deployed `https://zenforge-relay.<subdomain>.workers.dev` URL into **Settings → Devices → Remote Access** and scan the QR code from your phone.
 
-### 4. Benchmarks and tests
+### Tests & Benchmarks
 
 ```bash
+# Full 31-crate Rust workspace tests
 cargo test --workspace
 
-# Relay protocol tests
-cd relay && npm test
+# Cache x Compaction x Swarm offline benchmark
+cargo test -p zf-compaction --test cache_compaction_bench -- --nocapture
 
-# Desktop frontend tests
+# Frontend & Relay tests
 cd apps/desktop && npm test
+cd ../relay && npm test
 ```
+
+---
+
+## Current Stage & Ongoing Independent Research
+
+ZenForge is currently a **complete, working, pluggable v1 Base Harness**: every capability above is wired end-to-end into the live runtime behind explicit Rust traits and covered by automated tests.
+
+At the same time, several deep systems topics are intentionally kept modular so they can be researched, measured, and pushed further independently without destabilizing the core runtime:
+
+- **`Cache × Compaction × Swarm × Infra` co-optimization**: Studying how static-prefix caching, compaction boundaries, parallel swarm concurrency, and local VRAM/unified-memory pressure interact under real cloud & local traffic.
+- **Live-API compaction A/B evaluation**: Benchmarking `ToolOutputPrune`, `RecencySliding`, `FullOverviewSummary`, and `Hybrid` on real long-running coding and research sessions beyond offline token simulations.
+- **Adaptive recursive Swarm scheduling**: Refining fan-out policies, TaskBoard lease tuning, and peer-board coordination under heavy workloads.
+- **Autonomous Skill Replay (Tool-as-Cache)**: Improving automatic retrieval precision and verification for self-distilled skills and deterministic helper scripts.
 
 ---
 
 ## License
 
-Apache-2.0. Core code is an independent native implementation in Rust, TypeScript, and Swift.
+Apache-2.0.
