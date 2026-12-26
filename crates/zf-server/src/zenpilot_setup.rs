@@ -168,13 +168,36 @@ pub fn is_worker_installed_in(root: &Path, kind: &str) -> bool {
     dir.join(INSTALLED_MARKER).is_file() || dir.join(".venv").is_dir()
 }
 
+/// Returns `true` when HuggingFace's local hub cache already contains a
+/// downloaded snapshot for `repo_id` (e.g. `"SteelmanLabs/Dexter-1-0.8B"`).
+fn hf_cache_has_model(repo_id: &str) -> bool {
+    let dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let Some(home) = zf_core::user_home_dir() else {
+        return false;
+    };
+    let hub_dir = std::env::var_os("HF_HOME")
+        .map(PathBuf::from)
+        .map(|p| p.join("hub"))
+        .unwrap_or_else(|| home.join(".cache").join("huggingface").join("hub"));
+    let snapshots = hub_dir.join(dir_name).join("snapshots");
+    std::fs::read_dir(&snapshots)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
 fn is_vla_installed(root: &Path, state: &AppState) -> bool {
-    if is_worker_installed_in(root, "vla") {
+    if is_worker_installed_in(root, "vla") || is_worker_installed_in(root, "dexter") {
         return true;
     }
     if let Some(legacy) = legacy_workers_root()
-        && is_worker_installed_in(&legacy, "vla")
+        && (is_worker_installed_in(&legacy, "vla")
+            || is_worker_installed_in(&legacy, "dexter")
+            || legacy.join("dexter").is_dir())
     {
+        return true;
+    }
+    if hf_cache_has_model(VLA_MODEL_REF) {
         return true;
     }
     // Also treat as installed if the managed local-vla worker is already Ready.
@@ -192,6 +215,9 @@ fn is_asr_installed(root: &Path, state: &AppState) -> bool {
     if let Some(legacy) = legacy_workers_root()
         && is_worker_installed_in(&legacy, "asr")
     {
+        return true;
+    }
+    if hf_cache_has_model(ASR_MODEL_MLX) || hf_cache_has_model(ASR_MODEL_FASTER_WHISPER) {
         return true;
     }
     state
