@@ -29,22 +29,31 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
     // Local-first ASR (`/voice/transcribe`) session state.
     private var asrMode = false
     private var asrPcm = Data()
+    private var asrPreRoll = Data()
     private var asrConverter: AVAudioConverter?
     private var asrTargetFormat: AVAudioFormat?
     private var asrSpeechDetected = false
     private var asrSpeechAccum: TimeInterval = 0
     private var asrSilenceAccum: TimeInterval = 0
+    private var asrActiveDuration: TimeInterval = 0
+    private var asrNoiseFloor: Float = 0.018
     private var asrSubmitting = false
 
     // Cached `GET /voice/status` verdict so repeated mic taps are instant.
     private var asrStatusCache: Bool?
     private var asrStatusCheckedAt = Date.distantPast
 
-    private let asrSpeechThreshold: Float = 0.035
-    private let asrSilenceThreshold: Float = 0.01
-    private let asrSpeechHold: TimeInterval = 0.22
-    private let asrSilenceLimit: TimeInterval = 1.1
-    private let asrMinSpeechDuration: TimeInterval = 0.3
+    // Adaptive VAD thresholds tuned for MacBook studio mics: ignore ambient
+    // room/fan/keyboard noise and reliably detect end-of-utterance.
+    private let asrMinSpeechThreshold: Float = 0.070
+    private let asrMinSilenceThreshold: Float = 0.032
+    private let asrSpeechHold: TimeInterval = 0.25
+    private let asrSilenceLimit: TimeInterval = 0.95
+    private let asrMinSpeechDuration: TimeInterval = 0.35
+    private let asrMaxUtteranceDuration: TimeInterval = 18.0
+    // Keep only ~0.35s of pre-roll audio (16kHz * 2 bytes * 0.35s = 11,200 bytes)
+    // so ambient background noise before speech starts is never sent to Whisper.
+    private let asrPreRollMaxBytes: Int = 11_200
 
     var onEnterControlMode: ((Bool) -> Void)?
     var onExitControlMode: (() -> Void)?
@@ -418,9 +427,12 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         asrConverter = converter
         asrTargetFormat = target
         asrPcm.removeAll(keepingCapacity: true)
+        asrPreRoll.removeAll(keepingCapacity: true)
         asrSpeechDetected = false
         asrSpeechAccum = 0
         asrSilenceAccum = 0
+        asrActiveDuration = 0
+        asrNoiseFloor = 0.018
         asrSubmitting = false
         lastLevelEmit = Date.distantPast
         lastPartial = ""
@@ -462,37 +474,61 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
             }
             let rms = sqrt(sumSq / Float(outBuffer.frameLength))
 
-            let scaled = min(1.0, rms * 6.0)
-            let curved = pow(Float(scaled), 0.6)
+            // Dynamic noise-floor tracking: adapt thresholds to room ambience
+            // so fans/AC/typing don't trigger speech or block end-of-speech.
+            let speechThreshold = max(self.asrMinSpeechThreshold, self.asrNoiseFloor * 3.0)
+            let silenceThreshold = max(self.asrMinSilenceThreshold, self.asrNoiseFloor * 1.8)
+            if !self.asrSpeechDetected && rms < speechThreshold {
+                self.asrNoiseFloor = min(0.08, self.asrNoiseFloor * 0.92 + rms * 0.08)
+            }
+
+            let scaled = min(1.0, max(0.0, (rms - self.asrNoiseFloor) * 5.0))
+            let curved = pow(Float(scaled), 0.65)
             let now = Date()
             if now.timeIntervalSince(self.lastLevelEmit) >= levelThrottle {
                 self.lastLevelEmit = now
                 self.emit(["type": "level", "level": Double(curved)])
             }
 
-            self.asrPcm.append(Data(bytes: int16Data, count: Int(outBuffer.frameLength) * MemoryLayout<Int16>.size))
+            let chunk = Data(bytes: int16Data, count: Int(outBuffer.frameLength) * MemoryLayout<Int16>.size)
 
             if !self.asrSpeechDetected {
-                if rms >= self.asrSpeechThreshold {
+                // Keep only a short rolling pre-roll before real speech starts.
+                self.asrPreRoll.append(chunk)
+                if self.asrPreRoll.count > self.asrPreRollMaxBytes {
+                    let excess = self.asrPreRoll.count - self.asrPreRollMaxBytes
+                    self.asrPreRoll.removeSubrange(0..<excess)
+                }
+                if rms >= speechThreshold {
                     self.asrSpeechAccum += duration
                     if self.asrSpeechAccum >= self.asrSpeechHold {
                         self.asrSpeechDetected = true
                         self.asrSilenceAccum = 0
+                        self.asrActiveDuration = self.asrSpeechAccum
+                        self.asrPcm.append(self.asrPreRoll)
+                        self.asrPreRoll.removeAll(keepingCapacity: true)
+                        FloatingVoiceHUD.shared.setStatusPillIfVisible("Listening…")
                     }
                 } else {
                     self.asrSpeechAccum = 0
                 }
             } else {
-                if rms >= self.asrSpeechThreshold {
+                self.asrPcm.append(chunk)
+                self.asrActiveDuration += duration
+                if rms >= speechThreshold {
                     self.asrSpeechAccum += duration
                 }
-                if rms < self.asrSilenceThreshold {
+                if rms < silenceThreshold {
                     self.asrSilenceAccum += duration
-                    if self.asrSilenceAccum >= self.asrSilenceLimit {
-                        self.finishAsrCapture(port: port, manual: false)
-                    }
                 } else {
                     self.asrSilenceAccum = 0
+                }
+                if self.asrSilenceAccum >= self.asrSilenceLimit
+                    || self.asrActiveDuration >= self.asrMaxUtteranceDuration
+                {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.finishAsrCapture(port: port, manual: false)
+                    }
                 }
             }
         }
@@ -548,6 +584,7 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         let wav = Self.wrapPcmAsWav(pcm, sampleRate: 16000)
         asrMode = false
         isListening = false
+        FloatingVoiceHUD.shared.setStatusPillIfVisible("Transcribing…")
         emit(["type": "partial", "text": "Transcribing…"])
 
         postTranscription(port: port, wav: wav)
@@ -570,7 +607,7 @@ final class NativeVoiceController: NSObject, SFSpeechRecognizerDelegate, WKScrip
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        request.timeoutInterval = 30.0
+        request.timeoutInterval = 90.0
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
